@@ -1,3 +1,4 @@
+import {admitProcessingRead,startProcessingRead,processingReadResponse,processingReadRejected,processingReadNotSent,processingReadSignal,validateProcessingRead,type ProcessingReadTicket,type ProcessingReadObservation} from './processing-quiescence-proof';
 import type {PlannedPutSupervisionIdentity} from './put-supervision-proof';
 import {createPutSupervisionAuthority} from './put-supervision-proof';
 import { createHash } from 'node:crypto';
@@ -95,8 +96,8 @@ export class R2AttachmentStorage implements AttachmentStorage {
     const client = transport ? undefined : new S3Client({ endpoint: endpoint.origin, region: 'auto', forcePathStyle: true, maxAttempts: 1, requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED', credentials: { accessKeyId: configuration.accessKeyId, secretAccessKey: configuration.secretAccessKey } });
     this.transport = transport || { send: client!.send.bind(client!) as AttachmentStorageTransport['send'], destroy: () => client!.destroy() };
   }
-  private async call<T>(command: Command, signal?: AbortSignal, supervision?:PutSupervisionEntry,onActualResult?:(result:T)=>void|Promise<void>): Promise<T> {
-    if (this.closed) fail('UNAVAILABLE');
+  private async call<T>(command: Command, signal?: AbortSignal, supervision?:PutSupervisionEntry,onActualResult?:(result:T)=>void|Promise<void>,observation?:ProcessingReadObservation): Promise<T> {
+    if (this.closed) {if(observation)processingReadNotSent(observation);fail('UNAVAILABLE');}
     const controller = new AbortController(); this.active.add(controller);
     const abort = () => controller.abort(); const timer = setTimeout(abort, 10000);
     signal?.addEventListener('abort', abort, { once: true });
@@ -107,10 +108,12 @@ export class R2AttachmentStorage implements AttachmentStorage {
       // A transport can finish after abort won the race. Its eventual response
       // still belongs to this request and must not leave a socket/body alive.
       if(supervision)supervision.authority.start();
+      if(observation)startProcessingRead(observation);
       let dispatched:Promise<unknown>;
       try{actualStarted=true;dispatched=this.transport.send(command,{abortSignal:controller.signal});}
-      catch(error){actualSettled=true;this.actualSendSettled(supervision);throw error;}
+      catch(error){actualSettled=true;this.actualSendSettled(supervision);if(observation)processingReadRejected(observation);throw error;}
       const operation = Promise.resolve(dispatched).then(async result => {
+        if(observation){const body=(result as {Body?:unknown}|null)?.Body;processingReadResponse(observation,body);if(command instanceof HeadObjectCommand&&body instanceof Readable)await closeProviderBody(body);}
         try{await onActualResult?.(result as T);}finally{this.actualSendSettled(supervision);}
         if (controller.signal.aborted || this.closed) {
           const body = (result as { Body?: unknown } | null)?.Body;
@@ -120,11 +123,11 @@ export class R2AttachmentStorage implements AttachmentStorage {
         }
         actualSettled=true;
         return result;
-      },error=>{actualSettled=true;this.actualSendSettled(supervision);throw error;});
+      },error=>{actualSettled=true;this.actualSendSettled(supervision);if(observation)processingReadRejected(observation);throw error;});
       return await Promise.race([operation, interrupted]) as T;
     }
     catch (error) { const safe=safeError(error);throw actualStarted&&!actualSettled?new AttachmentStorageError(safe.code,false):safe; }
-    finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); this.active.delete(controller); }
+    finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); this.active.delete(controller);if(observation&&!actualStarted)processingReadNotSent(observation); }
   }
   async putSupervised(handle:AttachmentPutSupervision,input:Parameters<AttachmentStorage['putTemporary']>[0]):Promise<AttachmentStoredObject>{
     const entry=this.handles.get(handle),key=attachmentObjectKey(input.locator);
@@ -150,17 +153,33 @@ export class R2AttachmentStorage implements AttachmentStorage {
     } catch (error) { throw safeError(streamFailure || error); }
     finally { guarded.destroy(); input.body.destroy(); }
   }
+  async headObserved(locator:AttachmentObjectLocator,ticket:ProcessingReadTicket,signal?:AbortSignal):Promise<AttachmentStoredObject|null>{
+    const key=attachmentObjectKey(locator);
+    // Admission stays outside provider error normalization: native 401 identity is preserved.
+    const observation=await admitProcessingRead(ticket,'HEAD',locator);
+    const originalSignal=processingReadSignal(observation),combined=signal?AbortSignal.any([originalSignal,signal]):originalSignal;
+    try{
+      const value=ownedHead(locator,await this.call<HeadObjectCommandOutput>(new HeadObjectCommand({Bucket:this.bucket,Key:key}),combined,undefined,undefined,observation));
+      validateProcessingRead(observation,value);return value;
+    }catch(error){if(error instanceof AttachmentStorageError&&error.code==='NOT_FOUND')return null;throw safeError(error);}
+  }
+  async openReadObserved(expected:AttachmentStoredObject,tickets:{headTicket:ProcessingReadTicket;getTicket:ProcessingReadTicket},signal?:AbortSignal){
+    return this.read(expected,undefined,signal,tickets);
+  }
   async head(locator: AttachmentObjectLocator): Promise<AttachmentStoredObject | null> {
     const key = attachmentObjectKey(locator);
     try { return ownedHead(locator, await this.call<HeadObjectCommandOutput>(new HeadObjectCommand({ Bucket: this.bucket, Key: key }))); }
     catch (error) { if (error instanceof AttachmentStorageError && error.code === 'NOT_FOUND') return null; throw safeError(error); }
   }
-  async openRead(expected: AttachmentStoredObject, range?: AttachmentByteRange, signal?: AbortSignal): Promise<AttachmentStoredObject & { body: Readable; responseBytes: number }> {
+  async openRead(expected: AttachmentStoredObject, range?: AttachmentByteRange, signal?: AbortSignal): Promise<AttachmentStoredObject & { body: Readable; responseBytes: number }> {return this.read(expected,range,signal);}
+  private async read(expected:AttachmentStoredObject,range?:AttachmentByteRange,signal?:AbortSignal,tickets?:{headTicket:ProcessingReadTicket;getTicket:ProcessingReadTicket}):Promise<AttachmentStoredObject&{body:Readable;responseBytes:number}>{
     const locator = expected.locator; const key = attachmentObjectKey(locator); validateSize(locator, expected.sizeBytes); validateVersion(expected.version); if (!SHA256.test(expected.sha256)) fail('INVALID_INPUT'); if (signal?.aborted) fail('UNAVAILABLE');
-    const object = await this.head(locator); if (!object) fail('NOT_FOUND');
+    const object = tickets?await this.headObserved(locator,tickets.headTicket,signal):await this.head(locator); if (!object) fail('NOT_FOUND');
     if (object.version !== expected.version || object.sha256 !== expected.sha256 || object.sizeBytes !== expected.sizeBytes) fail('INTEGRITY');
     if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end >= object.sizeBytes)) fail('INVALID_INPUT');
-    const response = await this.call<GetObjectCommandOutput>(new GetObjectCommand({ Bucket: this.bucket, Key: key, IfMatch: object.version, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}) }), signal);
+    const observation=tickets?await admitProcessingRead(tickets.getTicket,'GET',locator):undefined;
+    if(observation){const originalSignal=processingReadSignal(observation);signal=signal?AbortSignal.any([originalSignal,signal]):originalSignal;}
+    const response = await this.call<GetObjectCommandOutput>(new GetObjectCommand({ Bucket: this.bucket, Key: key, IfMatch: object.version, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}) }), signal,undefined,undefined,observation);
     const source = response.Body;
     if (!(source instanceof Readable)) fail('INTEGRITY');
     try {
@@ -174,6 +193,7 @@ export class R2AttachmentStorage implements AttachmentStorage {
       const onData = () => { clearTimeout(idle); idle = setTimeout(abort, 10000); };
       const cleanup = () => { clearTimeout(idle); clearTimeout(total); source.removeListener('data', onData); signal?.removeEventListener('abort', abort); this.streams.delete(body); source.destroy(); };
       body.on('error', () => undefined); source.on('error', () => undefined);
+      if(observation)body.once('end',()=>{try{validateProcessingRead(observation,object);}catch{body.destroy(new AttachmentStorageError('INTEGRITY'));}});
       body.once('close', cleanup); source.on('data', onData); signal?.addEventListener('abort', abort, { once: true }); this.streams.add(body);
       pipeline(source, body, error => { if (error) body.destroy(safeError(error)); });
       if (signal?.aborted || this.closed) abort();

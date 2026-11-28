@@ -1,3 +1,5 @@
+import {createProcessingObservationScope,verifyProcessingQuiescence} from './processing-quiescence-proof';
+import {SessionFailure} from '../../auth/session/session.service';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
@@ -260,3 +262,365 @@ describe('captured original-entry mandatory PUT dispatch',()=>{
 
 it('retains a verified exact late-positive receipt independently of foreground cancellation',async()=>{const proof=await import('./put-supervision-proof');let complete!:(value:object)=>void,started!:()=>void;const drained=new Promise<void>(r=>started=r);const {storage}=setup(async command=>{await drain((command as PutObjectCommand).input.Body as Readable);started();return new Promise(resolve=>{complete=resolve;});});const c=new AbortController(),allocation=proof.createPlannedPutSupervisionIdentity('eeeeeeee-1111-4111-8111-111111111111'),h=storage.supervisePut(locator,allocation),pending=storage.putSupervised(h,{locator,body:Readable.from([bytes]),sizeBytes:bytes.length,sha256:checksum,signal:c.signal});await drained;const rejected=expect(pending).rejects.toThrow('ATTACHMENT_STORAGE_UNAVAILABLE');c.abort();await rejected;expect(proof.originalPutReceipt(h)).toBeUndefined();complete({ETag:'"late-receipt"'});await h.waitForActualSendSettlement();expect(proof.originalPutReceipt(h)).toEqual({locator,sizeBytes:bytes.length,sha256:checksum,version:'"late-receipt"'});h.release();storage.close();});
 it('a settled SDK rejection never manufactures a positive stored-object receipt',async()=>{const proof=await import('./put-supervision-proof'),{storage}=setup(async()=>{throw Error('private');}),h=storage.supervisePut(locator);await expect(storage.putSupervised(h,{locator,body:Readable.from([bytes]),sizeBytes:bytes.length,sha256:checksum})).rejects.toThrow();await h.waitForActualSendSettlement();expect(proof.originalPutReceipt(h)).toBeUndefined();h.release();storage.close();});
+
+function observed(admit: (slot: string) => Promise<void> = async () => {}) {
+  const owner = Object.freeze({}),
+    controller = new AbortController(),
+    scope = createProcessingObservationScope({
+      owner,
+      source: stored(),
+      deadline: performance.now() + 30000,
+      signal: controller.signal,
+      admit,
+    });
+  scope.activate();
+  return { owner, controller, scope };
+}
+const observationTick = () => new Promise<void>((r) => setImmediate(r));
+describe('original observed TEXT reads, not foreground promise wrappers', () => {
+  it('freshly admits the hidden GET after HEAD and preserves native session denial before any GET send', async () => {
+    const denial = new SessionFailure('AUTH_SESSION_EXPIRED'),
+      calls: string[] = [],
+      f = observed(async (slot) => {
+        calls.push(slot);
+        if (slot === 'SOURCE_GET') throw denial;
+      }),
+      { storage, send } = setup(async (command) =>
+        command instanceof HeadObjectCommand
+          ? head()
+          : { ...head(), Body: Readable.from([bytes]) },
+      );
+    try {
+      await expect(
+        storage.openReadObserved(stored(), {
+          headTicket: f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+          getTicket: f.scope.readTicket('SOURCE_GET'),
+        }),
+      ).rejects.toBe(denial);
+      expect(calls).toEqual(['SOURCE_PREFLIGHT_HEAD', 'SOURCE_GET']);
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      storage.close();
+      await f.scope.seal(async () => {});
+      f.scope.release();
+    }
+  });
+  it('denies a late send if scope seals while async SQL/native admission waits', async () => {
+    let resume!: () => void;
+    const f = observed(() => new Promise<void>((r) => (resume = r))),
+      { storage, send } = setup();
+    const work = storage
+      .headObserved(locator, f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'))
+      .then(
+        () => false,
+        () => true,
+      );
+    await observationTick();
+    const admissionSeen = typeof resume === 'function';
+    const quiet = f.scope.seal(async () => {});
+    if (admissionSeen) resume();
+    expect(await work).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    await quiet;
+    f.scope.release();
+    storage.close();
+    expect(admissionSeen).toBe(true);
+  });
+  it('retains late actual GET body custody after foreground abort, seal and release until actual asynchronous close', async () => {
+    let finishSdk!: (v: object) => void,
+      getStarted!: () => void,
+      closeStarted!: () => void,
+      finishClose!: () => void;
+    const started = new Promise<void>((r) => (getStarted = r)),
+      closing = new Promise<void>((r) => (closeStarted = r)),
+      source = new Readable({
+        read() {},
+        destroy(error, cb) {
+          closeStarted();
+          finishClose = () => cb(error);
+        },
+      }),
+      f = observed(),
+      { storage } = setup(async (command) => {
+        if (command instanceof HeadObjectCommand) return head();
+        getStarted();
+        return new Promise((r) => (finishSdk = r));
+      });
+    const pending = storage.openReadObserved(
+      stored(),
+      {
+        headTicket: f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+        getTicket: f.scope.readTicket('SOURCE_GET'),
+      },
+      f.controller.signal,
+    );
+    await started;
+    const failed = expect(pending).rejects.toThrow(
+      'ATTACHMENT_STORAGE_UNAVAILABLE',
+    );
+    f.controller.abort();
+    await failed;
+    let settled = false;
+    const quiet = f.scope
+      .seal(async () => {})
+      .then((p) => {
+        settled = true;
+        return p;
+      });
+    f.scope.release();
+    finishSdk({ ...head(), Body: source });
+    await closing;
+    await observationTick();
+    const early = settled;
+    finishClose();
+    const proof = await quiet;
+    storage.close();
+    expect(early).toBe(false);
+    expect(source.closed).toBe(true);
+    expect(
+      verifyProcessingQuiescence(proof, f.scope, f.owner, 'RETIREMENT'),
+    ).toBe(true);
+    expect(verifyProcessingQuiescence(proof, f.scope, f.owner, 'SUCCESS')).toBe(
+      false,
+    );
+  });
+  it('tracks returned GET source through full checksum consumption and closure', async () => {
+    const f = observed(),
+      { storage } = setup(async (command) =>
+        command instanceof HeadObjectCommand
+          ? head()
+          : { ...head(), Body: Readable.from([bytes]) },
+      );
+    const result = await storage.openReadObserved(stored(), {
+      headTicket: f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+      getTicket: f.scope.readTicket('SOURCE_GET'),
+    });
+    expect(await drain(result.body)).toEqual(bytes);
+    await finished(result.body, { cleanup: true });
+    const proof = await f.scope.seal(async () => {});
+    expect(
+      verifyProcessingQuiescence(proof, f.scope, f.owner, 'RETIREMENT'),
+    ).toBe(true);
+    expect(verifyProcessingQuiescence(proof, f.scope, f.owner, 'SUCCESS')).toBe(
+      false,
+    );
+    storage.close();
+    f.scope.release();
+  });
+  it('rejects foreign or reused observed tickets before another SDK request', async () => {
+    const f = observed(),
+      { storage, send } = setup(),
+      ticket = f.scope.readTicket('SOURCE_PREFLIGHT_HEAD');
+    try {
+      await expect(
+        storage.headObserved(locator, { ...ticket }),
+      ).rejects.toThrow();
+      expect(send).not.toHaveBeenCalled();
+      await storage.headObserved(locator, ticket);
+      await expect(storage.headObserved(locator, ticket)).rejects.toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      storage.close();
+      await f.scope.seal(async () => {});
+      f.scope.release();
+    }
+  });
+  it('negative observed HEAD settles only its call, never proves successful completion', async () => {
+    const f = observed(),
+      { storage } = setup(async () => {
+        throw missing();
+      });
+    expect(
+      await storage.headObserved(
+        locator,
+        f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+      ),
+    ).toBeNull();
+    const proof = await f.scope.seal(async () => {});
+    expect(verifyProcessingQuiescence(proof, f.scope, f.owner, 'SUCCESS')).toBe(
+      false,
+    );
+    expect(
+      verifyProcessingQuiescence(proof, f.scope, f.owner, 'RETIREMENT'),
+    ).toBe(true);
+    storage.close();
+    f.scope.release();
+  });
+});
+
+it('does not settle an unexpected observed HEAD response body before its actual close', async () => {
+  let closing!: () => void, finishClose!: () => void;
+  const begun = new Promise<void>((r) => (closing = r)),
+    body = new Readable({
+      read() {},
+      destroy(error, cb) {
+        closing();
+        finishClose = () => cb(error);
+      },
+    }),
+    f = observed(),
+    { storage } = setup(async () => ({ ...head(), Body: body }));
+  const pending = storage.headObserved(
+    locator,
+    f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+  );
+  await begun;
+  let quiet = false;
+  const proof = f.scope
+    .seal(async () => {})
+    .then((p) => {
+      quiet = true;
+      return p;
+    });
+  await observationTick();
+  expect(quiet).toBe(false);
+  finishClose();
+  await pending;
+  await proof;
+  f.scope.release();
+  storage.close();
+});
+it('does not make a malformed observed GET quiet while its original body close remains pending', async () => {
+  let closing!: () => void, finishClose!: () => void;
+  const begun = new Promise<void>((r) => (closing = r)),
+    body = new Readable({
+      read() {},
+      destroy(error, cb) {
+        closing();
+        finishClose = () => cb(error);
+      },
+    }),
+    f = observed(),
+    { storage } = setup(async (command) =>
+      command instanceof HeadObjectCommand
+        ? head()
+        : { ...head(), ContentLength: 999, Body: body },
+    );
+  const pending = storage
+    .openReadObserved(stored(), {
+      headTicket: f.scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+      getTicket: f.scope.readTicket('SOURCE_GET'),
+    })
+    .then(
+      () => false,
+      () => true,
+    );
+  await begun;
+  let quiet = false;
+  const proof = f.scope
+    .seal(async () => {})
+    .then((p) => {
+      quiet = true;
+      return p;
+    });
+  await observationTick();
+  expect(quiet).toBe(false);
+  finishClose();
+  expect(await pending).toBe(true);
+  expect(
+    verifyProcessingQuiescence(await proof, f.scope, f.owner, 'SUCCESS'),
+  ).toBe(false);
+  f.scope.release();
+  storage.close();
+});
+it('verifies READY only after four actual validated SDK observations and original normalized receipt', async () => {
+  const put = await import('./put-supervision-proof'),
+    owner = Object.freeze({}),
+    controller = new AbortController(),
+    scope = createProcessingObservationScope({
+      owner,
+      source: stored(),
+      deadline: performance.now() + 30000,
+      signal: controller.signal,
+      admit: async () => {},
+    });
+  scope.activate();
+  const normalized = {
+      ...locator,
+      objectId: '44444444-4444-4444-8444-444444444444',
+      attemptId: '55555555-5555-4555-8555-555555555555',
+      kind: 'normalized' as const,
+    },
+    a = put.createPutSupervisionAuthority(normalized),
+    claim = {
+      attachmentId: locator.attachmentId,
+      objectId: normalized.objectId,
+      claimId: '66666666-6666-4666-8666-666666666666',
+      attachmentVersion: 1,
+      leaseOwner: '77777777-7777-4777-8777-777777777777',
+      objectVersion: 1,
+      supervisionId: a.handle.id,
+      manifest: {
+        locator: normalized,
+        sizeBytes: bytes.length,
+        sha256: checksum,
+      },
+    },
+    normal = {
+      locator: normalized,
+      sizeBytes: bytes.length,
+      sha256: checksum,
+      version: '"normalized"',
+    };
+  a.start();
+  a.recordReceipt(normal);
+  a.settle();
+  scope.bindNormalized(
+    claim,
+    a.handle,
+    await put.createPutLocalClosure(claim, a.handle, async () => {}),
+  );
+  const { storage, send } = setup(async (command) => {
+    const key = (command as HeadObjectCommand).input.Key;
+    const isNormalized = key?.includes('/normalized/');
+    const h = isNormalized
+      ? {
+          ContentLength: bytes.length,
+          ETag: normal.version,
+          Metadata: {
+            ...metadata,
+            'attempt-id': normalized.attemptId,
+            'object-id': normalized.objectId,
+            kind: 'normalized',
+          },
+        }
+      : head();
+    return command instanceof GetObjectCommand
+      ? { ...h, Body: Readable.from([bytes]) }
+      : h;
+  });
+  const source = await storage.openReadObserved(stored(), {
+    headTicket: scope.readTicket('SOURCE_PREFLIGHT_HEAD'),
+    getTicket: scope.readTicket('SOURCE_GET'),
+  });
+  await drain(source.body);
+  await finished(source.body, { cleanup: true });
+  await scope.observeModeration(async () => 'ALLOW');
+  await storage.headObserved(
+    locator,
+    scope.readTicket('SOURCE_PUBLICATION_HEAD'),
+  );
+  await storage.headObserved(
+    normalized,
+    scope.readTicket('NORMALIZED_PUBLICATION_HEAD'),
+  );
+  const proof = await scope.seal(async () => {});
+  expect(send).toHaveBeenCalledTimes(4);
+  expect(verifyProcessingQuiescence(proof, scope, owner, 'SUCCESS')).toBe(true);
+  a.handle.release();
+  scope.release();
+  storage.close();
+});
+
+it('a closed observed adapter certifies no SDK dispatch rather than leaving an admission pending', async () => {
+  const f = observed(),
+    { storage, send } = setup();
+  storage.close();
+  await expect(
+    storage.headObserved(locator, f.scope.readTicket('SOURCE_PREFLIGHT_HEAD')),
+  ).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  expect(f.scope.hasUnsettled).toBe(false);
+  await f.scope.seal(async () => {});
+  f.scope.release();
+});
