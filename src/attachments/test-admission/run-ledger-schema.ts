@@ -25,8 +25,8 @@ CREATE TABLE phase30_test_execution.runs (
  operation_count integer NOT NULL DEFAULT 0 CHECK(operation_count BETWEEN 0 AND 140),
  edge_count integer NOT NULL DEFAULT 0 CHECK(edge_count BETWEEN 0 AND 140),
  operation_slot_count integer NOT NULL DEFAULT 0 CHECK(operation_slot_count BETWEEN 0 AND 256),
- internal_cleanup_count integer NOT NULL DEFAULT 0 CHECK(internal_cleanup_count BETWEEN 0 AND 4),
- internal_slot_count integer NOT NULL DEFAULT 0 CHECK(internal_slot_count BETWEEN 0 AND 4),
+ internal_cleanup_count integer NOT NULL DEFAULT 0 CHECK(internal_cleanup_count BETWEEN 0 AND 8),
+ internal_slot_count integer NOT NULL DEFAULT 0 CHECK(internal_slot_count BETWEEN 0 AND 8),
  CHECK((operation_count=0 AND edge_count=0 AND operation_slot_count=0 AND internal_cleanup_count=0 AND internal_slot_count=0) OR
   (operation_count>0 AND request_count>0 AND edge_count>0 AND operation_slot_count+internal_slot_count=slot_count AND internal_slot_count=internal_cleanup_count)),
  CHECK((candidate_count=0)=(request_count=0)),
@@ -103,16 +103,23 @@ CREATE TABLE phase30_test_execution.operation_slots (
 );
 CREATE TABLE phase30_test_execution.internal_cleanup_entries (
  run_id uuid NOT NULL, entry_key text NOT NULL CHECK(entry_key ~ '^[a-z0-9][a-z0-9._-]{0,79}$'),
- source_operation_key text NOT NULL, attachment_id uuid NOT NULL, object_id uuid NOT NULL, attempt_id uuid NOT NULL,
- claim_id uuid NOT NULL, supervision_id uuid NOT NULL, sha256 text NOT NULL CHECK(sha256 ~ '^[a-f0-9]{64}$'),
- byte_count bigint NOT NULL CHECK(byte_count BETWEEN 1 AND 4194304), job_slot_key text NOT NULL,
+ kind text NOT NULL CHECK(kind IN ('SOURCE','NORMALIZED')), format text, creator_operation_key text NOT NULL, retirement_operation_key text,
+ attachment_id uuid NOT NULL, object_id uuid NOT NULL, attempt_id uuid NOT NULL, claim_id uuid NOT NULL, supervision_id uuid NOT NULL,
+ sha256 text CHECK(sha256 ~ '^[a-f0-9]{64}$'),byte_count bigint,job_slot_key text NOT NULL,
  state text NOT NULL DEFAULT 'AVAILABLE' CHECK(state IN ('AVAILABLE','BOUND')),
- proof_kind text CHECK(proof_kind IN ('UNSENT','SETTLED')), lease_owner uuid, attachment_version bigint, object_version bigint, allocated_at timestamptz,
- PRIMARY KEY(run_id,entry_key), UNIQUE(run_id,source_operation_key), UNIQUE(run_id,object_id), UNIQUE(run_id,job_slot_key),
- FOREIGN KEY(run_id,source_operation_key) REFERENCES phase30_test_execution.bound_operations(run_id,operation_key),
+ retirement_purpose text CHECK(retirement_purpose IN ('UPLOAD_FAILURE','SOURCE_UNFINALIZED_RETIREMENT','FINALIZE_FAILURE','FINALIZE_SOURCE_ORPHAN')),
+ executing_operation_key text, proof_kind text CHECK(proof_kind IN ('UNSENT','SETTLED')),lease_owner uuid,attachment_version bigint,object_version bigint,allocated_at timestamptz,
+ manifest_sha256 text CHECK(manifest_sha256 ~ '^[a-f0-9]{64}$'),manifest_byte_count bigint,
+ PRIMARY KEY(run_id,entry_key),UNIQUE(run_id,kind,creator_operation_key),UNIQUE(run_id,object_id),UNIQUE(run_id,job_slot_key),
+ FOREIGN KEY(run_id,creator_operation_key) REFERENCES phase30_test_execution.bound_operations(run_id,operation_key),
+ FOREIGN KEY(run_id,retirement_operation_key) REFERENCES phase30_test_execution.bound_operations(run_id,operation_key),
+ FOREIGN KEY(run_id,executing_operation_key) REFERENCES phase30_test_execution.bound_operations(run_id,operation_key),
  FOREIGN KEY(run_id,job_slot_key) REFERENCES phase30_test_execution.slots(run_id,slot_key),
- CHECK((state='AVAILABLE' AND proof_kind IS NULL AND lease_owner IS NULL AND attachment_version IS NULL AND object_version IS NULL AND allocated_at IS NULL) OR
- (state='BOUND' AND proof_kind IS NOT NULL AND lease_owner IS NOT NULL AND attachment_version IS NOT NULL AND object_version IS NOT NULL AND attachment_version>=0 AND object_version>=1 AND allocated_at IS NOT NULL))
+ CHECK((kind='SOURCE' AND format IS NULL AND sha256 IS NOT NULL AND byte_count IS NOT NULL AND byte_count BETWEEN 1 AND 4194304) OR
+       (kind='NORMALIZED' AND format IS NOT NULL AND format='TEXT' AND retirement_operation_key IS NULL AND sha256 IS NULL AND byte_count IS NULL)),
+ CHECK((state='AVAILABLE' AND retirement_purpose IS NULL AND executing_operation_key IS NULL AND proof_kind IS NULL AND lease_owner IS NULL AND attachment_version IS NULL AND object_version IS NULL AND allocated_at IS NULL AND manifest_sha256 IS NULL AND manifest_byte_count IS NULL) OR
+       (state='BOUND' AND retirement_purpose IS NOT NULL AND executing_operation_key IS NOT NULL AND proof_kind IS NOT NULL AND lease_owner IS NOT NULL AND attachment_version IS NOT NULL AND object_version IS NOT NULL AND attachment_version>=0 AND object_version>=1 AND allocated_at IS NOT NULL AND manifest_sha256 IS NOT NULL AND manifest_byte_count IS NOT NULL AND
+        ((kind='SOURCE' AND manifest_sha256=sha256 AND manifest_byte_count=byte_count) OR (kind='NORMALIZED' AND manifest_byte_count BETWEEN 1 AND 65536))))
 );
 CREATE FUNCTION phase30_test_execution.request_totals(target uuid, reserved_only boolean) RETURNS jsonb
 LANGUAGE sql VOLATILE SET search_path=pg_catalog AS $$
@@ -166,6 +173,11 @@ BEGIN
     OR (SELECT count(*) FROM phase30_test_execution.operation_slots WHERE run_id=NEW.run_id)<>NEW.operation_slot_count
     OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id)<>NEW.internal_cleanup_count
     OR EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.operation_slots m ON m.run_id=i.run_id AND m.slot_key=i.job_slot_key WHERE i.run_id=NEW.run_id)
+    OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id AND kind='SOURCE')>4
+    OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id AND kind='NORMALIZED')>4
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=NEW.run_id AND
+      ((i.kind='SOURCE' AND i.retirement_operation_key IS NOT NULL AND (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries n WHERE n.run_id=i.run_id AND n.kind='NORMALIZED' AND n.creator_operation_key=i.retirement_operation_key AND n.attachment_id=i.attachment_id)<>1)
+       OR (i.kind='NORMALIZED' AND (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries u WHERE u.run_id=i.run_id AND u.kind='SOURCE' AND u.retirement_operation_key=i.creator_operation_key AND u.attachment_id=i.attachment_id)<>1)))
     OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND
      ((SELECT count(*) FROM phase30_test_execution.operation_slots m WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key)<>o.slot_count
       OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.operation_edges e WHERE e.run_id=o.run_id AND e.operation_key=o.operation_key)))
@@ -220,7 +232,7 @@ BEGIN
   IF parent.state<>'PREPARED' OR parent.preparation_sealed OR now_at>=parent.expires_at OR NEW.state<>'AVAILABLE' OR NEW.reserved_at IS NOT NULL
    OR (SELECT count(*) FROM phase30_test_execution.slots WHERE run_id=NEW.run_id)>=parent.slot_count THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
  ELSE
-  SELECT EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.bound_operations o ON o.run_id=i.run_id AND o.operation_key=i.source_operation_key JOIN phase30_test_execution.request_attempts a ON a.run_id=o.run_id AND a.attempt_key=o.bound_attempt_key
+  SELECT EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.bound_operations o ON o.run_id=i.run_id AND o.operation_key=i.executing_operation_key JOIN phase30_test_execution.request_attempts a ON a.run_id=o.run_id AND a.attempt_key=o.bound_attempt_key
    WHERE i.run_id=NEW.run_id AND i.job_slot_key=NEW.slot_key AND i.entry_key=NEW.operation_key AND i.attachment_id=NEW.attachment_id AND i.state='BOUND' AND i.proof_kind IN ('UNSENT','SETTLED') AND i.allocated_at IS NOT NULL AND o.state='BOUND' AND a.state='BOUND' AND a.bound_operation_key=o.operation_key AND a.boot_id=parent.boot_id AND parent.activation_control_required AND parent.preparation_sealed AND parent.state<>'PREPARED' AND NEW.role='CLEANUP_JOB') INTO internal_burn;
   IF ROW(NEW.run_id,NEW.slot_key,NEW.operation_key,NEW.role,NEW.id,NEW.attachment_id)
    IS DISTINCT FROM ROW(OLD.run_id,OLD.slot_key,OLD.operation_key,OLD.role,OLD.id,OLD.attachment_id)
@@ -416,32 +428,39 @@ CREATE TRIGGER refuse_truncate BEFORE TRUNCATE ON phase30_test_execution.operati
  FOR EACH STATEMENT EXECUTE FUNCTION phase30_test_execution.refuse_truncate();
 CREATE FUNCTION phase30_test_execution.guard_internal_cleanup() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
-DECLARE parent phase30_test_execution.runs%ROWTYPE; source phase30_test_execution.bound_operations%ROWTYPE;
+DECLARE parent phase30_test_execution.runs%ROWTYPE; creator phase30_test_execution.bound_operations%ROWTYPE; owner_role text;
 BEGIN
- IF TG_OP='DELETE' THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
+ IF TG_OP='DELETE' THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
  SELECT * INTO parent FROM phase30_test_execution.runs WHERE run_id=NEW.run_id FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
  IF TG_OP='UPDATE' THEN
-  IF ROW(NEW.run_id,NEW.entry_key,NEW.source_operation_key,NEW.attachment_id,NEW.object_id,NEW.attempt_id,NEW.claim_id,NEW.supervision_id,NEW.sha256,NEW.byte_count,NEW.job_slot_key)
-   IS DISTINCT FROM ROW(OLD.run_id,OLD.entry_key,OLD.source_operation_key,OLD.attachment_id,OLD.object_id,OLD.attempt_id,OLD.claim_id,OLD.supervision_id,OLD.sha256,OLD.byte_count,OLD.job_slot_key)
+  IF ROW(NEW.run_id,NEW.entry_key,NEW.kind,NEW.format,NEW.creator_operation_key,NEW.retirement_operation_key,NEW.attachment_id,NEW.object_id,NEW.attempt_id,NEW.claim_id,NEW.supervision_id,NEW.sha256,NEW.byte_count,NEW.job_slot_key)
+   IS DISTINCT FROM ROW(OLD.run_id,OLD.entry_key,OLD.kind,OLD.format,OLD.creator_operation_key,OLD.retirement_operation_key,OLD.attachment_id,OLD.object_id,OLD.attempt_id,OLD.claim_id,OLD.supervision_id,OLD.sha256,OLD.byte_count,OLD.job_slot_key)
    OR OLD.state<>'AVAILABLE' OR NEW.state<>'BOUND' OR NOT parent.activation_control_required OR NOT parent.preparation_sealed OR parent.state='PREPARED'
-   OR NEW.proof_kind IS NULL OR NEW.lease_owner IS NULL OR NEW.attachment_version IS NULL OR NEW.object_version IS NULL OR NEW.attachment_version<0 OR NEW.object_version<1 OR NEW.allocated_at IS NOT NULL
-   OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o JOIN phase30_test_execution.request_attempts a ON a.run_id=o.run_id AND a.attempt_key=o.bound_attempt_key
-    WHERE o.run_id=NEW.run_id AND o.operation_key=NEW.source_operation_key AND o.state='BOUND' AND o.attachment_id=NEW.attachment_id AND a.state='BOUND' AND a.bound_operation_key=o.operation_key AND a.boot_id=parent.boot_id)
-   OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.slots s JOIN phase30_test_execution.operation_slots m USING(run_id,slot_key)
-    WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.source_operation_key AND s.role='UPLOAD_OWNER' AND s.id=NEW.lease_owner AND s.state='BURNED')
-  THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
+   OR NEW.proof_kind IS NULL OR NEW.retirement_purpose IS NULL OR NEW.executing_operation_key IS NULL OR NEW.lease_owner IS NULL OR NEW.attachment_version IS NULL OR NEW.object_version IS NULL OR NEW.attachment_version<0 OR NEW.object_version<1 OR NEW.allocated_at IS NOT NULL OR NEW.manifest_sha256 IS NULL OR NEW.manifest_byte_count IS NULL
+  THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
+  IF NEW.kind='SOURCE' AND NEW.retirement_purpose='UPLOAD_FAILURE' AND NEW.executing_operation_key=NEW.creator_operation_key THEN owner_role:='UPLOAD_OWNER';
+  ELSIF NEW.kind='SOURCE' AND NEW.retirement_purpose='SOURCE_UNFINALIZED_RETIREMENT' AND NEW.retirement_operation_key IS NOT NULL AND NEW.executing_operation_key=NEW.creator_operation_key AND NEW.proof_kind='SETTLED' AND (parent.state='CLOSED' OR clock_timestamp()>=parent.expires_at) THEN owner_role:='UPLOAD_OWNER';
+  ELSIF NEW.kind='SOURCE' AND NEW.retirement_purpose IN ('FINALIZE_FAILURE','FINALIZE_SOURCE_ORPHAN') AND NEW.retirement_operation_key IS NOT NULL AND NEW.executing_operation_key=NEW.retirement_operation_key AND NEW.proof_kind='SETTLED' THEN owner_role:='PROCESSING_OWNER';
+  ELSIF NEW.kind='NORMALIZED' AND NEW.retirement_purpose='FINALIZE_FAILURE' AND NEW.executing_operation_key=NEW.creator_operation_key THEN owner_role:='PROCESSING_OWNER';
+  ELSE RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
+  IF NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o JOIN phase30_test_execution.request_attempts a ON a.run_id=o.run_id AND a.attempt_key=o.bound_attempt_key
+   WHERE o.run_id=NEW.run_id AND o.operation_key=NEW.executing_operation_key AND o.state='BOUND' AND o.attachment_id=NEW.attachment_id AND a.state='BOUND' AND a.bound_operation_key=o.operation_key AND a.boot_id=parent.boot_id)
+   OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.slots s JOIN phase30_test_execution.operation_slots m USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.executing_operation_key AND s.attachment_id=NEW.attachment_id AND s.role=owner_role AND s.id=NEW.lease_owner AND s.state='BURNED')
+  THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
   NEW.allocated_at:=clock_timestamp();RETURN NEW;
  END IF;
- IF NOT FOUND OR parent.state<>'PREPARED' OR parent.preparation_sealed OR NOT parent.activation_control_required OR clock_timestamp()>=parent.expires_at
-  OR NEW.state<>'AVAILABLE' OR NEW.proof_kind IS NOT NULL OR NEW.lease_owner IS NOT NULL OR NEW.attachment_version IS NOT NULL OR NEW.object_version IS NOT NULL OR NEW.allocated_at IS NOT NULL
-  OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id)>=parent.internal_cleanup_count THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
- SELECT * INTO source FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.source_operation_key;
- IF NOT FOUND OR source.attachment_id<>NEW.attachment_id OR source.processing_attempts<>0 OR source.ingress_bytes<NEW.byte_count OR source.slot_count<>5
+ IF parent.state<>'PREPARED' OR parent.preparation_sealed OR NOT parent.activation_control_required OR clock_timestamp()>=parent.expires_at OR NEW.state<>'AVAILABLE' OR NEW.proof_kind IS NOT NULL OR NEW.retirement_purpose IS NOT NULL OR NEW.executing_operation_key IS NOT NULL OR NEW.lease_owner IS NOT NULL OR NEW.attachment_version IS NOT NULL OR NEW.object_version IS NOT NULL OR NEW.allocated_at IS NOT NULL OR NEW.manifest_sha256 IS NOT NULL OR NEW.manifest_byte_count IS NOT NULL
+  OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id)>=parent.internal_cleanup_count THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
+ SELECT * INTO creator FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.creator_operation_key;
+ IF NOT FOUND OR creator.attachment_id<>NEW.attachment_id OR creator.processing_attempts<>(CASE WHEN NEW.kind='SOURCE' THEN 0 ELSE 1 END) OR creator.slot_count<>5 OR (NEW.kind='SOURCE' AND creator.ingress_bytes<NEW.byte_count) OR (NEW.kind='NORMALIZED' AND creator.ingress_bytes<>0)
+  OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.entry_key)
   OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.slots s WHERE s.run_id=NEW.run_id AND s.slot_key=NEW.job_slot_key AND s.operation_key=NEW.entry_key AND s.attachment_id=NEW.attachment_id AND s.role='CLEANUP_JOB' AND s.state='AVAILABLE')
   OR EXISTS(SELECT 1 FROM phase30_test_execution.operation_slots WHERE run_id=NEW.run_id AND slot_key=NEW.job_slot_key)
-  OR (SELECT count(*) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.source_operation_key AND s.attachment_id=NEW.attachment_id AND ((s.role='UPLOAD_OWNER') OR (s.role='SOURCE_OBJECT' AND s.id=NEW.object_id) OR (s.role='SOURCE_ATTEMPT' AND s.id=NEW.attempt_id) OR (s.role='PUT_CLAIM' AND s.id=NEW.claim_id) OR (s.role='PUT_SUPERVISION' AND s.id=NEW.supervision_id)))<>5
-  OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.source_operation_key)<>5
- THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
+  OR (SELECT count(*) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.creator_operation_key AND s.attachment_id=NEW.attachment_id AND ((NEW.kind='SOURCE' AND s.role='UPLOAD_OWNER') OR (NEW.kind='NORMALIZED' AND s.role='PROCESSING_OWNER') OR (s.role=CASE WHEN NEW.kind='SOURCE' THEN 'SOURCE_OBJECT' ELSE 'NORMALIZED_OBJECT' END AND s.id=NEW.object_id) OR (s.role=CASE WHEN NEW.kind='SOURCE' THEN 'SOURCE_ATTEMPT' ELSE 'DERIVATIVE_ATTEMPT' END AND s.id=NEW.attempt_id) OR (s.role='PUT_CLAIM' AND s.id=NEW.claim_id) OR (s.role='PUT_SUPERVISION' AND s.id=NEW.supervision_id)))<>5
+  OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.creator_operation_key)<>5
+ THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
+ IF NEW.retirement_operation_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.retirement_operation_key AND attachment_id=NEW.attachment_id AND processing_attempts=1 AND slot_count=5) THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER guard_internal_cleanup BEFORE INSERT OR UPDATE OR DELETE ON phase30_test_execution.internal_cleanup_entries FOR EACH ROW EXECUTE FUNCTION phase30_test_execution.guard_internal_cleanup();

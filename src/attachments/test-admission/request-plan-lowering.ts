@@ -5,7 +5,7 @@ import type {
   BindingOperation,
   BindingEdge,
   RunSlot,
-  InternalSourceCleanup,
+  CanonicalCleanupPreparation,
 } from "./run-ledger";
 import { RUN_LIMITS } from "./run-ledger-schema";
 import {
@@ -165,7 +165,7 @@ export function lowerPinnedRequestPlan(
         }),
       );
     }
-    const internalCleanup: InternalSourceCleanup[] = [];
+    const internalCleanup: CanonicalCleanupPreparation[] = [];
     for (const entry of declarations.internalCleanup ?? []) {
       const policy = policies.find(
           (p) => p.policyKey === entry.sourceOperationKey,
@@ -221,13 +221,89 @@ export function lowerPinnedRequestPlan(
       transferred.add(slot.key);
       slots.push({ ...slot });
       internalCleanup.push({
-        ...entry,
-        sourceOperationKey: operation.key,
+        kind: "SOURCE",
+        key: entry.key,
+        attachmentId: entry.attachmentId,
+        objectId: entry.objectId,
+        jobSlotKey: entry.jobSlotKey,
+        creatorOperationKey: operation.key,
+        ...(entry.retirementOperationKey
+          ? {
+              retirementOperationKey: (() => {
+                const target = policies.find(
+                  (p) => p.policyKey === entry.retirementOperationKey,
+                );
+                if (!target || target.instances.length !== 1) return fail();
+                return target.instances[0].instanceKey;
+              })(),
+            }
+          : {}),
         attemptId: source.attemptId,
         claimId: source.putClaimId,
         supervisionId: source.supervisionId,
         sha256: fixture.sourceSha256,
         byteCount: fixture.initiation.bytes,
+      });
+    }
+    for (const entry of declarations.normalizedCleanup ?? []) {
+      const policy = policies.find(
+          (p) => p.policyKey === entry.creatorOperationKey,
+        ),
+        object = declarations.objectIdentities.find(
+          (o) =>
+            o.operationKey === entry.creatorOperationKey &&
+            o.variant === "normalized" &&
+            o.attachmentId === entry.attachmentId,
+        ),
+        slot = sourceSlots.get(entry.jobSlotKey);
+      if (
+        !policy ||
+        policy.instances.length !== 1 ||
+        !object ||
+        object.objectId !== entry.objectId ||
+        !slot ||
+        slot.role !== "CLEANUP_JOB" ||
+        slot.operationKey !== entry.key ||
+        slot.attachmentId !== entry.attachmentId ||
+        transferred.has(slot.key)
+      )
+        return fail();
+      const operation = operations.find(
+          (o) => o.key === policy.instances[0].instanceKey,
+        )!,
+        mapped = slots.filter((s) => s.operationKey === operation.key),
+        roles = [
+          "PROCESSING_OWNER",
+          "DERIVATIVE_ATTEMPT",
+          "NORMALIZED_OBJECT",
+          "PUT_CLAIM",
+          "PUT_SUPERVISION",
+        ];
+      if (
+        mapped.length !== 5 ||
+        roles.some((r) => mapped.filter((s) => s.role === r).length !== 1) ||
+        mapped.find((s) => s.role === "NORMALIZED_OBJECT")?.id !==
+          object.objectId ||
+        mapped.find((s) => s.role === "DERIVATIVE_ATTEMPT")?.id !==
+          object.attemptId ||
+        mapped.find((s) => s.role === "PUT_CLAIM")?.id !== object.putClaimId ||
+        mapped.find((s) => s.role === "PUT_SUPERVISION")?.id !==
+          object.supervisionId
+      )
+        return fail();
+      transferred.add(slot.key);
+      slots.push({ ...slot });
+      internalCleanup.push({
+        kind: "NORMALIZED",
+        format: "TEXT",
+        key: entry.key,
+        creatorOperationKey: operation.key,
+        attachmentId: entry.attachmentId,
+        objectId: entry.objectId,
+        attemptId: object.attemptId,
+        claimId: object.putClaimId,
+        supervisionId: object.supervisionId,
+        jobSlotKey: entry.jobSlotKey,
       });
     }
     if (

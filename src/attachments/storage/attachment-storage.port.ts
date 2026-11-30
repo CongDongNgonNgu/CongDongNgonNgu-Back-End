@@ -1,3 +1,4 @@
+import type {ProcessingReadTicket} from './processing-quiescence-proof';
 import type {PlannedPutSupervisionIdentity} from './put-supervision-proof';
 import type { Readable } from 'node:stream';
 
@@ -42,4 +43,10 @@ export interface AttachmentPutSupervision {
 export interface SupervisableAttachmentStorage extends AttachmentStorage {
   supervisePut(locator:AttachmentObjectLocator,plannedId?:PlannedPutSupervisionIdentity):AttachmentPutSupervision;
   putSupervised(handle:AttachmentPutSupervision,input:Parameters<AttachmentStorage['putTemporary']>[0]):Promise<AttachmentStoredObject>;
+}
+
+/** Original tickets correlate observations; native/SQL dispatch admission remains mandatory. */
+export interface ObservedAttachmentStorage extends AttachmentStorage {
+ headObserved(locator:AttachmentObjectLocator,ticket:ProcessingReadTicket,signal?:AbortSignal):Promise<AttachmentStoredObject|null>;
+ openReadObserved(expected:AttachmentStoredObject,tickets:{headTicket:ProcessingReadTicket;getTicket:ProcessingReadTicket},signal?:AbortSignal):Promise<AttachmentStoredObject&{body:Readable;responseBytes:number}>;
 }

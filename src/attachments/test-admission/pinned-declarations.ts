@@ -1,5 +1,7 @@
 import {
   validateSourceCleanupDeclarations,
+  validateNormalizedCleanupDeclarations,
+  type NormalizedCleanupDeclaration,
   type SourceCleanupDeclaration,
 } from "./source-cleanup-declarations";
 import {
@@ -38,6 +40,7 @@ export interface PinnedDeclarations {
   readonly objectIdentities: readonly ObjectIdentityTuple[];
   readonly catalogue: RequestCatalogue;
   readonly internalCleanup?: readonly SourceCleanupDeclaration[];
+  readonly normalizedCleanup?: readonly NormalizedCleanupDeclaration[];
 }
 const fields = [
   "schema",
@@ -52,7 +55,10 @@ const fail = (): never => {
 };
 function root(
   value: unknown,
-): Record<(typeof fields)[number] | "internalCleanup", unknown> {
+): Record<
+  (typeof fields)[number] | "internalCleanup" | "normalizedCleanup",
+  unknown
+> {
   if (
     !value ||
     typeof value !== "object" ||
@@ -62,12 +68,14 @@ function root(
     return fail();
   const keys = Reflect.ownKeys(value);
   if (
-    (keys.length !== fields.length && keys.length !== fields.length + 1) ||
+    keys.length < fields.length ||
+    keys.length > fields.length + 2 ||
     keys.some(
       (key) =>
         typeof key !== "string" ||
         (!fields.includes(key as (typeof fields)[number]) &&
-          key !== "internalCleanup"),
+          key !== "internalCleanup" &&
+          key !== "normalizedCleanup"),
     )
   )
     return fail();
@@ -85,8 +93,15 @@ function root(
   const internal = Object.getOwnPropertyDescriptor(value, "internalCleanup");
   if (internal && (!internal.enumerable || !("value" in internal)))
     return fail();
+  const normalized = Object.getOwnPropertyDescriptor(
+    value,
+    "normalizedCleanup",
+  );
+  if (normalized && (!normalized.enumerable || !("value" in normalized)))
+    return fail();
   return {
     ...result,
+    normalizedCleanup: normalized === undefined ? [] : normalized.value,
     internalCleanup: internal === undefined ? [] : internal.value,
   };
 }
@@ -117,6 +132,12 @@ export function validatePinnedDeclarations(
       inventory,
       operations,
     );
+    const normalizedCleanup = validateNormalizedCleanupDeclarations(
+      raw.normalizedCleanup,
+      inventory,
+      operations,
+      internalCleanup,
+    );
     const refs = operations.map((operation) => ({
       operationKey: operation.key,
       attachmentId: operation.attachmentId,
@@ -128,7 +149,7 @@ export function validatePinnedDeclarations(
       envelope,
       [
         ...refs,
-        ...internalCleanup.map((e) => ({
+        ...[...internalCleanup, ...normalizedCleanup].map((e) => ({
           operationKey: e.key,
           attachmentId: e.attachmentId,
           slotKeys: [e.jobSlotKey],
@@ -155,6 +176,24 @@ export function validatePinnedDeclarations(
         slot.role !== "CLEANUP_JOB" ||
         slot.operationKey !== entry.key ||
         slot.attachmentId !== entry.attachmentId
+      )
+        return fail();
+    }
+    for (const e of normalizedCleanup) {
+      const object = objectIdentities.find(
+          (o) =>
+            o.variant === "normalized" &&
+            o.operationKey === e.creatorOperationKey &&
+            o.attachmentId === e.attachmentId,
+        ),
+        slot = allocations.slots.find((s) => s.key === e.jobSlotKey);
+      if (
+        !object ||
+        object.objectId !== e.objectId ||
+        !slot ||
+        slot.role !== "CLEANUP_JOB" ||
+        slot.operationKey !== e.key ||
+        slot.attachmentId !== e.attachmentId
       )
         return fail();
     }
@@ -198,6 +237,7 @@ export function validatePinnedDeclarations(
       objectIdentities,
       catalogue,
       ...(internalCleanup.length ? { internalCleanup } : {}),
+      ...(normalizedCleanup.length ? { normalizedCleanup } : {}),
     });
   } catch {
     return fail();

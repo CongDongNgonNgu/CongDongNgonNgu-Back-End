@@ -1,3 +1,5 @@
+import {SessionFailure} from '../../auth/session/session.service';
+import type {ControlledTextFinalizations,TextFinalizationAccess} from '../test-admission/controlled-text-finalize';
 import {Readable} from 'node:stream';
 import {createHash} from 'node:crypto';
 import type {Pool,PoolClient} from 'pg';
@@ -61,4 +63,22 @@ describe('finalizer source read actual closure',()=>{
   expect(finishedBeforeActualClose).toBe(false);
   expect(body.closed).toBe(true);
  });
+});
+
+describe('controlled original moderation boundary',()=>{
+ const create=(moderation:{review:jest.Mock})=>new AttachmentFinalizeService({} as Pool,{} as AttachmentStorage,{enabled:true,text:true,image:false,video:false},{controlled:{} as ControlledTextFinalizations,moderation});
+ const input={attachmentId:'unused',format:'TEXT' as const,artifacts:[]};
+ it('preserves only actual native SessionFailure from original admission and never invokes policy',async()=>{const policy={review:jest.fn(async()=>'ALLOW' as const)},service=create(policy),failure=new SessionFailure('AUTH_UNAUTHORIZED'),access={scope:{observeModeration:async()=>{throw failure;}}} as unknown as TextFinalizationAccess;await expect((service as any).review(input,new AbortController().signal,()=>{},access)).rejects.toBe(failure);expect(policy.review).not.toHaveBeenCalled();});
+ it('snapshots the original trusted policy function and hides arbitrary policy errors',async()=>{const original=jest.fn(async()=>'ALLOW' as const),policy={review:original},service=create(policy),access={scope:{observeModeration:async(invoke:()=>Promise<string>)=>invoke()}} as unknown as TextFinalizationAccess;policy.review=jest.fn(async()=>{throw {status:401};});await expect((service as any).review(input,new AbortController().signal,()=>{},access)).resolves.toBe('ALLOW');expect(original).toHaveBeenCalledTimes(1);expect(policy.review).not.toHaveBeenCalled();const bad=create({review:jest.fn(async()=>{throw {status:401};})});await expect((bad as any).review(input,new AbortController().signal,()=>{},access)).rejects.toThrow('Attachments unavailable');});
+});
+
+it('refreshes native session after READY publication COMMIT before any controlled status projection',async()=>{
+ const bytes=Buffer.from('abc'),source={locator:{attachmentId:'attachment',attemptId:'source-attempt',objectId:'source',kind:'source' as const},sizeBytes:3,sha256:createHash('sha256').update(bytes).digest('hex'),version:'"etag"'},nativeFailure=new SessionFailure('AUTH_UNAUTHORIZED');let published=false;
+ const client={query:jest.fn(async()=>({rows:[{declared_mime:'text/plain',lease_owner:null}],rowCount:1}))} as unknown as PoolClient;
+ const storage={headObserved:jest.fn(async()=>source)} as unknown as AttachmentStorage,service=new AttachmentFinalizeService({} as Pool,storage,{enabled:true,text:true,image:false,video:false},{controlled:{} as ControlledTextFinalizations});
+ const internals=service as any;internals.quotas.consumeRead=jest.fn(async()=>{});internals.ledger.claimProcessing=jest.fn(async()=>({attachmentId:'attachment',attachmentVersion:1,leaseOwner:'owner',source}));internals.ledger.prepareArtifacts=jest.fn(async()=>({claims:[]}));internals.ledger.publishReady=jest.fn(async()=>({state:'READY'}));internals.source=jest.fn(async()=>bytes);
+ const lock=jest.spyOn(drafts,'lockAuthorizedDraft').mockResolvedValue({id:'attachment',state:'PENDING',format:'TEXT',display_filename:'source.txt'} as never),read=jest.spyOn(drafts,'readDraftStatus').mockResolvedValue({state:'READY'} as never);
+ const access={ids:{processingOwner:'owner'},stage:async(work:(c:PoolClient)=>Promise<any>)=>work(client),claim:async(work:(c:PoolClient)=>Promise<any>)=>work(client),scope:{observeModeration:async(invoke:()=>Promise<string>)=>invoke(),readTicket:()=>({}),seal:async()=>({})},publish:async(_proof:unknown,work:(c:PoolClient,ensure:()=>Promise<void>)=>Promise<any>)=>{const result=await work(client,async()=>{});published=true;return result;},failure:jest.fn(async()=>{})} as unknown as TextFinalizationAccess;
+ let result:unknown,failure:unknown,projectionCalls=0;try{result=await internals.execute({actorId:'actor',attachmentId:'attachment',reauthorize:async()=>{if(published)throw nativeFailure;}},access);}catch(error){failure=error;}finally{projectionCalls=read.mock.calls.length;lock.mockRestore();read.mockRestore();}
+ expect(published).toBe(true);expect(result).toBeUndefined();expect(failure).toBe(nativeFailure);expect(projectionCalls).toBe(0);
 });

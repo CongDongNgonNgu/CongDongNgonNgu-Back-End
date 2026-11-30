@@ -53,28 +53,32 @@ export class AttachmentFinalizationLedger {
   const source=(await client.query<ObjectRow>("SELECT * FROM attachment_objects WHERE attachment_id=$1 AND id=$2 AND variant='source' FOR UPDATE",[row.id,row.source_object_id])).rows[0];
   if(!source||source.content_type!=='application/octet-stream'||Number(source.byte_count)!==Number(row.expected_bytes))return conflict();return stored(source);
  }
- async claimProcessing(client:PoolClient,actor:string,attachmentId:string):Promise<AttachmentProcessingFence>{
+ async claimProcessing(client:PoolClient,actor:string,attachmentId:string,planned?:{processingOwner:string}):Promise<AttachmentProcessingFence>{
+  if(arguments.length>=4&&(!planned||Reflect.ownKeys(planned).length!==1||!Object.hasOwn(planned,'processingOwner')))return conflict();if(planned)uuid(planned.processingOwner);
   const row=await this.locked(client,actor,attachmentId);
   if(row.state!=='PENDING'||!row.pending_slot_held||row.lease_owner!==null||row.normalized_object_id||row.thumbnail_object_id)return conflict();
   const source=await this.source(client,row);
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND variant<>'source' AND status<>'DELETED' LIMIT 1",[row.id])).rowCount)return conflict();
   const lease=(await client.query<{owner:string|null;attachment_id:string|null;expires_at:Date|null}>('SELECT * FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];
   if(!lease||lease.owner!==null||lease.attachment_id!==null||lease.expires_at!==null)return conflict();
-  const leaseOwner=randomUUID(),next=(await client.query<{version:string;lease_expires_at:Date}>(`UPDATE attachments SET lease_owner=$2,lease_expires_at=clock_timestamp()+$3*interval '1 millisecond',version=version+1 WHERE id=$1 RETURNING version,lease_expires_at`,[row.id,leaseOwner,L.processingLeaseMs])).rows[0];
+  const leaseOwner=planned?.processingOwner??randomUUID(),next=(await client.query<{version:string;lease_expires_at:Date}>(`UPDATE attachments SET lease_owner=$2,lease_expires_at=clock_timestamp()+$3*interval '1 millisecond',version=version+1 WHERE id=$1 RETURNING version,lease_expires_at`,[row.id,leaseOwner,L.processingLeaseMs])).rows[0];
   await client.query('UPDATE attachment_processing_lease SET owner=$1,attachment_id=$2,expires_at=$3 WHERE singleton',[leaseOwner,row.id,next.lease_expires_at]);
   return {attachmentId:row.id,attachmentVersion:Number(next.version),leaseOwner,source};
  }
- async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>):Promise<AttachmentPreparedArtifacts>{
+ async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:{objectId:string;attemptId:string;claimId:string}):Promise<AttachmentPreparedArtifacts>{
+  if(arguments.length>=6&&(!planned||Reflect.ownKeys(planned).length!==3||!['objectId','attemptId','claimId'].every(k=>Object.hasOwn(planned!,k))))return conflict();if(planned)Object.values(planned).forEach(uuid);
   const facts=processorProofFacts(proof),row=await this.locked(client,actor,fence.attachmentId);this.fence(row,fence);const source=await this.source(client,row);
   if(!exact(source,fence.source)||facts.format!==row.format||facts.sourceBytes!==Number(row.expected_bytes)||facts.sourceSha256!==source.sha256||facts.filename!==row.display_filename||facts.mime!==row.declared_mime||row.normalized_object_id||row.thumbnail_object_id)return conflict();
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND variant<>'source' AND status<>'DELETED' LIMIT 1",[row.id])).rowCount)return conflict();
-  const attempt=randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
-  for(const {artifact,id} of entries){await client.query('INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,row.id,attempt,artifact.variant,artifact.sha256,artifact.sizeBytes,artifact.contentType]);const claim=await this.objects.claimPut(client,row.id,id,fence,randomUUID());claims.push(bindSupervision?await bindSupervision(claim):claim);}
+  if(planned&&(facts.format!=='TEXT'||facts.artifacts.length!==1||facts.artifacts[0].variant!=='normalized'||facts.artifacts[0].sizeBytes>65536))return conflict();
+  const attempt=planned?.attemptId??randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:planned?.objectId??randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
+  for(const {artifact,id} of entries){await client.query('INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,row.id,attempt,artifact.variant,artifact.sha256,artifact.sizeBytes,artifact.contentType]);const claim=await this.objects.claimPut(client,row.id,id,fence,planned?.claimId??randomUUID());claims.push(bindSupervision?await bindSupervision(claim):claim);}
   await this.singleton(client,row,fence);
   const frozen=Object.freeze({claims:Object.freeze(structuredClone(claims))}) as unknown as AttachmentPreparedArtifacts;
   plans.set(frozen,{fence:structuredClone(fence),facts,claims:structuredClone(claims)});return frozen;
  }
- async publishReady(client:PoolClient,actor:string,prepared:AttachmentPreparedArtifacts,verifiedHeads:readonly AttachmentStoredObject[]):Promise<{state:'READY'}>{
+ async publishReady(client:PoolClient,actor:string,prepared:AttachmentPreparedArtifacts,verifiedHeads:readonly AttachmentStoredObject[],controlled?:{ensureSource:()=>Promise<void>}):Promise<{state:'READY'}>{
+  if(arguments.length>=5&&(!controlled||typeof controlled.ensureSource!=='function'))return conflict();
   const plan=plans.get(prepared);if(!plan)return conflict();const {fence,facts,claims}=plan,row=await this.locked(client,actor,fence.attachmentId);
   const selected=Object.fromEntries(claims.map(claim=>[claim.manifest.locator.kind,claim.objectId]));
   if(row.state==='READY'){if(row.normalized_object_id!==selected.normalized||row.thumbnail_object_id!==(selected.thumbnail??null)||row.source_object_id!==fence.source.locator.objectId)return conflict();return {state:'READY'};}
@@ -88,7 +92,7 @@ export class AttachmentFinalizationLedger {
    const artifact=facts.artifacts.find(a=>a.variant===object.variant),claim=claims.find(c=>c.objectId===object.id);
    if(!artifact||!claim||object.put_claim!==claim.claimId||object.byte_count!==String(artifact.sizeBytes)||object.sha256!==artifact.sha256||object.content_type!==artifact.contentType||!exact({...claim.manifest,version:receipt.version},receipt))return conflict();
   }
-  await client.query(`INSERT INTO attachment_cleanup_jobs(id,attachment_id,object_id,reason) VALUES($1,$2,$3,'ORPHAN') ON CONFLICT(object_id) WHERE completed_at IS NULL DO NOTHING`,[randomUUID(),row.id,row.source_object_id]);
+  if(controlled)await controlled.ensureSource();else await client.query(`INSERT INTO attachment_cleanup_jobs(id,attachment_id,object_id,reason) VALUES($1,$2,$3,'ORPHAN') ON CONFLICT(object_id) WHERE completed_at IS NULL DO NOTHING`,[randomUUID(),row.id,row.source_object_id]);
   // Quota rows precede singleton lease. A late lease conflict rolls back the quota
   // mutation and every DB effect; never release physical byte/metadata debt here.
   await this.quotas.changeCapacity(client,actor,{pendingDelta:-1});await this.singleton(client,row,fence);
