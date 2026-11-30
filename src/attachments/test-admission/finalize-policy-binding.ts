@@ -1,3 +1,7 @@
+import type {
+  ControlledFinalizeStatuses,
+  ControlledFinalizeStatusContext,
+} from "./controlled-finalize-status";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../../auth/guards/access-token.guard";
 import type { PinnedDeclarations } from "./pinned-declarations";
@@ -26,6 +30,7 @@ export class FinalizePolicyBinding {
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
     private readonly finalizations: ControlledTextFinalizations,
+    private readonly statuses?: Pick<ControlledFinalizeStatuses, "issue">,
   ) {
     this.policies = Object.freeze(
       lowered.policies.map((p) =>
@@ -47,7 +52,9 @@ export class FinalizePolicyBinding {
     req: AuthenticatedRequest,
     attachmentId: string,
     res: Response,
-  ): Promise<ControlledTextFinalizationContext> {
+  ): Promise<
+    ControlledTextFinalizationContext | ControlledFinalizeStatusContext
+  > {
     if (
       res.destroyed ||
       res.writableEnded ||
@@ -86,7 +93,7 @@ export class FinalizePolicyBinding {
       const matches = this.declarations.operations.filter(
         (o) =>
           o.kind === "FINALIZE" &&
-          o.attemptKeys.length === 1 &&
+          (o.attemptKeys.length === 1 || o.producerAttemptKey !== undefined) &&
           o.attachmentId === attachmentId &&
           o.principal.kind === "ACTOR" &&
           o.principal.actorId === actorId &&
@@ -101,12 +108,29 @@ export class FinalizePolicyBinding {
         )
       )
         return fail();
+      const producer =
+        operation.producerAttemptKey ??
+        (operation.attemptKeys.length === 1
+          ? operation.attemptKeys[0]
+          : undefined);
       const policy = this.policies.find((p) => p.policyKey === operation.key),
         expected = this.candidates.find((c) => c.key === policy?.candidateKey);
       if (
         !policy ||
-        policy.instances.length !== 1 ||
-        policy.instances[0].policyAttemptKey !== operation.attemptKeys[0] ||
+        !producer ||
+        (operation.attemptKeys.length > 1 && !this.statuses) ||
+        policy.instances.length !== operation.attemptKeys.length ||
+        new Set(policy.instances.map((i) => i.policyAttemptKey)).size !==
+          operation.attemptKeys.length ||
+        new Set(policy.instances.map((i) => i.instanceKey)).size !==
+          operation.attemptKeys.length ||
+        policy.instances[0]?.policyAttemptKey !== producer ||
+        policy.instances.some(
+          (i) =>
+            !operation.attemptKeys.includes(i.policyAttemptKey) ||
+            i.finalizationMode !==
+              (i.policyAttemptKey === producer ? "PRODUCER" : "STATUS_ONLY"),
+        ) ||
         policy.candidateKey !== receipt.candidateKey ||
         !expected ||
         expected.method !== "POST" ||
@@ -118,6 +142,11 @@ export class FinalizePolicyBinding {
         policyKey: policy.policyKey,
         instanceKeys: policy.instances.map((i) => i.instanceKey),
       });
+      const selected = policy.instances.find(
+        (i) =>
+          i.instanceKey === h.operationKey &&
+          i.policyAttemptKey === h.policyAttemptKey,
+      );
       if (
         this.ledger.requireMatchedBoundOperation(h) !== h ||
         req.aborted ||
@@ -127,8 +156,7 @@ export class FinalizePolicyBinding {
         h.attemptKey !== receipt.attemptKey ||
         h.attachmentId !== attachmentId ||
         h.policyKey !== policy.policyKey ||
-        h.policyAttemptKey !== policy.instances[0].policyAttemptKey ||
-        h.operationKey !== policy.instances[0].instanceKey ||
+        !selected ||
         h.candidateKey !== expected.key ||
         (
           [
@@ -142,6 +170,10 @@ export class FinalizePolicyBinding {
         ).some((k) => h.candidate[k] !== expected[k])
       )
         return fail();
+      if (selected!.finalizationMode === "STATUS_ONLY") {
+        if (!this.statuses) return fail();
+        return this.statuses.issue(h, { actorId, sessionId }, abort.signal);
+      }
       return this.finalizations.issue(
         h,
         {

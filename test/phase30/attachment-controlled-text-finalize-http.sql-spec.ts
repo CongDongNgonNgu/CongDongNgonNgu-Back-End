@@ -1,3 +1,4 @@
+import type { ControlledFinalizeStatusContext } from "../../src/attachments/test-admission/controlled-finalize-status";
 import { Readable } from "node:stream";
 import {
   PutObjectCommand,
@@ -112,7 +113,13 @@ describe("native controlled TEXT source to genuine READY with original observati
   ) => Promise<any>;
   async function fixture(
     ordinary = false,
-    proofOptions: { send?: Send; expiresInMs?: number; payload?: string } = {},
+    proofOptions: {
+      send?: Send;
+      expiresInMs?: number;
+      payload?: string;
+      statusAttempts?: number;
+      beforeSend?: (command: unknown) => Promise<void>;
+    } = {},
   ) {
     const payload = proofOptions.payload ?? "abc",
       sourceBytes = Buffer.byteLength(payload);
@@ -161,6 +168,7 @@ describe("native controlled TEXT source to genuine READY with original observati
       { bytes: Buffer; Metadata: Record<string, string>; ETag: string }
     >();
     const send = jest.fn(async (command: unknown) => {
+      await proofOptions.beforeSend?.(command);
       if (command instanceof PutObjectCommand) {
         const chunks: Buffer[] = [];
         for await (const part of command.input.Body as Readable)
@@ -210,13 +218,13 @@ describe("native controlled TEXT source to genuine READY with original observati
       temporaryRoot,
       controlled: executor,
     });
-    const finalizations = ledger.controlledTextFinalizations(),
-      finalizeService = new AttachmentFinalizeService(
-        pool,
-        storage,
-        capabilities,
-        { controlled: finalizations },
-      );
+    const finalizations = ledger.controlledTextFinalizations();
+    let finalizeService = new AttachmentFinalizeService(
+      pool,
+      storage,
+      capabilities,
+      { controlled: finalizations },
+    );
     let accounting: RequestAccounting | undefined,
       binder: SourceUploadPolicyBinding | undefined,
       finalizeBinder: FinalizePolicyBinding | undefined;
@@ -227,7 +235,8 @@ describe("native controlled TEXT source to genuine READY with original observati
       ) => service.upload(input, context),
       finalize: (
         input: Parameters<AttachmentFinalizeService["finalize"]>[0],
-        context: ControlledTextFinalizationContext,
+        context:
+          ControlledTextFinalizationContext | ControlledFinalizeStatusContext,
       ) =>
         ordinary
           ? ordinaryRuntime.finalize(input, context)
@@ -430,6 +439,29 @@ describe("native controlled TEXT source to genuine READY with original observati
       (
         root.operations.find((o) => o.kind === "FINALIZE")!.slotKeys as string[]
       ).push("processing-owner");
+      if (proofOptions.statusAttempts) {
+        Object.assign(
+          root.operations.find((o) => o.kind === "FINALIZE")!,
+          {
+            producerAttemptKey: "z-producer",
+            attemptKeys: [
+              "z-producer",
+              ...Array.from(
+                { length: proofOptions.statusAttempts },
+                (_, i) => "a-status-" + i,
+              ),
+            ],
+            statusCharges: {
+              authenticatedRequests: 1,
+              anonymousRequests: 0,
+              ingressBytes: 0,
+              authenticatedEgressBytes: 0,
+              anonymousEgressBytes: 0,
+              processingAttempts: 0,
+            },
+          },
+        );
+      }
       const now = (
         (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
       ).getTime();
@@ -465,6 +497,16 @@ describe("native controlled TEXT source to genuine READY with original observati
       const declarations = validatePinnedDeclarations(options)!,
         lowered = lowerPinnedRequestPlan(declarations),
         p = lowered.prepared;
+      const statuses = proofOptions.statusAttempts
+        ? ledger.controlledFinalizeStatuses(declarations, lowered)
+        : undefined;
+      if (statuses)
+        finalizeService = new AttachmentFinalizeService(
+          pool,
+          storage,
+          capabilities,
+          { controlled: finalizations, controlledStatuses: statuses },
+        );
       await ledger.prepare(p);
       const tuple: ControlTuple = {
         runId: p.runId,
@@ -511,6 +553,7 @@ describe("native controlled TEXT source to genuine READY with original observati
         accounting,
         ledger,
         finalizations,
+        statuses,
       );
       const issue = jest.spyOn(finalizations, "issue"),
         authenticate = jest.spyOn(sessions, "authenticate");
@@ -551,6 +594,8 @@ describe("native controlled TEXT source to genuine READY with original observati
       return {
         app,
         close,
+        prepared: p,
+        prepare: (value: typeof p) => ledger.prepare(value),
         expiresAt: p.expiresAt,
         retry: () => service.retryControlledRetirements(),
         credentials,
@@ -587,6 +632,396 @@ describe("native controlled TEXT source to genuine READY with original observati
       .expect(200);
   const finalizeUrl = (f: Awaited<ReturnType<typeof fixture>>) =>
     "/api/v1/attachments/" + f.attachmentId + "/finalize";
+  const finalizeCall = (f: Awaited<ReturnType<typeof fixture>>) =>
+    request(f.app.getHttpServer())
+      .post(finalizeUrl(f))
+      .set("Authorization", "Bearer " + f.credentials.accessToken);
+  it("admission SQL rejects mode mixing below JS preparation and keeps sealed mode immutable", async () => {
+    let mutation: "NULL_MIX" | "BAD_MODE" | "WRONG_STATUS_CHARGE" | undefined;
+    const f = await fixture(false, {
+      statusAttempts: 1,
+      send: async (c, sql, values) => {
+        let actual = values;
+        if (
+          mutation &&
+          sql.includes("INSERT INTO") &&
+          sql.includes("bound_operations(") &&
+          values?.[9] === "STATUS_ONLY"
+        ) {
+          actual = [...values];
+          if (mutation === "NULL_MIX") actual[9] = null;
+          if (mutation === "BAD_MODE") actual[9] = "PRODUCER";
+          if (mutation === "WRONG_STATUS_CHARGE") actual[5] = 1;
+        }
+        return c.query(sql, actual);
+      },
+    });
+    try {
+      // Exact owned-schema adversarial SQL metadata proof only; this creates no
+      // private producer/context authority and sends no provider commands.
+      for (const mode of [
+        "NULL_MIX",
+        "BAD_MODE",
+        "WRONG_STATUS_CHARGE",
+      ] as const) {
+        const remap = new Map<string, string>();
+        const q = JSON.parse(
+          JSON.stringify(f.prepared).replace(
+            /[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/g,
+            (id) => {
+              if (!remap.has(id)) remap.set(id, randomUUID());
+              return remap.get(id)!;
+            },
+          ),
+        );
+        q.manifestSha256 = createHash("sha256")
+          .update(randomUUID())
+          .digest("hex");
+        mutation = undefined;
+        await expect(f.prepare(q)).resolves.toBeUndefined();
+        const other = JSON.parse(
+          JSON.stringify(q)
+            .split(q.runId)
+            .join(randomUUID())
+            .replace(q.activationId, randomUUID()),
+        );
+        other.manifestSha256 = createHash("sha256")
+          .update(randomUUID())
+          .digest("hex");
+        // Remap every slot/object identity as well, preserving the complete graph.
+        const ids = new Map<string, string>();
+        const invalid = JSON.parse(
+          JSON.stringify(other).replace(
+            /[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/g,
+            (id) => {
+              if (!ids.has(id)) ids.set(id, randomUUID());
+              return ids.get(id)!;
+            },
+          ),
+        );
+        mutation = mode;
+        await expect(f.prepare(invalid)).rejects.toThrow();
+        mutation = undefined;
+        expect(
+          (
+            await db.pool.query(
+              "SELECT 1 FROM " + table("runs") + " WHERE run_id=$1",
+              [invalid.runId],
+            )
+          ).rowCount,
+        ).toBe(0);
+        await expect(
+          db.pool.query(
+            "UPDATE " +
+              table("bound_operations") +
+              " SET finalization_mode=NULL WHERE run_id=$1 AND finalization_mode='STATUS_ONLY'",
+            [q.runId],
+          ),
+        ).rejects.toThrow();
+      }
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      mutation = undefined;
+      await f.close();
+    }
+  }, 90000);
+  const actorReadRate = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    Number(
+      (
+        await db.pool.query(
+          "SELECT COALESCE(sum(used),0) AS n FROM attachment_quota_counters WHERE kind='ACTOR' AND subject=$1 AND action='read'",
+          [f.user.id],
+        )
+      ).rows[0].n,
+    );
+  it("native STATUS reports historical READY without another producer, SDK call or cleanup identity", async () => {
+    const f = await fixture(false, { statusAttempts: 2 });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(200);
+      const rateBefore = await actorReadRate(f);
+      const calls = f.send.mock.calls.length,
+        jobs = (await f.state()).jobs;
+      for (let i = 0; i < 2; i++) {
+        const result = await finalizeCall(f).expect(200);
+        expect(result.body.data).toMatchObject({
+          id: f.attachmentId,
+          state: "READY",
+        });
+      }
+      expect(await actorReadRate(f)).toBe(rateBefore + 2);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 4,
+        processingAttempts: 1,
+        ingressBytes: 3,
+      });
+      const ops = (
+        await db.pool.query(
+          "SELECT policy_attempt_key,processing_attempts,slot_count,state FROM " +
+            table("bound_operations") +
+            " WHERE run_id=$1 AND policy_key=$2 ORDER BY operation_key",
+          [f.runId, "finalize"],
+        )
+      ).rows;
+      expect(ops).toEqual([
+        {
+          policy_attempt_key: "z-producer",
+          processing_attempts: 1,
+          slot_count: 5,
+          state: "BOUND",
+        },
+        {
+          policy_attempt_key: "a-status-0",
+          processing_attempts: 0,
+          slot_count: 0,
+          state: "BOUND",
+        },
+        {
+          policy_attempt_key: "a-status-1",
+          processing_attempts: 0,
+          slot_count: 0,
+          state: "BOUND",
+        },
+      ]);
+      await finalizeCall(f).expect(503);
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 4,
+        processingAttempts: 1,
+      });
+    } finally {
+      await f.close();
+    }
+  }, 90000);
+  it("native STATUS observes busy PENDING while the original source HEAD remains blocked", async () => {
+    let entered!: () => void,
+      release!: () => void,
+      blocked = false;
+    const started = new Promise<void>((r) => {
+        entered = r;
+      }),
+      pending = new Promise<void>((r) => {
+        release = r;
+      });
+    const f = await fixture(false, {
+      statusAttempts: 1,
+      beforeSend: async (command) => {
+        if (!blocked && command instanceof HeadObjectCommand) {
+          blocked = true;
+          entered();
+          await pending;
+        }
+      },
+    });
+    let work: Promise<any> | undefined;
+    try {
+      await upload(f);
+      work = finalizeCall(f).then((r) => r);
+      await started;
+      const calls = f.send.mock.calls.length,
+        result = await finalizeCall(f).expect(200);
+      expect(result.body.data).toMatchObject({
+        id: f.attachmentId,
+        state: "PENDING",
+      });
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      release();
+      expect((await work).status).toBe(200);
+      expect(await actorReadRate(f)).toBe(2);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 3,
+        processingAttempts: 1,
+      });
+    } finally {
+      release();
+      await work?.catch(() => {});
+      await f.close();
+    }
+  }, 90000);
+  it("native STATUS reports exact READY after producer publication acknowledgement loss without reallocation", async () => {
+    let publishing = false,
+      lost = false;
+    const f = await fixture(false, {
+      statusAttempts: 1,
+      send: async (c, sql, values) => {
+        if (sql.includes("UPDATE attachments SET state='READY'"))
+          publishing = true;
+        const result = await c.query(sql, values);
+        if (publishing && !lost && sql === "COMMIT") {
+          lost = true;
+          throw Error("SYNTHETIC_READY_ACK_LOST");
+        }
+        return result;
+      },
+    });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(503);
+      expect(lost).toBe(true);
+      const calls = f.send.mock.calls.length,
+        jobs = (await f.state()).jobs;
+      expect(jobs).toEqual([{ id: f.job }]);
+      const result = await finalizeCall(f).expect(200);
+      expect(result.body.data).toMatchObject({
+        id: f.attachmentId,
+        state: "READY",
+      });
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 3,
+        processingAttempts: 1,
+      });
+    } finally {
+      await f.close();
+    }
+  }, 90000);
+  it("native family guard denials consume finite coarse attempts without issuing STATUS or another producer", async () => {
+    const f = await fixture(false, { statusAttempts: 3 });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(200);
+      const calls = f.send.mock.calls.length,
+        jobs = (await f.state()).jobs,
+        rate = await actorReadRate(f);
+      await request(f.app.getHttpServer())
+        .post(finalizeUrl(f))
+        .set("Authorization", "Bearer invalid")
+        .expect(401);
+      await request(f.app.getHttpServer())
+        .post(finalizeUrl(f) + "?unexpected=1")
+        .set("Authorization", "Bearer " + f.credentials.accessToken)
+        .expect(400);
+      await finalizeCall(f)
+        .set("Cookie", "cdn_refresh=synthetic-present-cookie")
+        .expect(403);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect(await actorReadRate(f)).toBe(rate);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 5,
+        processingAttempts: 1,
+      });
+      const modes = (
+        await db.pool.query(
+          "SELECT state FROM " +
+            table("bound_operations") +
+            " WHERE run_id=$1 AND finalization_mode='STATUS_ONLY'",
+          [f.runId],
+        )
+      ).rows;
+      expect(modes).toEqual([
+        { state: "AVAILABLE" },
+        { state: "AVAILABLE" },
+        { state: "AVAILABLE" },
+      ]);
+      await finalizeCall(f).expect(503);
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 5,
+        processingAttempts: 1,
+      });
+    } finally {
+      await f.close();
+    }
+  }, 90000);
+  it.each([
+    "NATIVE_SESSION",
+    "CURRENT_ACL",
+    "RATE_ACK_LOST",
+    "RUN_CLOSE",
+  ] as const)(
+    "native STATUS denies %s after committed read-rate without returning DTO or restarting production",
+    async (mode) => {
+      let armed = false,
+        rate = false,
+        fired = false,
+        afterRate!: () => Promise<void>;
+      const f = await fixture(false, {
+        statusAttempts: 1,
+        send: async (c, sql, values) => {
+          if (
+            armed &&
+            sql.startsWith("UPDATE attachment_quota_counters SET used=") &&
+            values?.[2] === "read"
+          )
+            rate = true;
+          const result = await c.query(sql, values);
+          if (armed && rate && sql === "COMMIT") {
+            armed = false;
+            fired = true;
+            await afterRate();
+          }
+          return result;
+        },
+      });
+      try {
+        await upload(f);
+        await finalizeCall(f).expect(200);
+        const calls = f.send.mock.calls.length,
+          jobs = (await f.state()).jobs,
+          before = await actorReadRate(f);
+        afterRate = async () => {
+          if (mode === "NATIVE_SESSION")
+            await f.sessions.logout(f.credentials.sessionId, {
+              append: () => {},
+            } as unknown as Response);
+          if (mode === "CURRENT_ACL")
+            await db.pool.query(
+              "UPDATE users SET status='DISABLED' WHERE id=$1",
+              [f.user.id],
+            );
+          if (mode === "RUN_CLOSE")
+            await db.pool.query(
+              "UPDATE " + table("runs") + " SET state='CLOSED' WHERE run_id=$1",
+              [f.runId],
+            );
+          if (mode === "RATE_ACK_LOST")
+            throw Error("SYNTHETIC_STATUS_RATE_ACK_LOST");
+        };
+        armed = true;
+        const result = await finalizeCall(f).expect(
+          mode === "NATIVE_SESSION" ? 401 : mode === "CURRENT_ACL" ? 404 : 503,
+        );
+        expect(fired).toBe(true);
+        expect(result.body.data?.state).toBeUndefined();
+        expect(await actorReadRate(f)).toBe(before + 1);
+        expect(f.send).toHaveBeenCalledTimes(calls);
+        expect((await f.state()).jobs).toEqual(jobs);
+        expect(f.issue).toHaveBeenCalledTimes(1);
+        expect((await f.state()).counters).toMatchObject({
+          authenticatedRequests: 3,
+          processingAttempts: 1,
+        });
+        expect(
+          (
+            await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
+              f.attachmentId,
+            ])
+          ).rows[0].state,
+        ).toBe("READY");
+        expect(
+          (
+            await db.pool.query(
+              "SELECT state FROM " +
+                table("bound_operations") +
+                " WHERE run_id=$1 AND policy_attempt_key=$2",
+              [f.runId, "a-status-0"],
+            )
+          ).rows,
+        ).toEqual([{ state: "BOUND" }]);
+      } finally {
+        armed = false;
+        await f.close();
+      }
+    },
+    90000,
+  );
   it("performs genuine UTF-8 normalization and original observed source reads before exact READY/source ORPHAN publication", async () => {
     const f = await fixture(false, { payload: "\ufeffa" });
     try {

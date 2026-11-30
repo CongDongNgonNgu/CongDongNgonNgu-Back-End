@@ -19,6 +19,8 @@ export interface LoweredPolicy {
     readonly instanceKey: string;
     readonly policyAttemptKey: string;
     readonly initiationMode?: "CREATE_ALLOWED" | "REPLAY_ONLY";
+    /** Declared correlation only; zero slots do not confer STATUS authority. */
+    readonly finalizationMode?: "PRODUCER" | "STATUS_ONLY";
   }[];
 }
 export interface LoweredRequestPlan {
@@ -71,7 +73,10 @@ export function lowerPinnedRequestPlan(
         (policy.slotKeys.length > 0 &&
           policy.attemptKeys.length !== 1 &&
           !(
-            policy.kind === "INITIATE" && policy.creatorAttemptKey !== undefined
+            (policy.kind === "INITIATE" &&
+              policy.creatorAttemptKey !== undefined) ||
+            (policy.kind === "FINALIZE" &&
+              policy.producerAttemptKey !== undefined)
           ))
       )
         return fail();
@@ -103,7 +108,9 @@ export function lowerPinnedRequestPlan(
       const creator =
         policy.kind === "INITIATE"
           ? (policy.creatorAttemptKey ?? policy.attemptKeys[0])
-          : undefined;
+          : policy.kind === "FINALIZE"
+            ? policy.producerAttemptKey
+            : undefined;
       const ordered = [...policy.attemptKeys].sort(compare);
       if (creator !== undefined)
         ordered.sort((a, b) =>
@@ -114,7 +121,10 @@ export function lowerPinnedRequestPlan(
         const instanceKey =
           "policy-i" + String(operations.length).padStart(3, "0");
         const slotKeys =
-          policy.kind === "INITIATE" && policyAttemptKey !== creator
+          (policy.kind === "INITIATE" ||
+            (policy.kind === "FINALIZE" &&
+              policy.producerAttemptKey !== undefined)) &&
+          policyAttemptKey !== creator
             ? []
             : [...policy.slotKeys].sort(compare);
         for (const slotKey of slotKeys) {
@@ -129,24 +139,40 @@ export function lowerPinnedRequestPlan(
           transferred.add(slotKey);
           slots.push({ ...s, operationKey: instanceKey });
         }
+        const charges =
+          policy.kind === "FINALIZE" &&
+          policy.producerAttemptKey !== undefined &&
+          policyAttemptKey !== creator
+            ? policy.statusCharges!
+            : policy.charges;
         operations.push({
           key: instanceKey,
           policyKey: policy.key,
           policyAttemptKey,
           attachmentId: policy.attachmentId,
-          ingressBytes: policy.charges.ingressBytes,
+          ingressBytes: charges.ingressBytes,
           egressBytes:
-            policy.charges[
+            charges[
               policy.principal.kind === "ANON"
                 ? "anonymousEgressBytes"
                 : "authenticatedEgressBytes"
             ],
-          processingAttempts: policy.charges.processingAttempts,
+          processingAttempts: charges.processingAttempts,
           slotKeys,
+          ...(policy.kind==='FINALIZE'&&policy.producerAttemptKey!==undefined?{finalizationMode:policyAttemptKey===creator?('PRODUCER' as const):('STATUS_ONLY' as const)}:{}),
         });
         return Object.freeze({
           instanceKey,
           policyAttemptKey,
+          ...(policy.kind === "FINALIZE"
+            ? {
+                finalizationMode:
+                  policy.producerAttemptKey === undefined ||
+                  policyAttemptKey === creator
+                    ? ("PRODUCER" as const)
+                    : ("STATUS_ONLY" as const),
+              }
+            : {}),
           ...(policy.kind === "INITIATE"
             ? {
                 initiationMode:
@@ -233,8 +259,11 @@ export function lowerPinnedRequestPlan(
                 const target = policies.find(
                   (p) => p.policyKey === entry.retirementOperationKey,
                 );
-                if (!target || target.instances.length !== 1) return fail();
-                return target.instances[0].instanceKey;
+                const producers = target?.instances.filter(
+                  (i) => i.finalizationMode === "PRODUCER",
+                );
+                if (!producers || producers.length !== 1) return fail();
+                return producers[0].instanceKey;
               })(),
             }
           : {}),
@@ -255,10 +284,14 @@ export function lowerPinnedRequestPlan(
             o.variant === "normalized" &&
             o.attachmentId === entry.attachmentId,
         ),
-        slot = sourceSlots.get(entry.jobSlotKey);
+        slot = sourceSlots.get(entry.jobSlotKey),
+        producer = policy?.instances.filter(
+          (i) => i.finalizationMode === "PRODUCER",
+        );
       if (
         !policy ||
-        policy.instances.length !== 1 ||
+        !producer ||
+        producer.length !== 1 ||
         !object ||
         object.objectId !== entry.objectId ||
         !slot ||
@@ -269,7 +302,7 @@ export function lowerPinnedRequestPlan(
       )
         return fail();
       const operation = operations.find(
-          (o) => o.key === policy.instances[0].instanceKey,
+          (o) => o.key === producer[0].instanceKey,
         )!,
         mapped = slots.filter((s) => s.operationKey === operation.key),
         roles = [
@@ -344,6 +377,22 @@ export function lowerPinnedRequestPlan(
         return [axis, value];
       }),
     ) as PreparedRun["limits"];
+    const maxByAttempt = new Map<string, number>();
+    for (const edge of edges) {
+      const operation = operations.find((o) => o.key === edge.operationKey)!;
+      maxByAttempt.set(
+        edge.attemptKey,
+        Math.max(
+          maxByAttempt.get(edge.attemptKey) ?? 0,
+          operation.processingAttempts,
+        ),
+      );
+    }
+    if (
+      [...maxByAttempt.values()].reduce((sum, n) => sum + n, 0) >
+      limits.processingAttempts
+    )
+      return fail();
     const prepared: PreparedRun = {
       runId: declarations.envelope.runId,
       activationId: declarations.envelope.activationId,

@@ -85,6 +85,11 @@ export function catalogueFromValidatedOperations(
     >();
     for (const operation of operations) {
       const [method, path] = route(operation);
+      const schedules =
+        operation.kind === "FINALIZE" &&
+        operation.producerAttemptKey !== undefined
+          ? [operation.charges, operation.statusCharges!]
+          : [operation.charges];
       const authClass = operation.principal.kind === "ANON" ? "ANON" : "AUTH";
       const signature = JSON.stringify([method, path, authClass]);
       const group = groups.get(signature) ?? {
@@ -98,15 +103,18 @@ export function catalogueFromValidatedOperations(
       };
       group.ingressBytes = Math.max(
         group.ingressBytes,
-        operation.charges.ingressBytes,
+        ...schedules.map((c) => c.ingressBytes),
       );
       group.egressBytes = Math.max(
         group.egressBytes,
-        operation.charges[
-          authClass === "ANON"
-            ? "anonymousEgressBytes"
-            : "authenticatedEgressBytes"
-        ],
+        ...schedules.map(
+          (c) =>
+            c[
+              authClass === "ANON"
+                ? "anonymousEgressBytes"
+                : "authenticatedEgressBytes"
+            ],
+        ),
       );
       group.attemptCount += operation.attemptKeys.length;
       group.policies.push(

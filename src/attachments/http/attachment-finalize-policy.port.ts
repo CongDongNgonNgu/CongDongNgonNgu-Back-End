@@ -1,3 +1,4 @@
+import type {ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../../auth/guards/access-token.guard";
 import type { ControlledTextFinalizationContext } from "../test-admission/controlled-text-finalize";
@@ -7,5 +8,5 @@ export interface AttachmentFinalizePolicy {
     req: AuthenticatedRequest,
     attachmentId: string,
     res: Response,
-  ): Promise<ControlledTextFinalizationContext>;
+  ): Promise<ControlledTextFinalizationContext|ControlledFinalizeStatusContext>;
 }
