@@ -1,3 +1,4 @@
+import type {ControlledCompletedUploadReplayContext} from '../test-admission/controlled-completed-upload-replay';
 import type {ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import type {ControlledTextFinalizationContext} from '../test-admission/controlled-text-finalize';
 import {ATTACHMENT_FINALIZE_POLICY,type AttachmentFinalizePolicy} from './attachment-finalize-policy.port';
@@ -26,7 +27,7 @@ import {ATTACHMENT_REQUEST_POLICY,type AttachmentRequestPolicy} from './attachme
 export const ATTACHMENT_HTTP_APPLICATION='ATTACHMENT_HTTP_APPLICATION';
 export interface AttachmentHttpApplication extends Pick<AttachmentReadService,'metadata'|'patchMetadata'|'delete'|'read'> {
  initiate(refresh:()=>Promise<string|null>,input:unknown,context?:ControlledInitiationContext):Promise<unknown>;
- upload(input:Parameters<AttachmentUploadService['upload']>[0],context?:ControlledSourceUploadContext):ReturnType<AttachmentUploadService['upload']>;
+ upload(input:Parameters<AttachmentUploadService['upload']>[0],context?:ControlledSourceUploadContext|ControlledCompletedUploadReplayContext):ReturnType<AttachmentUploadService['upload']>;
  finalize(input:Parameters<AttachmentFinalizeService['finalize']>[0],context?:ControlledTextFinalizationContext|ControlledFinalizeStatusContext):ReturnType<AttachmentFinalizeService['finalize']>;
 }
 const uuid=()=>new ParseUUIDPipe({version:'4'});

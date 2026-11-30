@@ -20,6 +20,7 @@ export interface LoweredPolicy {
     readonly policyAttemptKey: string;
     readonly initiationMode?: "CREATE_ALLOWED" | "REPLAY_ONLY";
     /** Declared correlation only; zero slots do not confer STATUS authority. */
+    readonly sourceUploadMode?: "CREATE_SOURCE" | "COMPLETED_REPLAY";
     readonly finalizationMode?: "PRODUCER" | "STATUS_ONLY";
   }[];
 }
@@ -73,8 +74,8 @@ export function lowerPinnedRequestPlan(
         (policy.slotKeys.length > 0 &&
           policy.attemptKeys.length !== 1 &&
           !(
-            (policy.kind === "INITIATE" &&
-              policy.creatorAttemptKey !== undefined) ||
+            (["INITIATE","UPLOAD"].includes(policy.kind) &&
+              "creatorAttemptKey" in policy && policy.creatorAttemptKey !== undefined) ||
             (policy.kind === "FINALIZE" &&
               policy.producerAttemptKey !== undefined)
           ))
@@ -106,8 +107,8 @@ export function lowerPinnedRequestPlan(
       if (groups.length !== 1) return fail();
       const candidateKey = groups[0].candidateKey;
       const creator =
-        policy.kind === "INITIATE"
-          ? (policy.creatorAttemptKey ?? policy.attemptKeys[0])
+        (policy.kind === "INITIATE" || policy.kind === "UPLOAD")
+          ? (policy.creatorAttemptKey ?? (policy.kind === "INITIATE" ? policy.attemptKeys[0] : undefined))
           : policy.kind === "FINALIZE"
             ? policy.producerAttemptKey
             : undefined;
@@ -120,8 +121,10 @@ export function lowerPinnedRequestPlan(
         if (operations.length >= 140) return fail();
         const instanceKey =
           "policy-i" + String(operations.length).padStart(3, "0");
-        const slotKeys =
-          (policy.kind === "INITIATE" ||
+        if(policy.kind==='UPLOAD'&&policy.creatorAttemptKey!==undefined){const owners=policy.replayOwners!,mapped=policy.slotKeys.map(k=>sourceSlots.get(k)),creatorSlots=mapped.filter(s=>s&&!owners.some(r=>r.slotKey===s.key)),roles=['UPLOAD_OWNER','SOURCE_OBJECT','SOURCE_ATTEMPT','PUT_CLAIM','PUT_SUPERVISION'];if(!owners||mapped.some(s=>!s)||creatorSlots.length!==5||roles.some(r=>creatorSlots.filter(s=>s!.role===r).length!==1)||owners.some(r=>sourceSlots.get(r.slotKey)?.role!=='REPLAY_OWNER'))return fail();}
+        const slotKeys = policy.kind==='UPLOAD'&&policy.creatorAttemptKey!==undefined
+          ? (policyAttemptKey===creator?policy.slotKeys.filter(k=>!policy.replayOwners!.some(r=>r.slotKey===k)):[policy.replayOwners!.find(r=>r.attemptKey===policyAttemptKey)!.slotKey]).sort(compare)
+          : (policy.kind === "INITIATE" ||
             (policy.kind === "FINALIZE" &&
               policy.producerAttemptKey !== undefined)) &&
           policyAttemptKey !== creator
@@ -159,11 +162,13 @@ export function lowerPinnedRequestPlan(
             ],
           processingAttempts: charges.processingAttempts,
           slotKeys,
+          ...(policy.kind==='UPLOAD'&&policy.creatorAttemptKey!==undefined?{sourceUploadMode:policyAttemptKey===creator?('CREATE_SOURCE' as const):('COMPLETED_REPLAY' as const)}:{}),
           ...(policy.kind==='FINALIZE'&&policy.producerAttemptKey!==undefined?{finalizationMode:policyAttemptKey===creator?('PRODUCER' as const):('STATUS_ONLY' as const)}:{}),
         });
         return Object.freeze({
           instanceKey,
           policyAttemptKey,
+          ...(policy.kind==='UPLOAD'&&policy.creatorAttemptKey!==undefined?{sourceUploadMode:policyAttemptKey===creator?('CREATE_SOURCE' as const):('COMPLETED_REPLAY' as const)}:{}),
           ...(policy.kind === "FINALIZE"
             ? {
                 finalizationMode:
@@ -208,7 +213,7 @@ export function lowerPinnedRequestPlan(
         slot = sourceSlots.get(entry.jobSlotKey);
       if (
         !policy ||
-        policy.instances.length !== 1 ||
+        policy.instances.filter(i=>i.sourceUploadMode==='CREATE_SOURCE'||i.sourceUploadMode===undefined).length !== 1 ||
         !source ||
         source.objectId !== entry.objectId ||
         !fixture ||
@@ -220,7 +225,7 @@ export function lowerPinnedRequestPlan(
       )
         return fail();
       const operation = operations.find(
-          (o) => o.key === policy.instances[0].instanceKey,
+          (o) => o.key === policy.instances.find(i=>i.sourceUploadMode==='CREATE_SOURCE'||i.sourceUploadMode===undefined)!.instanceKey,
         )!,
         mapped = slots.filter((s) => s.operationKey === operation.key),
         roles = [

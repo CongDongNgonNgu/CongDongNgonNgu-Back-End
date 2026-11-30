@@ -1,3 +1,4 @@
+import type { ControlledCompletedUploadReplays } from "./controlled-completed-upload-replay";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "../../auth/guards/access-token.guard";
 import type { PinnedDeclarations } from "./pinned-declarations";
@@ -26,6 +27,7 @@ export class SourceUploadPolicyBinding {
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
     private readonly uploads: ControlledSourceUploads,
+    private readonly replays?: Pick<ControlledCompletedUploadReplays, "issue">,
   ) {
     this.policies = Object.freeze(
       lowered.policies.map((p) =>
@@ -47,7 +49,10 @@ export class SourceUploadPolicyBinding {
     req: AuthenticatedRequest,
     attachmentId: string,
     res: Response,
-  ): Promise<ControlledSourceUploadContext> {
+  ): Promise<
+    | ControlledSourceUploadContext
+    | ReturnType<ControlledCompletedUploadReplays["issue"]>
+  > {
     if (
       res.destroyed ||
       res.writableEnded ||
@@ -103,7 +108,7 @@ export class SourceUploadPolicyBinding {
         (o) =>
           o.kind === "UPLOAD" &&
           o.case === "COMPLETE" &&
-          o.attemptKeys.length === 1 &&
+          (o.attemptKeys.length === 1 || o.creatorAttemptKey !== undefined) &&
           o.attachmentId === attachmentId &&
           o.principal.kind === "ACTOR" &&
           o.principal.actorId === actorId &&
@@ -120,12 +125,33 @@ export class SourceUploadPolicyBinding {
         )
       )
         return fail();
+      const creator =
+        operation.creatorAttemptKey ??
+        (operation.attemptKeys.length === 1
+          ? operation.attemptKeys[0]
+          : undefined);
       const policy = this.policies.find((p) => p.policyKey === operation.key),
         expected = this.candidates.find((c) => c.key === policy?.candidateKey);
       if (
         !policy ||
-        policy.instances.length !== 1 ||
-        policy.instances[0].policyAttemptKey !== operation.attemptKeys[0] ||
+        !creator ||
+        (operation.creatorAttemptKey !== undefined && !this.replays) ||
+        policy.instances.length !== operation.attemptKeys.length ||
+        new Set(policy.instances.map((i) => i.instanceKey)).size !==
+          operation.attemptKeys.length ||
+        new Set(policy.instances.map((i) => i.policyAttemptKey)).size !==
+          operation.attemptKeys.length ||
+        policy.instances[0]?.policyAttemptKey !== creator ||
+        policy.instances.some(
+          (i) =>
+            !operation.attemptKeys.includes(i.policyAttemptKey) ||
+            i.sourceUploadMode !==
+              (operation.creatorAttemptKey === undefined
+                ? undefined
+                : i.policyAttemptKey === creator
+                  ? "CREATE_SOURCE"
+                  : "COMPLETED_REPLAY"),
+        ) ||
         policy.candidateKey !== receipt.candidateKey ||
         !expected ||
         expected.method !== "PUT" ||
@@ -137,6 +163,11 @@ export class SourceUploadPolicyBinding {
         policyKey: policy.policyKey,
         instanceKeys: policy.instances.map((i) => i.instanceKey),
       });
+      const selected = policy.instances.find(
+        (i) =>
+          i.instanceKey === h.operationKey &&
+          i.policyAttemptKey === h.policyAttemptKey,
+      );
       if (
         this.ledger.requireMatchedBoundOperation(h) !== h ||
         req.aborted ||
@@ -146,8 +177,7 @@ export class SourceUploadPolicyBinding {
         h.attemptKey !== receipt.attemptKey ||
         h.attachmentId !== attachmentId ||
         h.policyKey !== policy.policyKey ||
-        h.policyAttemptKey !== policy.instances[0].policyAttemptKey ||
-        h.operationKey !== policy.instances[0].instanceKey ||
+        !selected ||
         h.candidateKey !== expected.key ||
         (
           [
@@ -161,6 +191,14 @@ export class SourceUploadPolicyBinding {
         ).some((k) => h.candidate[k] !== expected[k])
       )
         return fail();
+      if (selected!.sourceUploadMode === "COMPLETED_REPLAY") {
+        if (!this.replays) return fail();
+        return this.replays.issue(
+          h,
+          { actorId, sessionId, contentType: type, contentLength: Number(raw) },
+          abort.signal,
+        );
+      }
       return this.uploads.issue(
         h,
         {

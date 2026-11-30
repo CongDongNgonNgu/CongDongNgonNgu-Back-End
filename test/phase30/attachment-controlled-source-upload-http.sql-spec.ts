@@ -1,3 +1,5 @@
+import * as uploadTransport from "../../src/attachments/transport/attachment-upload";
+import type { Readable } from "node:stream";
 import { randomUUID, createHash } from "node:crypto";
 import { readdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,6 +95,23 @@ describe("native controlled source upload with exact planned ownership", () => {
       )
     ).rows[0].id;
   }, 180000);
+  // Full per-case fixture isolation, not evidence of physical/provider cleanup.
+  // Prove every transitive CASCADE relation belongs to our exact random schema.
+  beforeEach(async () => {
+    const closure = await db.pool.query(
+      "WITH RECURSIVE targets(oid) AS (SELECT unnest(ARRAY[$1::regclass::oid,$2::regclass::oid]) UNION SELECT c.conrelid FROM pg_constraint c JOIN targets t ON c.confrelid=t.oid WHERE c.contype='f') SELECT DISTINCT n.nspname FROM targets t JOIN pg_class c ON c.oid=t.oid JOIN pg_namespace n ON n.oid=c.relnamespace",
+      [table("attachments"), table("attachment_quota_counters")],
+    );
+    expect(closure.rows.length).toBeGreaterThan(0);
+    expect(closure.rows.every((r) => r.nspname === db.schema)).toBe(true);
+    await db.pool.query(
+      "TRUNCATE TABLE " +
+        table("attachments") +
+        ", " +
+        table("attachment_quota_counters") +
+        " CASCADE",
+    );
+  });
   afterAll(async () => db.close());
   type Send = (
     client: PoolClient,
@@ -101,7 +120,7 @@ describe("native controlled source upload with exact planned ownership", () => {
   ) => Promise<any>;
   async function fixture(
     ordinary = false,
-    proofOptions: { send?: Send; expiresInMs?: number } = {},
+    proofOptions: { send?: Send; expiresInMs?: number; replay?: boolean } = {},
   ) {
     const temporaryRoot = await mkdtemp(
       path.join(tmpdir(), "phase30-source-http-"),
@@ -196,7 +215,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         },
       ),
     };
-    const service = new AttachmentUploadService(
+    let service = new AttachmentUploadService(
       pool,
       transport as unknown as AttachmentStorage,
       capabilities,
@@ -204,14 +223,17 @@ describe("native controlled source upload with exact planned ownership", () => {
     );
     let accounting: RequestAccounting | undefined,
       binder: SourceUploadPolicyBinding | undefined;
+    const originalBodies: Readable[] = [];
     const adapter = {
       upload: (
         input: Parameters<AttachmentUploadService["upload"]>[0],
         context: ControlledSourceUploadContext,
-      ) =>
-        ordinary
+      ) => {
+        originalBodies.push(input.body);
+        return ordinary
           ? ordinaryRuntime.upload(input, context)
-          : service.upload(input, context),
+          : service.upload(input, context);
+      },
     };
     const module = await Test.createTestingModule({
       controllers: [AttachmentController],
@@ -250,10 +272,13 @@ describe("native controlled source upload with exact planned ownership", () => {
       }),
     });
     await app.init();
+    // Transparent observer: default spy delegates the ORIGINAL spool implementation.
+    const helper = jest.spyOn(uploadTransport, "withAttachmentUpload");
     const close = async () => {
       try {
         await app.close();
       } finally {
+        helper.mockRestore();
         if (
           !temporaryRoot.startsWith(path.join(tmpdir(), "phase30-source-http-"))
         )
@@ -369,6 +394,29 @@ describe("native controlled source upload with exact planned ownership", () => {
       (
         root.operations.find((o) => o.kind === "UPLOAD")!.slotKeys as string[]
       ).push("upload-owner");
+      const replayOwners = [randomUUID(), randomUUID()];
+      if (proofOptions.replay) {
+        const upload = root.operations.find((o) => o.kind === "UPLOAD")!;
+        Object.assign(upload, {
+          attemptKeys: ["z-creator", "a-replay-0", "a-replay-1"],
+          creatorAttemptKey: "z-creator",
+          replayOwners: replayOwners.map((_, i) => ({
+            attemptKey: "a-replay-" + i,
+            slotKey: "replay-owner-" + i,
+          })),
+        });
+        replayOwners.forEach((id, i) => {
+          const key = "replay-owner-" + i;
+          root.allocationSlots.push({
+            key,
+            operationKey: "upload",
+            role: "REPLAY_OWNER",
+            id,
+            attachmentId: draft.id,
+          });
+          (upload.slotKeys as string[]).push(key);
+        });
+      }
       const now = (
         (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
       ).getTime();
@@ -427,12 +475,23 @@ describe("native controlled source upload with exact planned ownership", () => {
         await ledger.activateControlled(tuple),
         lowered.coarse,
       );
+      const replays = proofOptions.replay
+        ? ledger.controlledCompletedUploadReplays(declarations, lowered)
+        : undefined;
+      if (replays)
+        service = new AttachmentUploadService(
+          pool,
+          transport as unknown as AttachmentStorage,
+          capabilities,
+          { temporaryRoot, controlled: executor, controlledReplays: replays },
+        );
       binder = new SourceUploadPolicyBinding(
         declarations,
         lowered,
         accounting,
         ledger,
         executor,
+        replays,
       );
       const issue = jest.spyOn(executor, "issue"),
         authenticate = jest.spyOn(sessions, "authenticate");
@@ -482,6 +541,11 @@ describe("native controlled source upload with exact planned ownership", () => {
         authenticate,
         transport,
         source,
+        replayOwners,
+        originalBodies,
+        helper,
+        identity,
+        userId: user.id,
         owner,
         job,
         runId: p.runId,
@@ -494,6 +558,398 @@ describe("native controlled source upload with exact planned ownership", () => {
       throw error;
     }
   }
+  it.each(["complete", "wrong-bytes"] as const)(
+    "replays an acknowledged source through native auth and exact owner without another PUT: %s",
+    async (mode) => {
+      const f = await fixture(false, { replay: true });
+      const send = (body: string) =>
+        request(f.app.getHttpServer())
+          .put(f.url)
+          .set("Authorization", "Bearer " + f.credentials.accessToken)
+          .set("Content-Type", "text/plain")
+          .send(body);
+      try {
+        await send("abc").expect(200);
+        const replay = await send(mode === "complete" ? "abc" : "abd");
+        expect(replay.status).toBe(mode === "complete" ? 200 : 400);
+        if (mode === "complete")
+          expect(replay.body.data).toEqual({ state: "PENDING" });
+        expect(await drained(f)).toEqual({ remaining: 0 });
+        expect(f.helper).toHaveBeenCalledTimes(2);
+        expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+        expect(f.transport.supervisePut).toHaveBeenCalledTimes(1);
+        expect(f.transport.putTemporary).not.toHaveBeenCalled();
+        expect(f.issue).toHaveBeenCalledTimes(1);
+        expect((await f.state()).counters).toMatchObject({
+          authenticatedRequests: 2,
+          ingressBytes: 6,
+        });
+        // Normal product rate is distinct from diagnostic accounting and capacity.
+        expect(
+          (
+            await db.pool.query(
+              "SELECT action,sum(used)::int AS used FROM attachment_quota_counters WHERE kind='ACTOR' AND subject=$1 AND action IN ('upload_attempt','ingress') GROUP BY action ORDER BY action",
+              [f.userId],
+            )
+          ).rows,
+        ).toEqual([
+          { action: "ingress", used: 6 },
+          { action: "upload_attempt", used: 2 },
+        ]);
+        const slots = (
+          await db.pool.query(
+            "SELECT id,state FROM " +
+              table("slots") +
+              " WHERE run_id=$1 AND role='REPLAY_OWNER' ORDER BY id",
+            [f.runId],
+          )
+        ).rows;
+        expect(slots.find((s) => s.id === f.replayOwners[0])?.state).toBe(
+          "BURNED",
+        );
+        expect(slots.find((s) => s.id === f.replayOwners[1])?.state).toBe(
+          "AVAILABLE",
+        );
+        expect(
+          (
+            await db.pool.query(
+              "SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1",
+              [f.attachmentId],
+            )
+          ).rows,
+        ).toEqual([]);
+        const objects = (
+          await db.pool.query(
+            "SELECT id FROM attachment_objects WHERE attachment_id=$1",
+            [f.attachmentId],
+          )
+        ).rows;
+        expect(objects).toEqual([{ id: f.source.objectId }]);
+        expect((await f.state()).jobs).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    },
+    60000,
+  );
+
+  const sendReplay = (f: Awaited<ReturnType<typeof fixture>>, bytes = "abc") =>
+    request(f.app.getHttpServer())
+      .put(f.url)
+      .set("Authorization", "Bearer " + f.credentials.accessToken)
+      .set("Content-Type", "text/plain")
+      .send(bytes);
+  async function drained(f: Awaited<ReturnType<typeof fixture>>) {
+    let result = { remaining: 1 };
+    const until = performance.now() + 15000;
+    do {
+      result = await f.retry();
+      if (result.remaining === 0) return result;
+      await new Promise((r) => setTimeout(r, 20));
+    } while (performance.now() < until);
+    return result;
+  }
+  async function replayDebt(f: Awaited<ReturnType<typeof fixture>>) {
+    return {
+      leases: (
+        await db.pool.query(
+          "SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1",
+          [f.attachmentId],
+        )
+      ).rows,
+      capacity: (
+        await db.pool.query(
+          "SELECT kind,subject,action,used FROM attachment_quota_counters WHERE action IN ('upload','pending') ORDER BY kind,subject,action",
+        )
+      ).rows,
+    };
+  }
+  it.each(["intake-ack", "settlement-ack"] as const)(
+    "retains exact native replay owner after actual %s loss and retires once without a new source",
+    async (mode) => {
+      let armed = false,
+        intake = false,
+        settlement = false,
+        lost = false,
+        readAtAdmission: boolean | undefined;
+      let f!: Awaited<ReturnType<typeof fixture>>;
+      f = await fixture(false, {
+        replay: true,
+        send: async (c, sql, values) => {
+          const result = await c.query(sql, values);
+          if (
+            armed &&
+            sql.includes("INSERT INTO attachment_upload_replay_leases")
+          )
+            intake = true;
+          if (
+            armed &&
+            sql.includes("DELETE FROM attachment_upload_replay_leases")
+          )
+            settlement = true;
+          if (
+            armed &&
+            sql === "COMMIT" &&
+            !lost &&
+            (mode === "intake-ack" ? intake : settlement)
+          ) {
+            lost = true;
+            readAtAdmission = f.originalBodies[1]?.readableDidRead;
+            throw Error("synthetic actual replay COMMIT acknowledgement loss");
+          }
+          return result;
+        },
+      });
+      try {
+        await sendReplay(f).expect(200);
+        const before = await replayDebt(f);
+        armed = true;
+        let response: Awaited<ReturnType<typeof sendReplay>> | undefined;
+        try {
+          response = await sendReplay(f);
+        } catch (error) {
+          expect((error as NodeJS.ErrnoException).code).toMatch(
+            /ECONNRESET|ECONNABORTED/,
+          );
+        }
+        expect(lost).toBe(true);
+        if (response) {
+          expect(response.status).toBe(503);
+          expect(response.body.data).toBeUndefined();
+        }
+        if (mode === "intake-ack") {
+          expect(readAtAdmission).toBe(false);
+          expect(f.helper).toHaveBeenCalledTimes(1);
+        }
+        expect(await drained(f)).toEqual({ remaining: 0 });
+        expect(f.originalBodies[1].closed).toBe(true);
+        expect(await replayDebt(f)).toEqual(before);
+        expect(await f.retry()).toEqual({ remaining: 0 });
+        expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+        expect((await f.state()).jobs).toEqual([]);
+        expect((await f.state()).counters).toMatchObject({
+          authenticatedRequests: 2,
+          ingressBytes: 6,
+        });
+        expect(
+          (
+            await db.pool.query(
+              "SELECT state,source_object_id FROM attachments WHERE id=$1",
+              [f.attachmentId],
+            )
+          ).rows,
+        ).toEqual([{ state: "PENDING", source_object_id: f.source.objectId }]);
+      } finally {
+        await f.close();
+      }
+    },
+    90000,
+  );
+  it.each(["run-close", "native-revoke", "natural-expiry"] as const)(
+    "denies native replay forward intake after admission COMMIT %s and releases only actual closed intake",
+    async (mode) => {
+      let armed = false,
+        inserted = false,
+        triggered = false;
+      let f!: Awaited<ReturnType<typeof fixture>>;
+      f = await fixture(false, {
+        replay: true,
+        expiresInMs: mode === "natural-expiry" ? 45000 : 60000,
+        send: async (c, sql, values) => {
+          const result = await c.query(sql, values);
+          if (
+            armed &&
+            sql.includes("INSERT INTO attachment_upload_replay_leases")
+          )
+            inserted = true;
+          if (armed && inserted && !triggered && sql === "COMMIT") {
+            triggered = true;
+            if (mode === "run-close")
+              await db.pool.query(
+                "UPDATE " +
+                  table("runs") +
+                  " SET state='CLOSED' WHERE run_id=$1",
+                [f.runId],
+              );
+            else if (mode === "native-revoke")
+              await f.identity.updateUser(f.userId, { status: "DISABLED" });
+            else {
+              const remaining = Number(
+                (
+                  await c.query(
+                    "SELECT EXTRACT(epoch FROM $1::timestamptz-clock_timestamp())*1000 AS remaining",
+                    [f.expiresAt],
+                  )
+                ).rows[0].remaining,
+              );
+              await new Promise((r) =>
+                setTimeout(r, Math.max(0, remaining) + 25),
+              );
+            }
+          }
+          return result;
+        },
+      });
+      try {
+        await sendReplay(f).expect(200);
+        const before = await replayDebt(f);
+        if (mode === "natural-expiry") {
+          const left = Number(
+            (
+              await db.pool.query(
+                "SELECT EXTRACT(epoch FROM $1::timestamptz-clock_timestamp())*1000 AS remaining",
+                [f.expiresAt],
+              )
+            ).rows[0].remaining,
+          );
+          // Keep the immutable run remainder below the independent 30s body cap.
+          await new Promise((r) => setTimeout(r, Math.max(0, left - 18000)));
+        }
+        armed = true;
+        let response: Awaited<ReturnType<typeof sendReplay>> | undefined;
+        try {
+          response = await sendReplay(f);
+        } catch (error) {
+          expect((error as NodeJS.ErrnoException).code).toMatch(
+            /ECONNRESET|ECONNABORTED/,
+          );
+        }
+        expect(triggered).toBe(true);
+        if (response) {
+          if (mode === "natural-expiry")
+            expect([408, 503]).toContain(response.status);
+          else
+            expect(response.status).toBe(mode === "native-revoke" ? 401 : 503);
+          expect(response.body.data).toBeUndefined();
+        }
+        if (mode === "natural-expiry") {
+          let expired = false;
+          const until = performance.now() + 1500;
+          do {
+            expired = (
+              await db.pool.query(
+                "SELECT clock_timestamp()>=$1::timestamptz AS expired",
+                [f.expiresAt],
+              )
+            ).rows[0].expired;
+            if (!expired) await new Promise((r) => setTimeout(r, 5));
+          } while (!expired && performance.now() < until);
+          expect(expired).toBe(true);
+        }
+        expect(f.helper).toHaveBeenCalledTimes(1);
+        expect(await drained(f)).toEqual({ remaining: 0 });
+        expect(f.originalBodies[1].closed).toBe(true);
+        expect(await replayDebt(f)).toEqual(before);
+        expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+        expect((await f.state()).jobs).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    },
+    90000,
+  );
+  it("exhausts exactly the creator and two declared native replay attempts without a fourth owner or request refund", async () => {
+    const f = await fixture(false, { replay: true });
+    try {
+      for (let i = 0; i < 3; i++) await sendReplay(f).expect(200);
+      await sendReplay(f).expect(503);
+      expect(await drained(f)).toEqual({ remaining: 0 });
+      expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 3,
+        ingressBytes: 9,
+      });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT id,state FROM " +
+              table("slots") +
+              " WHERE run_id=$1 AND role='REPLAY_OWNER' ORDER BY id",
+            [f.runId],
+          )
+        ).rows,
+      ).toEqual(
+        f.replayOwners
+          .map((id) => ({ id, state: "BURNED" }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
+      );
+      expect((await replayDebt(f)).leases).toEqual([]);
+      expect((await f.state()).jobs).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  }, 90000);
+
+  it("withholds replay history after creator publication and inspection ACK loss until original retry acknowledges", async () => {
+    let pendingWrite = false,
+      publishLost = false,
+      inspectionLost = false;
+    const f = await fixture(false, {
+      replay: true,
+      send: async (c, sql, values) => {
+        const result = await c.query(sql, values);
+        if (/UPDATE attachments SET state='PENDING'/.test(sql))
+          pendingWrite = true;
+        if (sql === "COMMIT" && pendingWrite && !publishLost) {
+          publishLost = true;
+          throw Error("synthetic creator publication lost ACK");
+        } else if (sql === "COMMIT" && publishLost && !inspectionLost) {
+          inspectionLost = true;
+          throw Error("synthetic creator inspection lost ACK");
+        }
+        return result;
+      },
+    });
+    try {
+      const creator = await sendReplay(f);
+      expect(creator.status).toBe(503);
+      expect(creator.body.data).toBeUndefined();
+      expect(publishLost).toBe(true);
+      expect(inspectionLost).toBe(true);
+      const denied = await sendReplay(f);
+      expect(denied.status).toBe(503);
+      expect(denied.body.data).toBeUndefined();
+      expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+      expect((await replayDebt(f)).leases).toEqual([]);
+      expect((await f.state()).jobs).toEqual([]);
+      expect(await drained(f)).toEqual({ remaining: 0 });
+      expect(f.originalReleased()).toBe(true);
+      await sendReplay(f).expect(200);
+      expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 3,
+        ingressBytes: 9,
+      });
+      expect((await replayDebt(f)).leases).toEqual([]);
+      expect((await f.state()).jobs).toEqual([]);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state,source_object_id FROM attachments WHERE id=$1",
+            [f.attachmentId],
+          )
+        ).rows,
+      ).toEqual([{ state: "PENDING", source_object_id: f.source.objectId }]);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT id,state FROM " +
+              table("slots") +
+              " WHERE run_id=$1 AND role='REPLAY_OWNER' ORDER BY id",
+            [f.runId],
+          )
+        ).rows,
+      ).toEqual(
+        f.replayOwners
+          .map((id) => ({ id, state: "BURNED" }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
+      );
+    } finally {
+      await f.close();
+    }
+  }, 90000);
   it("uploads exact three-byte TEXT through native guards and one original planned supervised PUT", async () => {
     const f = await fixture();
     try {
