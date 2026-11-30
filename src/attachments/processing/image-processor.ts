@@ -136,6 +136,18 @@ export class ImageProcessor {
     ImageInvocationFacts
   >();
   private observed?: ImageInvocationFacts;
+  /** Conservative original constructor cap only; no reservation or freshness grant. */
+  observationDeadline(limit: number): number {
+    const now = performance.now();
+    if (
+      this.closed ||
+      typeof limit !== "number" ||
+      !Number.isFinite(limit) ||
+      limit <= now
+    )
+      return unavailable();
+    return Math.min(limit, now + this.deadline);
+  }
   prepareObserved(
     bytes: Buffer,
     declaration: { filename: string; mime: string },
