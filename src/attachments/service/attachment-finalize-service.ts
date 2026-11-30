@@ -1,3 +1,4 @@
+import type {ControlledFinalizeStatuses,ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import {SessionFailure} from '../../auth/session/session.service';
 import type {ControlledTextFinalizations,ControlledTextFinalizationContext,TextFinalizationAccess} from '../test-admission/controlled-text-finalize';
 import type {ObservedAttachmentStorage} from '../storage/attachment-storage.port';
@@ -26,7 +27,7 @@ export interface AttachmentModerationPolicy {
  review(input:{attachmentId:string;format:AttachmentFormat;artifacts:readonly ProcessorArtifact[]},signal?:AbortSignal):Promise<'ALLOW'|'REJECT'|'QUARANTINE'>;
 }
 export const localValidatedMediaPolicy:AttachmentModerationPolicy={review:async()=> 'ALLOW'};
-interface Options {controlled?:ControlledTextFinalizations;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+interface Options {controlled?:ControlledTextFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 interface Request {actorId:string;attachmentId:string;reauthorize:()=>Promise<void>;signal?:AbortSignal;}
 const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b.sizeBytes&&a.sha256===b.sha256&&a.version===b.version&&Object.entries(a.locator).every(([k,v])=>b.locator[k as keyof typeof a.locator]===v);
 /** Shared internal orchestration. All I/O/native work runs outside SQL locks;
@@ -46,6 +47,7 @@ export class AttachmentFinalizeService {
  private readonly controlledReview?:AttachmentModerationPolicy["review"];
  private readonly moderationMs:number;
  constructor(private readonly pool:Pool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={}){
+  if(options.controlledStatuses&&!options.controlled)throw new AttachmentInitiationUnavailable();
   this.moderation=options.moderation??localValidatedMediaPolicy;
   if(options.controlled){const descriptor=Object.getOwnPropertyDescriptor(this.moderation,'review');if(!descriptor||!('value'in descriptor)||typeof descriptor.value!=='function')throw new AttachmentInitiationUnavailable();this.controlledReview=descriptor.value.bind(this.moderation);}
  this.moderationMs=options.moderationTimeoutMs??L.storageCallMs;
@@ -68,8 +70,9 @@ export class AttachmentFinalizeService {
   try{return await Promise.race([task,new Promise<never>((_resolve,reject)=>{const stop=()=>{controller.abort();reject(new AttachmentInitiationUnavailable());};cancel=stop;timer=setTimeout(stop,this.moderationMs);signal?.addEventListener('abort',stop,{once:true});if(signal?.aborted)stop();})]);}
   finally{if(timer)clearTimeout(timer);signal?.removeEventListener('abort',cancel);controller.abort();}
  }
- async finalize(request:Request,context?:ControlledTextFinalizationContext):Promise<AttachmentDraftStatus>{
-  if(this.options.controlled){if(!context)throw new AttachmentInitiationUnavailable();return this.options.controlled.run(context,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));}
+ async finalize(request:Request,context?:ControlledTextFinalizationContext|ControlledFinalizeStatusContext):Promise<AttachmentDraftStatus>{
+  if(this.options.controlledStatuses?.owns(context)){if(!this.capabilities.enabled||!this.capabilities.text)throw new AttachmentInitiationUnavailable();return this.options.controlledStatuses.run(context,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,request.signal);}
+  if(this.options.controlled){if(!context)throw new AttachmentInitiationUnavailable();return this.options.controlled.run(context as ControlledTextFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));}
   if(arguments.length>=2)throw new AttachmentInitiationUnavailable();return this.execute(request);
  }
  private async execute(request:Request,controlled?:TextFinalizationAccess):Promise<AttachmentDraftStatus>{

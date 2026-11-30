@@ -27,7 +27,12 @@ type Detail =
       creatorAttemptKey?: string;
     }
   | { kind: "PATCH_METADATA"; body: ReturnType<typeof parseDraftMetadata> }
-  | { kind: "FINALIZE" | "METADATA" | "DELETE" }
+  | {
+      kind: "FINALIZE";
+      producerAttemptKey?: string;
+      statusCharges?: Record<Counter, number>;
+    }
+  | { kind: "METADATA" | "DELETE" }
   | {
       kind: "UPLOAD";
       contentType: string;
@@ -154,6 +159,9 @@ const fields: Record<string, string[]> = {
  * normal guard/fresh session AND current PUBLIC parent eligibility, even when
  * owner ACL would permit now-private content. This parser implements neither
  * session validation nor that current-public check, and never anonymous fallback.
+ * Explicit TEXT FINALIZE families use charges once for producerAttemptKey and
+ * statusCharges for every other finite attempt. Legacy schedules retain charges
+ * per attempt. Mode fields never distinguish observable request signatures.
  * RAW_BODY malformed JSON negatives are deliberately unsupported in this slice. */
 export function validateOperationDeclarations(
   value: unknown,
@@ -173,6 +181,8 @@ export function validateOperationDeclarations(
       const broad = object(raw, common, [
           ...Object.values(fields).flat(),
           "creatorAttemptKey",
+          "producerAttemptKey",
+          "statusCharges",
         ]),
         kind = broad.kind;
       if (typeof kind !== "string" || !Object.hasOwn(fields, kind))
@@ -180,7 +190,11 @@ export function validateOperationDeclarations(
       const o = object(
           raw,
           [...common, ...fields[kind]],
-          kind === "INITIATE" ? ["creatorAttemptKey"] : [],
+          kind === "INITIATE"
+            ? ["creatorAttemptKey"]
+            : kind === "FINALIZE"
+              ? ["producerAttemptKey", "statusCharges"]
+              : [],
         ),
         operationKey = key(o.key);
       if (keys.has(operationKey)) return fail();
@@ -330,6 +344,39 @@ export function validateOperationDeclarations(
           body,
           ...(creator === undefined ? {} : { creatorAttemptKey: creator }),
         };
+      } else if (kind === "FINALIZE") {
+        const hasProducer = Object.hasOwn(o, "producerAttemptKey"),
+          hasStatus = Object.hasOwn(o, "statusCharges");
+        if (hasProducer !== hasStatus) return fail();
+        if (hasProducer) {
+          const producerAttemptKey = key(o.producerAttemptKey),
+            input = object(o.statusCharges, Object.keys(RUN_LIMITS));
+          if (
+            principal.kind !== "ACTOR" ||
+            attachment.initiation.format !== "TEXT" ||
+            attemptKeys.length < 2 ||
+            !attemptKeys.includes(producerAttemptKey)
+          )
+            return fail();
+          const statusCharges = Object.fromEntries(
+            Object.entries(RUN_LIMITS).map(([k, max]) => [
+              k,
+              integer(input[k], Math.min(max, envelope.budgets[k as Counter])),
+            ]),
+          ) as Record<Counter, number>;
+          if (
+            (Object.keys(RUN_LIMITS) as Counter[]).some(
+              (k) =>
+                charges[k] !==
+                  (["authenticatedRequests", "processingAttempts"].includes(k)
+                    ? 1
+                    : 0) ||
+                statusCharges[k] !== (k === "authenticatedRequests" ? 1 : 0),
+            )
+          )
+            return fail();
+          detail = { kind: "FINALIZE", producerAttemptKey, statusCharges };
+        } else detail = { kind: "FINALIZE" };
       } else if (kind === "PATCH_METADATA") {
         detail = {
           kind,
@@ -417,7 +464,7 @@ export function validateOperationDeclarations(
           variant: o.variant as "normalized" | "thumbnail",
           range: o.range as string | null,
         };
-      } else detail = { kind: kind as "FINALIZE" | "METADATA" | "DELETE" };
+      } else detail = { kind: kind as "METADATA" | "DELETE" };
       if (
         o.assertion === "NORMAL_AUTHORIZATION" &&
         ["INITIATE", "UPLOAD", "FINALIZE", "PATCH_METADATA", "DELETE"].includes(
@@ -427,7 +474,10 @@ export function validateOperationDeclarations(
       )
         return fail();
       for (const k of Object.keys(RUN_LIMITS) as Counter[]) {
-        totals[k] += charges[k] * attemptKeys.length;
+        totals[k] +=
+          detail.kind === "FINALIZE" && detail.producerAttemptKey !== undefined
+            ? charges[k] + detail.statusCharges![k] * (attemptKeys.length - 1)
+            : charges[k] * attemptKeys.length;
         if (
           !Number.isSafeInteger(totals[k]) ||
           totals[k] > Math.min(RUN_LIMITS[k], envelope.budgets[k])
@@ -446,7 +496,9 @@ export function validateOperationDeclarations(
                 contentType: detail.contentType,
                 contentLength: detail.contentLength,
               }
-            : detail;
+            : detail.kind === "FINALIZE"
+              ? { kind: "FINALIZE" }
+              : detail;
       if (detail.kind === "READ") {
         const observedRead = JSON.stringify({
           attachmentId: attachment.id,

@@ -90,7 +90,11 @@ function textFinalizer(
     !key(k) ||
     op.kind !== "FINALIZE" ||
     op.attachmentId !== attachmentId ||
-    op.attemptKeys.length !== 1 ||
+    (op.attemptKeys.length !== 1 && op.producerAttemptKey === undefined) ||
+    (op.producerAttemptKey !== undefined &&
+      (!op.attemptKeys.includes(op.producerAttemptKey) ||
+        op.attemptKeys.length < 2 ||
+        !op.statusCharges)) ||
     op.charges.processingAttempts !== 1 ||
     inventory.attachments.find((a) => a.id === attachmentId)?.initiation
       .format !== "TEXT"
