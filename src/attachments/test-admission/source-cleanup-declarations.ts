@@ -120,7 +120,7 @@ export function validateSourceCleanupDeclarations(
         !op ||
         op.kind !== "UPLOAD" ||
         op.case !== "COMPLETE" ||
-        op.attemptKeys.length !== 1 ||
+        (op.attemptKeys.length !== 1 && op.creatorAttemptKey === undefined) ||
         op.attachmentId !== r.attachmentId
       )
         return fail();

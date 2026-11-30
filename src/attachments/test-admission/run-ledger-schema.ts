@@ -79,6 +79,9 @@ CREATE TABLE phase30_test_execution.bound_operations (
  slot_count integer NOT NULL CHECK(slot_count BETWEEN 0 AND 256),
  policy_key text, policy_attempt_key text,
  finalization_mode text CHECK(finalization_mode IN ('PRODUCER','STATUS_ONLY')),
+ source_upload_mode text CHECK(source_upload_mode IN ('CREATE_SOURCE','COMPLETED_REPLAY')),
+ CHECK(source_upload_mode IS NULL OR (finalization_mode IS NULL AND policy_key IS NOT NULL AND ingress_bytes BETWEEN 1 AND 4194304 AND egress_bytes=0 AND processing_attempts=0 AND
+  ((source_upload_mode='CREATE_SOURCE' AND slot_count=5) OR (source_upload_mode='COMPLETED_REPLAY' AND slot_count=1)))),
  CHECK(finalization_mode IS NULL OR (policy_key IS NOT NULL AND ingress_bytes=0 AND egress_bytes=0 AND
   ((finalization_mode='PRODUCER' AND processing_attempts=1 AND slot_count=5) OR
    (finalization_mode='STATUS_ONLY' AND processing_attempts=0 AND slot_count=0)))),
@@ -196,6 +199,19 @@ BEGIN
         AND s.role IN ('PROCESSING_OWNER','DERIVATIVE_ATTEMPT','NORMALIZED_OBJECT','PUT_CLAIM','PUT_SUPERVISION'))<>5
       OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
        WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key)<>5))
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.source_upload_mode IS NOT NULL
+     GROUP BY o.policy_key HAVING count(*) FILTER(WHERE o.source_upload_mode='CREATE_SOURCE')<>1
+      OR count(*) FILTER(WHERE o.source_upload_mode='COMPLETED_REPLAY')<1
+      OR min(o.operation_key COLLATE "C") IS DISTINCT FROM min(o.operation_key COLLATE "C") FILTER(WHERE o.source_upload_mode='CREATE_SOURCE'))
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.source_upload_mode='CREATE_SOURCE' AND
+     ((SELECT count(*) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
+       WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key AND s.attachment_id=o.attachment_id
+        AND s.role IN ('UPLOAD_OWNER','SOURCE_OBJECT','SOURCE_ATTEMPT','PUT_CLAIM','PUT_SUPERVISION'))<>5
+      OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
+       WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key)<>5))
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.source_upload_mode='COMPLETED_REPLAY' AND
+      NOT EXISTS(SELECT 1 FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
+       WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key AND s.attachment_id=o.attachment_id AND s.role='REPLAY_OWNER'))
     OR (SELECT COALESCE(sum(w.maximum),0) FROM (
       SELECT max(o.processing_attempts) maximum FROM phase30_test_execution.operation_edges e
       JOIN phase30_test_execution.bound_operations o USING(run_id,operation_key)
@@ -343,21 +359,24 @@ BEGIN
   IF parent.state<>'PREPARED' OR parent.preparation_sealed OR now_at>=parent.expires_at
    OR NEW.state<>'AVAILABLE' OR NEW.bound_attempt_key IS NOT NULL
    OR (SELECT count(*) FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id)>=parent.operation_count
-   OR (NEW.finalization_mode IS NOT NULL AND NOT parent.activation_control_required)
+   OR ((NEW.finalization_mode IS NOT NULL OR NEW.source_upload_mode IS NOT NULL) AND NOT parent.activation_control_required)
    OR (NEW.policy_key IS NOT NULL AND EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o
     WHERE o.run_id=NEW.run_id AND o.policy_key=NEW.policy_key AND
      (ROW(o.attachment_id,o.ingress_bytes,o.egress_bytes) IS DISTINCT FROM ROW(NEW.attachment_id,NEW.ingress_bytes,NEW.egress_bytes)
       OR ((o.finalization_mode IS NULL) IS DISTINCT FROM (NEW.finalization_mode IS NULL))
+      OR ((o.source_upload_mode IS NULL) IS DISTINCT FROM (NEW.source_upload_mode IS NULL))
       OR (NEW.finalization_mode IS NULL AND o.processing_attempts<>NEW.processing_attempts))))
    OR NEW.ingress_bytes>(parent.limits->>'ingressBytes')::numeric
    OR NEW.egress_bytes>GREATEST((parent.limits->>'authenticatedEgressBytes')::numeric,(parent.limits->>'anonymousEgressBytes')::numeric)
   THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
  ELSE
-  IF ROW(NEW.run_id,NEW.operation_key,NEW.attachment_id,NEW.ingress_bytes,NEW.egress_bytes,NEW.processing_attempts,NEW.slot_count,NEW.policy_key,NEW.policy_attempt_key,NEW.finalization_mode)
-   IS DISTINCT FROM ROW(OLD.run_id,OLD.operation_key,OLD.attachment_id,OLD.ingress_bytes,OLD.egress_bytes,OLD.processing_attempts,OLD.slot_count,OLD.policy_key,OLD.policy_attempt_key,OLD.finalization_mode)
+  IF ROW(NEW.run_id,NEW.operation_key,NEW.attachment_id,NEW.ingress_bytes,NEW.egress_bytes,NEW.processing_attempts,NEW.slot_count,NEW.policy_key,NEW.policy_attempt_key,NEW.finalization_mode,NEW.source_upload_mode)
+   IS DISTINCT FROM ROW(OLD.run_id,OLD.operation_key,OLD.attachment_id,OLD.ingress_bytes,OLD.egress_bytes,OLD.processing_attempts,OLD.slot_count,OLD.policy_key,OLD.policy_attempt_key,OLD.finalization_mode,OLD.source_upload_mode)
    OR OLD.state<>'AVAILABLE' OR NEW.state<>'BOUND' OR OLD.bound_attempt_key IS NOT NULL
    OR (NEW.finalization_mode='STATUS_ONLY' AND NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations p
     WHERE p.run_id=NEW.run_id AND p.policy_key=NEW.policy_key AND p.finalization_mode='PRODUCER' AND p.state='BOUND'))
+   OR (NEW.source_upload_mode='COMPLETED_REPLAY' AND NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations p
+    WHERE p.run_id=NEW.run_id AND p.policy_key=NEW.policy_key AND p.source_upload_mode='CREATE_SOURCE' AND p.state='BOUND'))
    OR parent.state<>'ACTIVE' OR NOT parent.preparation_sealed OR now_at<parent.not_before OR now_at>=parent.expires_at
    OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.request_attempts a
     JOIN phase30_test_execution.operation_edges e ON e.run_id=a.run_id AND e.attempt_key=a.attempt_key
@@ -393,7 +412,9 @@ BEGIN
     AND o.ingress_bytes<=c.ingress_bytes AND o.egress_bytes<=c.egress_bytes
     AND (c.auth_class<>'ANON' OR o.processing_attempts=0)
     AND (o.finalization_mode IS NULL OR (c.auth_class='AUTH' AND c.method='POST'
-     AND c.path='/api/v1/attachments/'||o.attachment_id::text||'/finalize' AND c.ingress_bytes=0 AND c.egress_bytes=0)))
+     AND c.path='/api/v1/attachments/'||o.attachment_id::text||'/finalize' AND c.ingress_bytes=0 AND c.egress_bytes=0))
+    AND (o.source_upload_mode IS NULL OR (c.auth_class='AUTH' AND c.method='PUT'
+     AND c.path='/api/v1/attachments/'||o.attachment_id::text||'/content' AND c.egress_bytes=0)))
  THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER'; END IF;
  RETURN NEW;
 END $$;

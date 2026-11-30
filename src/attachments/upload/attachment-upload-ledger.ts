@@ -63,14 +63,19 @@ export class AttachmentUploadLedger {
  }
  /** Commit durable completed-body intake admission before accepting any bytes.
   * This lease is independent of processing and never stolen on expiry. */
- async beginReplay(client:PoolClient,actor:string,attachmentId:string):Promise<AttachmentReplayFence>{
+ async beginReplay(client:PoolClient,actor:string,attachmentId:string,planned?:{owner:string}):Promise<AttachmentReplayFence>{
+  let plannedOwner:string|undefined;
+  if(arguments.length>=4){
+   if(!planned||typeof planned!=='object'||Array.isArray(planned)||![Object.prototype,null].includes(Object.getPrototypeOf(planned))||Reflect.ownKeys(planned).length!==1)return conflict();
+   const field=Object.getOwnPropertyDescriptor(planned,'owner');if(!field||!field.enumerable||!('value'in field)||typeof field.value!=='string')return conflict();uuid(field.value);plannedOwner=field.value;
+  }
   const row=await this.locked(client,actor,attachmentId);
   if(!['PENDING','READY'].includes(row.state)||!row.source_object_id||row.upload_slot_held)return conflict();
   const source=(await client.query<{byte_count:string;put_claim:string|null;put_settled_at:Date|null;put_uncertain:boolean;etag:string|null;sha256:string}>(`SELECT byte_count,put_claim,put_settled_at,put_uncertain,etag,sha256 FROM attachment_objects WHERE attachment_id=$1 AND id=$2 AND variant='source' FOR UPDATE`,[row.id,row.source_object_id])).rows[0];
   if(!source||Number(source.byte_count)!==Number(row.expected_bytes)||!source.put_claim||!source.put_settled_at||source.put_uncertain||!source.etag||!/^[a-f0-9]{64}$/.test(source.sha256))return conflict();
   if((await client.query('SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1 FOR UPDATE',[row.id])).rowCount)return conflict();
   await this.quotas.changeCapacity(client,actor,{uploadDelta:1});
-  const owner=randomUUID();
+  const owner=plannedOwner??randomUUID();
   await client.query(`INSERT INTO attachment_upload_replay_leases(attachment_id,owner,expires_at) VALUES($1,$2,clock_timestamp()+$3*interval '1 millisecond')`,[row.id,owner,L.uploadLeaseMs]);
   return {attachmentId:row.id,owner,expectedBytes:Number(row.expected_bytes)};
  }

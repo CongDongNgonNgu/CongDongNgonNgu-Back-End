@@ -35,6 +35,8 @@ type Detail =
   | { kind: "METADATA" | "DELETE" }
   | {
       kind: "UPLOAD";
+      creatorAttemptKey?: string;
+      replayOwners?: { attemptKey: string; slotKey: string }[];
       contentType: string;
       contentLength: number;
       inputSha256: string;
@@ -183,6 +185,7 @@ export function validateOperationDeclarations(
           "creatorAttemptKey",
           "producerAttemptKey",
           "statusCharges",
+          "replayOwners",
         ]),
         kind = broad.kind;
       if (typeof kind !== "string" || !Object.hasOwn(fields, kind))
@@ -190,11 +193,13 @@ export function validateOperationDeclarations(
       const o = object(
           raw,
           [...common, ...fields[kind]],
-          kind === "INITIATE"
-            ? ["creatorAttemptKey"]
-            : kind === "FINALIZE"
-              ? ["producerAttemptKey", "statusCharges"]
-              : [],
+          kind === "UPLOAD"
+            ? ["creatorAttemptKey", "replayOwners"]
+            : kind === "INITIATE"
+              ? ["creatorAttemptKey"]
+              : kind === "FINALIZE"
+                ? ["producerAttemptKey", "statusCharges"]
+                : [],
         ),
         operationKey = key(o.key);
       if (keys.has(operationKey)) return fail();
@@ -421,7 +426,50 @@ export function validateOperationDeclarations(
           )
             return fail();
         } else return fail();
+        const explicit =
+          Object.hasOwn(o, "creatorAttemptKey") ||
+          Object.hasOwn(o, "replayOwners");
+        let replay:
+          | {
+              creatorAttemptKey: string;
+              replayOwners: { attemptKey: string; slotKey: string }[];
+            }
+          | undefined;
+        if (explicit) {
+          const creatorAttemptKey = key(o.creatorAttemptKey),
+            owners = array(o.replayOwners, 139, 1).map((v) => {
+              const r = object(v, ["attemptKey", "slotKey"]);
+              return { attemptKey: key(r.attemptKey), slotKey: key(r.slotKey) };
+            });
+          if (
+            which !== "COMPLETE" ||
+            principal.kind !== "ACTOR" ||
+            attemptKeys.length < 2 ||
+            !attemptKeys.includes(creatorAttemptKey) ||
+            owners.length !== attemptKeys.length - 1 ||
+            new Set(owners.map((r) => r.attemptKey)).size !== owners.length ||
+            new Set(owners.map((r) => r.slotKey)).size !== owners.length ||
+            owners.some(
+              (r) =>
+                r.attemptKey === creatorAttemptKey ||
+                !attemptKeys.includes(r.attemptKey) ||
+                !slotKeys.includes(r.slotKey),
+            )
+          )
+            return fail();
+          replay = {
+            creatorAttemptKey,
+            replayOwners: owners.sort((a, b) =>
+              a.attemptKey < b.attemptKey
+                ? -1
+                : a.attemptKey > b.attemptKey
+                  ? 1
+                  : 0,
+            ),
+          };
+        }
         detail = {
+          ...replay,
           kind,
           contentType,
           contentLength,

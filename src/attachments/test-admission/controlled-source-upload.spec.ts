@@ -669,8 +669,23 @@ it("transfers only exact linked pending source once; unknown finalizer admission
       attachmentId: id(5),
     })),
   }) as unknown as MatchedBoundOperation;
+  const replay = Object.freeze({
+    ...f.handle,
+    operationKey: "completed-replay",
+    attemptKey: "completed-request",
+    policyAttemptKey: "completed-attempt",
+    slots: [
+      {
+        key: "replay-slot",
+        role: "REPLAY_OWNER",
+        id: id(951),
+        attachmentId: id(5),
+        operationKey: "completed-replay",
+      },
+    ],
+  }) as MatchedBoundOperation;
   f.original.mockImplementation((h: unknown) => {
-    if (h !== f.handle && h !== final) throw Error("foreign");
+    if (h !== f.handle && h !== final && h !== replay) throw Error("foreign");
     return { handle: h as MatchedBoundOperation, active };
   });
   const old = f.query.getMockImplementation()!;
@@ -705,8 +720,154 @@ it("transfers only exact linked pending source once; unknown finalizer admission
   f.manager.markFinalization(custody, "ATTEMPT");
   expect(() => f.manager.markFinalization(custody, "ROLLBACK")).toThrow();
   expect(() => f.manager.reserveFinalization(final)).toThrow();
+  expect(f.manager.historicalSourceForReplay(replay).source).toEqual(f.receipt);
   f.manager.markFinalization(custody, "UNFINALIZED_ONLY");
+  expect(f.manager.historicalSourceForReplay(replay).source).toEqual(f.receipt);
   expect(() => f.manager.reserveFinalization(final)).toThrow();
   await expect(access.reconcilePending()).rejects.toThrow();
   expect(() => f.manager.finalizationSource({ ...custody })).toThrow();
+});
+
+function replayHistoryFixture() {
+  const f = custodyFixture(),
+    active = {
+      runId: id(1),
+      activationId: id(2),
+      bootId: id(3),
+    } as ControlledActiveRun,
+    replay = Object.freeze({
+      ...f.handle,
+      operationKey: "replay-instance",
+      attemptKey: "replay-request",
+      policyAttemptKey: "replay-attempt",
+      slots: Object.freeze([
+        {
+          key: "replay-owner",
+          role: "REPLAY_OWNER",
+          id: id(950),
+          attachmentId: id(5),
+          operationKey: "replay-instance",
+        },
+      ]),
+    }) as MatchedBoundOperation;
+  f.original.mockImplementation((h: unknown) => {
+    if (h !== f.handle && h !== replay) throw Error("foreign");
+    return { handle: h as MatchedBoundOperation, active };
+  });
+  return { ...f, active, replay };
+}
+async function completeSourceHistory(
+  f: ReturnType<typeof replayHistoryFixture>,
+  unknown = false,
+) {
+  let saved!: import("./controlled-source-upload").SourceUploadAccess;
+  const task = f.run(async (a) => {
+    saved = a;
+    a.registerClaim(f.claim, f.a.handle);
+    f.a.start();
+    f.a.recordReceipt(f.receipt);
+    f.a.settle();
+    await a.recordSourceReceipt(async () => {});
+    await a.captureQuiescence(async () => {});
+    await a.publishPending(async () => {
+      f.setState("PENDING");
+      if (unknown) f.loseAck();
+    });
+  });
+  if (unknown) await expect(task).rejects.toThrow("Attachments unavailable");
+  else await task;
+  return saved;
+}
+it("returns detached acknowledged source history without SQL, new custody or original supervisor retention", async () => {
+  const f = replayHistoryFixture();
+  await completeSourceHistory(f);
+  f.a.handle.release();
+  const queries = f.query.mock.calls.length,
+    history = f.manager.historicalSourceForReplay(f.replay);
+  expect(history).toEqual({
+    runId: id(1),
+    policyKey: f.handle.policyKey,
+    creatorOperationKey: f.handle.operationKey,
+    creatorAttemptKey: f.handle.policyAttemptKey,
+    attachmentId: id(5),
+    actorId: id(6),
+    sessionId: id(7),
+    initiationFingerprint: "a".repeat(64),
+    claimId: id(13),
+    supervisionId: id(14),
+    source: f.receipt,
+  });
+  expect(Object.isFrozen(history)).toBe(true);
+  expect(Object.isFrozen(history.source)).toBe(true);
+  expect(Object.isFrozen(history.source.locator)).toBe(true);
+  f.receipt.sha256 = "e".repeat(64);
+  expect(history.source.sha256).toBe("b".repeat(64));
+  expect(f.query).toHaveBeenCalledTimes(queries);
+});
+it("withholds history on unknown publication and unknown inspection ACK until exact original reconciliation acknowledges", async () => {
+  const f = replayHistoryFixture(),
+    saved = await completeSourceHistory(f, true);
+  expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+  f.loseAck();
+  await expect(saved.reconcilePending()).rejects.toThrow();
+  expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+  await expect(saved.reconcilePending()).resolves.toBe(true);
+  expect(f.manager.historicalSourceForReplay(f.replay).source).toEqual(
+    f.receipt,
+  );
+});
+it("does not infer historical acknowledgement from current SQL PENDING/READY or a closed producer without publication", async () => {
+  const f = replayHistoryFixture();
+  await f.run(async (a) => {
+    a.registerClaim(f.claim, f.a.handle);
+    f.a.start();
+    f.a.recordReceipt(f.receipt);
+    f.a.settle();
+    await a.recordSourceReceipt(async () => {});
+    let close!: () => void;
+    const quiet = a.captureQuiescence(
+      () =>
+        new Promise<void>((r) => {
+          close = r;
+        }),
+    );
+    expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+    await Promise.resolve();
+    close();
+    await quiet;
+    f.setState("PENDING");
+    expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+  });
+  f.setState("READY");
+  expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+});
+it("keeps monotonic history across later READY/source-deletion facts while copies, other-active-run and restarted registries reject", async () => {
+  const f = replayHistoryFixture();
+  await completeSourceHistory(f);
+  const expected = f.manager.historicalSourceForReplay(f.replay);
+  f.setState("READY");
+  Object.assign(f.sourcePatch, { status: "DELETED", object_version: "99" });
+  expect(f.manager.historicalSourceForReplay(f.replay)).toEqual(expected);
+  expect(() => f.manager.historicalSourceForReplay({ ...f.replay })).toThrow();
+  const restarted = new ControlledSourceUploads(
+    f.pool as unknown as Pool,
+    f.original,
+  );
+  expect(() => restarted.historicalSourceForReplay(f.replay)).toThrow();
+  f.original.mockReturnValue({ handle: f.replay, active: { ...f.active } });
+  expect(() => f.manager.historicalSourceForReplay(f.replay)).toThrow();
+});
+it("rejects foreign policy/attachment/candidate and generic roles even for original handles", async () => {
+  const f = replayHistoryFixture();
+  await completeSourceHistory(f);
+  for (const patch of [
+    { policyKey: "foreign" },
+    { attachmentId: id(999) },
+    { candidate: { ...f.replay.candidate, method: "POST" } },
+    { slots: [] },
+  ]) {
+    const h = Object.freeze({ ...f.replay, ...patch }) as MatchedBoundOperation;
+    f.original.mockReturnValue({ handle: h, active: f.active });
+    expect(() => f.manager.historicalSourceForReplay(h)).toThrow();
+  }
 });

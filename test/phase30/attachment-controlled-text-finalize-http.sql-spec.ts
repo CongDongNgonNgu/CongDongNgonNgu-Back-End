@@ -1,9 +1,13 @@
 import type { ControlledFinalizeStatusContext } from "../../src/attachments/test-admission/controlled-finalize-status";
 import { Readable } from "node:stream";
+import { AttachmentLifecycleLedger } from "../../src/attachments/lifecycle/attachment-lifecycle-ledger";
+import { transaction } from "../../src/study-groups/study-group.store";
 import {
   PutObjectCommand,
   HeadObjectCommand,
   GetObjectCommand,
+  DeleteObjectCommand,
+  ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
 import { R2AttachmentStorage } from "../../src/attachments/storage/r2-attachment-storage";
 import { AttachmentFinalizeService } from "../../src/attachments/service/attachment-finalize-service";
@@ -118,6 +122,7 @@ describe("native controlled TEXT source to genuine READY with original observati
       expiresInMs?: number;
       payload?: string;
       statusAttempts?: number;
+      replayAttempts?: number;
       beforeSend?: (command: unknown) => Promise<void>;
     } = {},
   ) {
@@ -201,6 +206,17 @@ describe("native controlled TEXT source to genuine READY with original observati
             : {}),
         };
       }
+      if (command instanceof DeleteObjectCommand) {
+        objects.delete(command.input.Key!);
+        return {};
+      }
+      if (command instanceof ListObjectsV2Command)
+        return {
+          IsTruncated: false,
+          Contents: [...objects.keys()]
+            .filter((k) => k.startsWith(command.input.Prefix!))
+            .map((Key) => ({ Key })),
+        };
       throw Error("Unplanned provider command forbidden");
     });
     const storage = new R2AttachmentStorage(
@@ -214,7 +230,7 @@ describe("native controlled TEXT source to genuine READY with original observati
       },
       { send, destroy: () => {} },
     );
-    const service = new AttachmentUploadService(pool, storage, capabilities, {
+    let service = new AttachmentUploadService(pool, storage, capabilities, {
       temporaryRoot,
       controlled: executor,
     });
@@ -439,6 +455,35 @@ describe("native controlled TEXT source to genuine READY with original observati
       (
         root.operations.find((o) => o.kind === "FINALIZE")!.slotKeys as string[]
       ).push("processing-owner");
+      const replayOwners = Array.from(
+        { length: proofOptions.replayAttempts ?? 0 },
+        () => randomUUID(),
+      );
+      if (replayOwners.length) {
+        const operation = root.operations.find((o) => o.kind === "UPLOAD")!;
+        Object.assign(operation, {
+          creatorAttemptKey: "z-creator",
+          attemptKeys: [
+            "z-creator",
+            ...replayOwners.map((_, i) => "a-replay-" + i),
+          ],
+          replayOwners: replayOwners.map((_, i) => ({
+            attemptKey: "a-replay-" + i,
+            slotKey: "replay-owner-" + i,
+          })),
+        });
+        replayOwners.forEach((id, i) => {
+          const key = "replay-owner-" + i;
+          root.allocationSlots.push({
+            key,
+            id,
+            role: "REPLAY_OWNER",
+            operationKey: "upload",
+            attachmentId: draft.id,
+          });
+          (operation.slotKeys as string[]).push(key);
+        });
+      }
       if (proofOptions.statusAttempts) {
         Object.assign(
           root.operations.find((o) => o.kind === "FINALIZE")!,
@@ -497,6 +542,15 @@ describe("native controlled TEXT source to genuine READY with original observati
       const declarations = validatePinnedDeclarations(options)!,
         lowered = lowerPinnedRequestPlan(declarations),
         p = lowered.prepared;
+      const replays = replayOwners.length
+        ? ledger.controlledCompletedUploadReplays(declarations, lowered)
+        : undefined;
+      if (replays)
+        service = new AttachmentUploadService(pool, storage, capabilities, {
+          temporaryRoot,
+          controlled: executor,
+          controlledReplays: replays,
+        });
       const statuses = proofOptions.statusAttempts
         ? ledger.controlledFinalizeStatuses(declarations, lowered)
         : undefined;
@@ -546,6 +600,7 @@ describe("native controlled TEXT source to genuine READY with original observati
         accounting,
         ledger,
         executor,
+        replays,
       );
       finalizeBinder = new FinalizePolicyBinding(
         declarations,
@@ -604,6 +659,22 @@ describe("native controlled TEXT source to genuine READY with original observati
         authenticate,
         send,
         objects,
+        cleanupSource: async () => {
+          // Exact proof-owned source/job only; synthetic SDK transport, no global worker.
+          const lifecycle = new AttachmentLifecycleLedger();
+          const claim = await transaction(pool, (c) =>
+            lifecycle.claimCleanup(
+              c,
+              { attachmentId: draft.id, objectId: source.objectId, jobId: job },
+              randomUUID(),
+            ),
+          );
+          if (!claim.expected) throw Error("missing acknowledged source");
+          await storage.deleteOwned(claim.expected);
+          await storage.confirmAbsent(claim.manifest.locator);
+          await transaction(pool, (c) => lifecycle.finishCleanup(c, claim));
+        },
+        replayOwners,
         normalized,
         processingOwner,
         normalizedJob,
@@ -734,6 +805,57 @@ describe("native controlled TEXT source to genuine READY with original observati
         )
       ).rows[0].n,
     );
+  it("native completed replay survives FINALIZE transfer and exact proof-owned source cleanup without any SDK call or read-rate", async () => {
+    const f = await fixture(false, { replayAttempts: 1 });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(200);
+      await f.cleanupSource();
+      const source = (
+        await db.pool.query(
+          "SELECT status,put_claim,put_supervision_id FROM attachment_objects WHERE id=$1",
+          [f.source.objectId],
+        )
+      ).rows[0];
+      expect(source).toEqual({
+        status: "DELETED",
+        put_claim: f.source.putClaimId,
+        put_supervision_id: f.source.supervisionId,
+      });
+      const calls = f.send.mock.calls.length,
+        rate = await actorReadRate(f),
+        jobs = (await f.state()).jobs;
+      const result = await upload(f);
+      expect(result.body.data).toEqual({ state: "READY" });
+      expect(f.send).toHaveBeenCalledTimes(calls);
+      expect(await actorReadRate(f)).toBe(rate);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 3,
+        ingressBytes: 6,
+        processingAttempts: 1,
+      });
+      expect(
+        (
+          await db.pool.query(
+            "SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1",
+            [f.attachmentId],
+          )
+        ).rows,
+      ).toEqual([]);
+      const slots = (
+        await db.pool.query(
+          "SELECT id,state FROM " +
+            table("slots") +
+            " WHERE run_id=$1 AND role='REPLAY_OWNER'",
+          [f.runId],
+        )
+      ).rows;
+      expect(slots).toEqual([{ id: f.replayOwners[0], state: "BURNED" }]);
+    } finally {
+      await f.close();
+    }
+  }, 90000);
   it("native STATUS reports historical READY without another producer, SDK call or cleanup identity", async () => {
     const f = await fixture(false, { statusAttempts: 2 });
     try {

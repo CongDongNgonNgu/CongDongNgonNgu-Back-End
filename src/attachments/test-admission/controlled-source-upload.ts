@@ -37,6 +37,20 @@ export interface SourceFinalizationCustody {
 export interface ControlledSourceUploadContext {
   readonly [contextBrand]: true;
 }
+/** Detached historical correlation only; no freshness, custody or producer capability. */
+export interface SourceReplayHistory {
+  readonly runId: string;
+  readonly policyKey: string;
+  readonly creatorOperationKey: string;
+  readonly creatorAttemptKey: string;
+  readonly attachmentId: string;
+  readonly actorId: string;
+  readonly sessionId: string;
+  readonly initiationFingerprint: string;
+  readonly claimId: string;
+  readonly supervisionId: string;
+  readonly source: Readonly<AttachmentStoredObject>;
+}
 export interface SourceUploadAccess {
   readonly ids: Readonly<{
     uploadOwner: string;
@@ -133,6 +147,7 @@ interface SourceCustody {
   retirementOperationKey?: string;
   terminalSnapshot?: { attachmentVersion: number; objectVersion: number };
   inspect?: (client: PoolClient, owner?: string | null) => Promise<void>;
+  history?: Readonly<SourceReplayHistory>;
   fact?: SourcePutQuiescence;
   settled?: { version: number; receipt: AttachmentStoredObject };
 }
@@ -247,6 +262,58 @@ export class ControlledSourceUploads {
       ids,
     });
     return ctx;
+  }
+  /** Historical same-run correlation only. No SQL lookup, custody transfer or forward grant. */
+  historicalSourceForReplay(
+    input: BoundOperation,
+  ): Readonly<SourceReplayHistory> {
+    try {
+      const { handle: h, active } = this.original(input),
+        sources = this.pendingSources.get(active),
+        source = [...(sources?.values() ?? [])].find(
+          (s) =>
+            s.source.handle.attachmentId === h.attachmentId &&
+            s.source.handle.policyKey === h.policyKey,
+        ),
+        history = source?.history,
+        creator = source?.source.handle,
+        slot = h.slots[0];
+      if (
+        !history ||
+        !creator ||
+        h.runId !== history.runId ||
+        h.operationKey === history.creatorOperationKey ||
+        h.policyAttemptKey === history.creatorAttemptKey ||
+        h.slots.length !== 1 ||
+        !slot ||
+        slot.role !== "REPLAY_OWNER" ||
+        !uuid(slot.id) ||
+        slot.attachmentId !== h.attachmentId ||
+        slot.operationKey !== h.operationKey ||
+        h.candidateKey !== creator.candidateKey ||
+        (
+          [
+            "key",
+            "method",
+            "path",
+            "authClass",
+            "ingressBytes",
+            "egressBytes",
+          ] as const
+        ).some((k) => h.candidate[k] !== creator.candidate[k]) ||
+        h.candidate.method !== "PUT" ||
+        h.candidate.path !==
+          "/api/v1/attachments/" + h.attachmentId + "/content" ||
+        h.candidate.authClass !== "AUTH"
+      )
+        return fail();
+      const receipt = structuredClone(history.source);
+      Object.freeze(receipt.locator);
+      Object.freeze(receipt);
+      return Object.freeze({ ...history, source: receipt });
+    } catch {
+      return fail();
+    }
   }
   /** Internal original-source transfer, never a serialized/freshness capability. */
   reserveFinalization(input: BoundOperation): SourceFinalizationCustody {
@@ -784,6 +851,38 @@ export class ControlledSourceUploads {
         entry?.retirement_operation_key ?? undefined;
       sources.set(f.ids.objectId, custody);
     };
+    // Mint only after acknowledged publication or exact inspection COMMIT. The
+    // immutable history survives custody transitions; state strings do not mint it.
+    const acknowledgePendingHistory = () => {
+      if (custody.history) return;
+      if (
+        !registered ||
+        !custody.fact ||
+        !custody.settled ||
+        !verifySourcePutQuiescence(
+          custody.fact,
+          registered.claim,
+          custody.settled.receipt,
+        )
+      )
+        return fail();
+      const receipt = structuredClone(custody.settled.receipt);
+      Object.freeze(receipt.locator);
+      Object.freeze(receipt);
+      custody.history = Object.freeze({
+        runId: f.handle.runId,
+        policyKey: f.handle.policyKey,
+        creatorOperationKey: f.handle.operationKey,
+        creatorAttemptKey: f.handle.policyAttemptKey,
+        attachmentId: f.handle.attachmentId,
+        actorId: f.actorId,
+        sessionId: f.sessionId,
+        initiationFingerprint: f.initiationFingerprint,
+        claimId: f.ids.claimId,
+        supervisionId: f.ids.supervisionId,
+        source: receipt,
+      });
+    };
     const reconcilePending = async (): Promise<boolean> => {
       if (custody.busy) return fail();
       if (custody.state === "PENDING_CUSTODY") return true;
@@ -848,6 +947,7 @@ export class ControlledSourceUploads {
           await pendingPredicate(c);
           await c.query("COMMIT");
           custody.state = "PENDING_CUSTODY";
+          acknowledgePendingHistory();
           return true;
         }
         if (
@@ -948,6 +1048,7 @@ export class ControlledSourceUploads {
             },
             () => {
               custody.state = "PENDING_CUSTODY";
+              acknowledgePendingHistory();
             },
             true,
           );
