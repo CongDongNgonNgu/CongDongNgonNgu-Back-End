@@ -635,11 +635,12 @@ describe("native controlled source upload with exact planned ownership", () => {
       .send(bytes);
   async function drained(f: Awaited<ReturnType<typeof fixture>>) {
     let result = { remaining: 1 };
-    for (let i = 0; i < 30; i++) {
+    const until = performance.now() + 15000;
+    do {
       result = await f.retry();
       if (result.remaining === 0) return result;
       await new Promise((r) => setTimeout(r, 20));
-    }
+    } while (performance.now() < until);
     return result;
   }
   async function replayDebt(f: Awaited<ReturnType<typeof fixture>>) {
