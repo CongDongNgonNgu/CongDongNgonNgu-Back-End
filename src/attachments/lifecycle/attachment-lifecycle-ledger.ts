@@ -8,7 +8,7 @@ import {draftIntent,type DraftRow} from '../initiation/attachment-draft-reposito
 import {AttachmentQuotaLedger} from '../attachment-quota-ledger';
 import {lockExchangeUsers} from '../../exchange/exchange-pair-authorization';
 import {lockExchangePair} from '../../exchange/exchange-safety.repository';
-interface Row extends DraftRow {version:string;reserved_bytes:string;lease_owner:string|null;upload_slot_held:boolean;pending_slot_held:boolean;physical_cleanup_at:Date|null;expired:boolean;}
+interface Row extends DraftRow {source_object_id:string|null;version:string;reserved_bytes:string;lease_owner:string|null;upload_slot_held:boolean;pending_slot_held:boolean;physical_cleanup_at:Date|null;expired:boolean;}
 interface Binding {attachment_id:string;scope:DraftRow['scope'];scope_id:string;community_post_id:string|null;group_text_id:string|null;direct_message_id:string|null;removed_at:Date|null;}
 export class AttachmentLifecycleError extends Error {constructor(){super('ATTACHMENT_LIFECYCLE_CONFLICT');this.name='AttachmentLifecycleError';}}
 const conflict=():never=>{throw new AttachmentLifecycleError();};
@@ -118,18 +118,24 @@ export class AttachmentLifecycleLedger {
  }
  /** Internal rejection after validation/moderation/storage failure. Retain the
   * exact producer fence until its supervisor confirms actual quiescence. */
- async rejectProcessing(client:PoolClient,id:string,owner:string,reason:'INVALID_CONTENT'|'MODERATION_REJECTED'|'MODERATION_PENDING'|'PROCESSING_FAILED'):Promise<void>{
+ async rejectProcessing(client:PoolClient,id:string,owner:string,reason:'INVALID_CONTENT'|'MODERATION_REJECTED'|'MODERATION_PENDING'|'PROCESSING_FAILED',deferObjects?:readonly string[]):Promise<void>{
   uuid(owner);if(!['INVALID_CONTENT','MODERATION_REJECTED','MODERATION_PENDING','PROCESSING_FAILED'].includes(reason))return conflict();
   const {row}=await this.locked(client,id);
   if(!['PENDING','REJECTED'].includes(row.state)||row.lease_owner!==owner)return conflict();
   if(row.state==='PENDING'){
    if(!row.pending_slot_held)return conflict();
    await client.query("UPDATE attachments SET state='REJECTED',rejection_code=$2,pending_slot_held=false,version=version+1 WHERE id=$1",[id,reason]);
-   await scheduleTerminalCleanup(client,id,'REJECTED');
+   if(deferObjects){const rows=(await client.query("SELECT id FROM attachment_objects WHERE attachment_id=$1 AND status<>'DELETED' ORDER BY id FOR UPDATE",[id])).rows;if(deferObjects.length>2||rows.some(o=>!deferObjects.includes(o.id)))return conflict();await client.query("UPDATE attachment_objects SET status='DELETE_PENDING',object_version=object_version+1 WHERE attachment_id=$1 AND status NOT IN ('DELETE_PENDING','DELETED')",[id]);}else await scheduleTerminalCleanup(client,id,'REJECTED');
    await this.quotas.changeCapacity(client,row.uploader_id,{pendingDelta:-1});
   }
   const lease=(await client.query<{owner:string|null;attachment_id:string|null}>('SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];
   if(!lease||lease.owner!==owner||lease.attachment_id!==id)return conflict();
+ }
+ /** Caller has original historical closure/custody and closed-run proof; no forward/user grant. */
+ async terminalizeQuiescentPending(client:PoolClient,id:string,sourceObject:string):Promise<void>{
+  uuid(sourceObject);const {row,binding}=await this.locked(client,id);if(row.state!=='PENDING'||!row.pending_slot_held||row.upload_slot_held||row.lease_owner!==null||row.source_object_id!==sourceObject||binding)return conflict();
+  await this.tombstone(client,row,undefined,'INTERRUPTED',sourceObject);
+  const lease=(await client.query<{owner:string|null;attachment_id:string|null}>('SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];if(!lease||lease.attachment_id===id)return conflict();
  }
  async settleProcessing(client:PoolClient,id:string,owner:string,proof:{producerQuiesced:true}):Promise<void>{
   uuid(owner);if(proof.producerQuiesced!==true)return conflict();const {row}=await this.locked(client,id);if(!['DELETED','REJECTED'].includes(row.state))return conflict();

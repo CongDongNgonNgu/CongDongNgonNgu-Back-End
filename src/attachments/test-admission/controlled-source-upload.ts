@@ -1,3 +1,4 @@
+import { ensureControlledCleanupJob } from "./controlled-cleanup-job";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
 import {
   AttachmentObjectLedger,
@@ -29,6 +30,10 @@ import {
   type PlannedPutSupervisionIdentity,
 } from "../storage/put-supervision-proof";
 declare const contextBrand: unique symbol;
+declare const finalizationCustodyBrand: unique symbol;
+export interface SourceFinalizationCustody {
+  readonly [finalizationCustodyBrand]: true;
+}
 export interface ControlledSourceUploadContext {
   readonly [contextBrand]: true;
 }
@@ -115,12 +120,29 @@ interface SourceCustody {
     | "UPLOAD_ACTIVE"
     | "QUIESCED_UNPUBLISHED"
     | "PENDING_MAYBE"
-    | "PENDING_CUSTODY";
+    | "PENDING_CUSTODY"
+    | "UNFINALIZED_ONLY"
+    | "FINALIZE_RESERVED"
+    | "FINALIZE_MAYBE"
+    | "FINALIZE_OWNED"
+    | "TERMINAL_CLEANUP"
+    | "TERMINAL_MAYBE"
+    | "TERMINAL_OWNED";
   busy: boolean;
+  source: Facts;
+  retirementOperationKey?: string;
+  terminalSnapshot?: { attachmentVersion: number; objectVersion: number };
+  inspect?: (client: PoolClient, owner?: string | null) => Promise<void>;
   fact?: SourcePutQuiescence;
   settled?: { version: number; receipt: AttachmentStoredObject };
 }
 export class ControlledSourceUploads {
+  private readonly finalizationReservations =
+    new WeakSet<MatchedBoundOperation>();
+  private readonly finalizations = new WeakMap<
+    SourceFinalizationCustody,
+    { source: SourceCustody; handle: MatchedBoundOperation }
+  >();
   private readonly pendingSources = new WeakMap<
     ControlledActiveRun,
     Map<string, SourceCustody>
@@ -226,6 +248,261 @@ export class ControlledSourceUploads {
     });
     return ctx;
   }
+  /** Internal original-source transfer, never a serialized/freshness capability. */
+  reserveFinalization(input: BoundOperation): SourceFinalizationCustody {
+    const { handle, active } = this.original(input);
+    if (this.finalizationReservations.has(handle)) return fail();
+    this.finalizationReservations.add(handle);
+    const roles = [
+      "PROCESSING_OWNER",
+      "DERIVATIVE_ATTEMPT",
+      "NORMALIZED_OBJECT",
+      "PUT_CLAIM",
+      "PUT_SUPERVISION",
+    ];
+    if (
+      handle.candidate.method !== "POST" ||
+      handle.candidate.path !==
+        "/api/v1/attachments/" + handle.attachmentId + "/finalize" ||
+      handle.candidate.authClass !== "AUTH" ||
+      handle.candidate.ingressBytes !== 0 ||
+      handle.slots.length !== 5 ||
+      roles.some((r) => handle.slots.filter((s) => s.role === r).length !== 1)
+    )
+      return fail();
+    const source = [...(this.pendingSources.get(active)?.values() ?? [])].find(
+      (s) => s.source.handle.attachmentId === handle.attachmentId,
+    );
+    if (
+      !source ||
+      source.busy ||
+      source.state !== "PENDING_CUSTODY" ||
+      source.retirementOperationKey !== handle.operationKey ||
+      !source.fact ||
+      !source.settled
+    )
+      return fail();
+    source.state = "FINALIZE_RESERVED";
+    const custody = Object.freeze({}) as SourceFinalizationCustody;
+    this.finalizations.set(custody, { source, handle });
+    return custody;
+  }
+  finalizationSource(
+    custody: SourceFinalizationCustody,
+  ): AttachmentStoredObject {
+    const f = this.finalizations.get(custody);
+    if (!f?.source.settled) return fail();
+    return structuredClone(f.source.settled.receipt);
+  }
+  async verifyFinalizationSource(
+    custody: SourceFinalizationCustody,
+    client: PoolClient,
+    owned: boolean,
+  ): Promise<void> {
+    const f = this.finalizations.get(custody);
+    if (
+      !f ||
+      !f.source.inspect ||
+      !["FINALIZE_RESERVED", "FINALIZE_MAYBE", "FINALIZE_OWNED"].includes(
+        f.source.state,
+      )
+    )
+      return fail();
+    await f.source.inspect(
+      client,
+      owned
+        ? f.handle.slots.find((s) => s.role === "PROCESSING_OWNER")!.id
+        : null,
+    );
+  }
+  markFinalization(
+    custody: SourceFinalizationCustody,
+    phase: "ATTEMPT" | "ACK" | "ROLLBACK" | "UNFINALIZED_ONLY",
+  ): void {
+    const f = this.finalizations.get(custody);
+    if (!f) return fail();
+    const source = f.source;
+    if (phase === "ATTEMPT" && source.state === "FINALIZE_RESERVED")
+      source.state = "FINALIZE_MAYBE";
+    else if (phase === "ACK" && source.state === "FINALIZE_MAYBE")
+      source.state = "FINALIZE_OWNED";
+    else if (phase === "UNFINALIZED_ONLY" && source.state === "FINALIZE_MAYBE")
+      source.state = "UNFINALIZED_ONLY";
+    else if (phase === "ROLLBACK" && source.state === "FINALIZE_RESERVED")
+      source.state = "PENDING_CUSTODY";
+    else return fail();
+  }
+  /** Bounded original-run cleanup only. No SQL scan, new identities or forward authorization. */
+  async retireUnfinalized(
+    active: ControlledActiveRun,
+  ): Promise<{ remaining: number }> {
+    const sources = this.pendingSources.get(active);
+    if (
+      !sources ||
+      ![...sources.values()].some((s) => s.retirementOperationKey)
+    )
+      return fail();
+    for (const source of sources.values()) {
+      if (
+        !source.retirementOperationKey ||
+        source.busy ||
+        ![
+          "PENDING_CUSTODY",
+          "UNFINALIZED_ONLY",
+          "TERMINAL_CLEANUP",
+          "TERMINAL_MAYBE",
+        ].includes(source.state)
+      )
+        continue;
+      source.busy = true;
+      const f = source.source,
+        h = f.handle;
+      let c: PoolClient | undefined;
+      try {
+        c = await this.pool.connect();
+        await c.query("BEGIN");
+        await c.query("SET LOCAL statement_timeout='3000ms'");
+        await c.query("SET LOCAL lock_timeout='2000ms'");
+        const r = (
+          await c.query(
+            "SELECT * FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND boot_id=$3 AND activation_control_required AND preparation_sealed AND state IN ('ACTIVE','CLOSED','EXPIRED') FOR UPDATE",
+            [h.runId, f.active.activationId, f.active.bootId],
+          )
+        ).rows[0];
+        if (!r) return fail();
+        if (
+          !(
+            await c.query(
+              "SELECT attempt_key FROM phase30_test_execution.request_attempts WHERE run_id=$1 AND attempt_key=$2 AND bound_operation_key=$3 AND boot_id=$4 AND state='BOUND' FOR UPDATE",
+              [h.runId, h.attemptKey, h.operationKey, f.active.bootId],
+            )
+          ).rows[0]
+        )
+          return fail();
+        if (
+          !(
+            await c.query(
+              "SELECT operation_key FROM phase30_test_execution.bound_operations WHERE run_id=$1 AND operation_key=$2 AND bound_attempt_key=$3 AND state='BOUND' FOR UPDATE",
+              [h.runId, h.operationKey, h.attemptKey],
+            )
+          ).rows[0]
+        )
+          return fail();
+        const e = (
+          await c.query(
+            "SELECT i.*,s.id AS job_id,s.state AS slot_state FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.slots s ON s.run_id=i.run_id AND s.slot_key=i.job_slot_key WHERE i.run_id=$1 AND i.creator_operation_key=$2 AND i.kind='SOURCE' FOR UPDATE OF i,s",
+            [h.runId, h.operationKey],
+          )
+        ).rows[0];
+        if (
+          !e ||
+          e.retirement_operation_key !== source.retirementOperationKey ||
+          e.object_id !== f.ids.objectId
+        )
+          return fail();
+        const lifecycle = new AttachmentLifecycleLedger();
+        await lifecycle.lockForTerminalRetention(c, h.attachmentId);
+        let a = (
+            await c.query("SELECT * FROM attachments WHERE id=$1 FOR UPDATE", [
+              h.attachmentId,
+            ])
+          ).rows[0],
+          o = (
+            await c.query(
+              "SELECT * FROM attachment_objects WHERE attachment_id=$1 AND id=$2 FOR UPDATE",
+              [h.attachmentId, f.ids.objectId],
+            )
+          ).rows[0];
+        const lease = (
+          await c.query(
+            "SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton FOR UPDATE",
+          )
+        ).rows[0];
+        const now = (await c.query("SELECT clock_timestamp() AS observed_at"))
+          .rows[0]?.observed_at;
+        if (
+          !(now instanceof Date) ||
+          (!["CLOSED", "EXPIRED"].includes(r.state) &&
+            !(r.expires_at instanceof Date && now >= r.expires_at)) ||
+          lease?.attachment_id === h.attachmentId
+        )
+          return fail();
+        if (
+          !source.fact ||
+          !source.settled ||
+          !a ||
+          a.init_fingerprint !== f.initiationFingerprint ||
+          !o ||
+          o.put_claim !== f.ids.claimId ||
+          o.put_supervision_id !== f.ids.supervisionId ||
+          o.sha256 !== source.settled.receipt.sha256 ||
+          Number(o.byte_count) !== source.settled.receipt.sizeBytes ||
+          o.etag !== source.settled.receipt.version ||
+          !o.put_settled_at ||
+          o.put_uncertain
+        )
+          return fail();
+        if (a.state === "PENDING") {
+          if (!source.inspect) return fail();
+          await source.inspect(c);
+          source.state = "TERMINAL_CLEANUP";
+          await lifecycle.terminalizeQuiescentPending(
+            c,
+            h.attachmentId,
+            f.ids.objectId,
+          );
+          a = (
+            await c.query("SELECT * FROM attachments WHERE id=$1 FOR UPDATE", [
+              h.attachmentId,
+            ])
+          ).rows[0];
+          o = (
+            await c.query(
+              "SELECT * FROM attachment_objects WHERE attachment_id=$1 AND id=$2 FOR UPDATE",
+              [h.attachmentId, f.ids.objectId],
+            )
+          ).rows[0];
+        } else if (
+          a.state !== "DELETED" ||
+          !["TERMINAL_CLEANUP", "TERMINAL_MAYBE"].includes(source.state) ||
+          !source.terminalSnapshot ||
+          Number(a.version) !== source.terminalSnapshot.attachmentVersion ||
+          Number(o.object_version) !== source.terminalSnapshot.objectVersion
+        )
+          return fail();
+        if (a.pending_slot_held || a.upload_slot_held || a.lease_owner !== null)
+          return fail();
+        await ensureControlledCleanupJob(c, e, {
+          operationKey: h.operationKey,
+          owner: f.ids.uploadOwner,
+          proof: "SETTLED",
+          purpose: "SOURCE_UNFINALIZED_RETIREMENT",
+          attachmentVersion: Number(a.version),
+          objectVersion: Number(o.object_version),
+          sha256: o.sha256,
+          bytes: Number(o.byte_count),
+          reason: "REJECTED",
+        });
+        source.terminalSnapshot = Object.freeze({
+          attachmentVersion: Number(a.version),
+          objectVersion: Number(o.object_version),
+        });
+        source.state = "TERMINAL_MAYBE";
+        await c.query("COMMIT");
+        source.state = "TERMINAL_OWNED";
+      } catch {
+        if (c) await c.query("ROLLBACK").catch(() => undefined);
+      } finally {
+        c?.release();
+        source.busy = false;
+      }
+    }
+    return {
+      remaining: [...sources.values()].filter(
+        (s) => s.retirementOperationKey && s.state !== "TERMINAL_OWNED",
+      ).length,
+    };
+  }
   async run<T>(
     context: ControlledSourceUploadContext,
     value: {
@@ -253,7 +530,11 @@ export class ControlledSourceUploads {
       typeof work !== "function"
     )
       return fail();
-    const custody: SourceCustody = { state: "UPLOAD_ACTIVE", busy: false };
+    const custody: SourceCustody = {
+      state: "UPLOAD_ACTIVE",
+      busy: false,
+      source: f,
+    };
     let open = true,
       entry: Record<string, any> | undefined,
       deadline = performance.now() + 30000;
@@ -355,7 +636,7 @@ export class ControlledSourceUploads {
         await fresh();
         const raw = (
           await c.query(
-            "SELECT i.*,s.id AS job_id FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.slots s ON s.run_id=i.run_id AND s.slot_key=i.job_slot_key WHERE i.run_id=$1 AND i.source_operation_key=$2",
+            "SELECT i.*,s.id AS job_id FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.slots s ON s.run_id=i.run_id AND s.slot_key=i.job_slot_key WHERE i.run_id=$1 AND i.creator_operation_key=$2",
             [h.runId, h.operationKey],
           )
         ).rows[0];
@@ -430,7 +711,10 @@ export class ControlledSourceUploads {
         receipt: captured,
       });
     };
-    const pendingPredicate = async (c: PoolClient) => {
+    const pendingPredicate = async (
+      c: PoolClient,
+      owner: string | null = null,
+    ) => {
       if (
         !registered ||
         !custody.fact ||
@@ -455,7 +739,7 @@ export class ControlledSourceUploads {
         a.source_object_id !== f.ids.objectId ||
         a.pending_slot_held !== true ||
         a.upload_slot_held !== false ||
-        a.lease_owner !== null
+        a.lease_owner !== owner
       )
         return fail();
       const o = (
@@ -496,11 +780,19 @@ export class ControlledSourceUploads {
         (!previous && sources.size >= 4)
       )
         return fail();
+      custody.retirementOperationKey =
+        entry?.retirement_operation_key ?? undefined;
       sources.set(f.ids.objectId, custody);
     };
     const reconcilePending = async (): Promise<boolean> => {
       if (custody.busy) return fail();
       if (custody.state === "PENDING_CUSTODY") return true;
+      if (
+        !["UPLOAD_ACTIVE", "QUIESCED_UNPUBLISHED", "PENDING_MAYBE"].includes(
+          custody.state,
+        )
+      )
+        return fail();
       if (!custody.fact) return false;
       custody.busy = true;
       let c: PoolClient | undefined;
@@ -577,6 +869,7 @@ export class ControlledSourceUploads {
         custody.busy = false;
       }
     };
+    custody.inspect = pendingPredicate;
     const access: SourceUploadAccess = Object.freeze({
       ids: f.ids,
       supervisionIdentity: createPlannedPutSupervisionIdentity(
@@ -913,7 +1206,7 @@ export class ControlledSourceUploads {
               if (
                 (
                   await c.query(
-                    "UPDATE phase30_test_execution.internal_cleanup_entries SET state='BOUND',proof_kind=$3,lease_owner=$4,attachment_version=$5,object_version=$6 WHERE run_id=$1 AND entry_key=$2 AND state='AVAILABLE'",
+                    "UPDATE phase30_test_execution.internal_cleanup_entries SET state='BOUND',proof_kind=$3,lease_owner=$4,attachment_version=$5,object_version=$6,retirement_purpose='UPLOAD_FAILURE',executing_operation_key=$7,manifest_sha256=$8,manifest_byte_count=$9 WHERE run_id=$1 AND entry_key=$2 AND state='AVAILABLE'",
                     [
                       h.runId,
                       retained.entry_key,
@@ -921,6 +1214,9 @@ export class ControlledSourceUploads {
                       f.ids.uploadOwner,
                       Number(a.version),
                       Number(current.object_version),
+                      h.operationKey,
+                      f.inputSha256,
+                      f.contentLength,
                     ],
                   )
                 ).rowCount !== 1

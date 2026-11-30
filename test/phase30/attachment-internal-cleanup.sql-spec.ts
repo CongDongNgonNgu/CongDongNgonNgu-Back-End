@@ -301,6 +301,15 @@ describe("separate prepared internal source-cleanup ownership", () => {
         const attachmentVersion =
             nullable === "attachment_version" ? "NULL" : "0",
           objectVersion = nullable === "object_version" ? "NULL" : "1";
+        await c.query("SAVEPOINT check_control");
+        const valid = await c.query(
+          "UPDATE " +
+            table("internal_cleanup_entries") +
+            " SET state='BOUND',proof_kind='SETTLED',lease_owner=$2,attachment_version=0,object_version=1,allocated_at=clock_timestamp(),retirement_purpose='UPLOAD_FAILURE',executing_operation_key=creator_operation_key,manifest_sha256=sha256,manifest_byte_count=byte_count WHERE run_id=$1",
+          [p.runId, randomUUID()],
+        );
+        expect(valid.rowCount).toBe(1);
+        await c.query("ROLLBACK TO SAVEPOINT check_control");
         await expect(
           c.query(
             "UPDATE " +
@@ -309,7 +318,7 @@ describe("separate prepared internal source-cleanup ownership", () => {
               attachmentVersion +
               ",object_version=" +
               objectVersion +
-              ",allocated_at=clock_timestamp() WHERE run_id=$1",
+              ",allocated_at=clock_timestamp(),retirement_purpose='UPLOAD_FAILURE',executing_operation_key=creator_operation_key,manifest_sha256=sha256,manifest_byte_count=byte_count WHERE run_id=$1",
             [p.runId, randomUUID()],
           ),
         ).rejects.toMatchObject({ code: "23514" });

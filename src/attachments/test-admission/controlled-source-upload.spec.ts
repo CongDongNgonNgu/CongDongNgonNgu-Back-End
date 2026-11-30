@@ -57,7 +57,7 @@ function fixture() {
             {
               run_id: id(1),
               entry_key: "cleanup",
-              source_operation_key: "upload",
+              creator_operation_key: "upload",
               attachment_id: id(5),
               object_id: id(11),
               attempt_id: id(12),
@@ -635,4 +635,78 @@ it("retains at most four original source custodies per active run while all four
       expect(() => saved.assertForward()).toThrow();
     }
   }
+});
+
+it("transfers only exact linked pending source once; unknown finalizer admission cannot restore upload recovery", async () => {
+  const f = custodyFixture(),
+    active = {
+      runId: id(1),
+      activationId: id(2),
+      bootId: id(3),
+    } as ControlledActiveRun;
+  const final = Object.freeze({
+    ...f.handle,
+    operationKey: "finalize-instance",
+    attemptKey: "finalize-request",
+    policyKey: "finalize",
+    candidate: {
+      ...f.handle.candidate,
+      method: "POST",
+      path: "/api/v1/attachments/" + id(5) + "/finalize",
+      ingressBytes: 0,
+    },
+    slots: [
+      "PROCESSING_OWNER",
+      "DERIVATIVE_ATTEMPT",
+      "NORMALIZED_OBJECT",
+      "PUT_CLAIM",
+      "PUT_SUPERVISION",
+    ].map((role, i) => ({
+      key: "final-" + i,
+      role,
+      id: id(80 + i),
+      operationKey: "finalize-instance",
+      attachmentId: id(5),
+    })),
+  }) as unknown as MatchedBoundOperation;
+  f.original.mockImplementation((h: unknown) => {
+    if (h !== f.handle && h !== final) throw Error("foreign");
+    return { handle: h as MatchedBoundOperation, active };
+  });
+  const old = f.query.getMockImplementation()!;
+  f.query.mockImplementation(async (sql: string) => {
+    const result = await old(sql);
+    if (sql.includes("internal_cleanup_entries"))
+      for (const row of result.rows as any[])
+        Object.assign(row, {
+          kind: "SOURCE",
+          retirement_operation_key: final.operationKey,
+        });
+    return result;
+  });
+  let access!: import("./controlled-source-upload").SourceUploadAccess;
+  await f.run(async (a) => {
+    access = a;
+    a.registerClaim(f.claim, f.a.handle);
+    f.a.start();
+    f.a.recordReceipt(f.receipt);
+    f.a.settle();
+    await a.recordSourceReceipt(async () => {});
+    await a.captureQuiescence(async () => {});
+    await a.publishPending(async () => {
+      f.setState("PENDING");
+    });
+  });
+  expect(() => f.manager.reserveFinalization({ ...final })).toThrow();
+  const custody = f.manager.reserveFinalization(final);
+  expect(f.manager.finalizationSource(custody)).toEqual(f.receipt);
+  expect(() => f.manager.reserveFinalization(final)).toThrow();
+  await expect(access.reconcilePending()).rejects.toThrow();
+  f.manager.markFinalization(custody, "ATTEMPT");
+  expect(() => f.manager.markFinalization(custody, "ROLLBACK")).toThrow();
+  expect(() => f.manager.reserveFinalization(final)).toThrow();
+  f.manager.markFinalization(custody, "UNFINALIZED_ONLY");
+  expect(() => f.manager.reserveFinalization(final)).toThrow();
+  await expect(access.reconcilePending()).rejects.toThrow();
+  expect(() => f.manager.finalizationSource({ ...custody })).toThrow();
 });

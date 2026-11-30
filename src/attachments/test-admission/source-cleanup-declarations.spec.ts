@@ -50,8 +50,8 @@ it("composes one exact separate internal source cleanup entry and lowers complet
       }
     ).internalCleanup?.[0];
   expect(entry).toMatchObject({
-    ...r.internalCleanup[0],
-    sourceOperationKey: p.policies.find((p) => p.policyKey === "upload")!
+    kind:'SOURCE',key:r.internalCleanup[0].key,attachmentId:r.internalCleanup[0].attachmentId,objectId:r.internalCleanup[0].objectId,jobSlotKey:r.internalCleanup[0].jobSlotKey,
+    creatorOperationKey: p.policies.find((p) => p.policyKey === "upload")!
       .instances[0].instanceKey,
     claimId: r.objectIdentities[0].putClaimId,
     supervisionId: r.objectIdentities[0].supervisionId,

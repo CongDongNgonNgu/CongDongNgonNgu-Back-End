@@ -1,3 +1,5 @@
+import type {ControlledTextFinalizationContext} from '../test-admission/controlled-text-finalize';
+import {ATTACHMENT_FINALIZE_POLICY,type AttachmentFinalizePolicy} from './attachment-finalize-policy.port';
 import type{ControlledSourceUploadContext}from'../test-admission/controlled-source-upload';
 import {ATTACHMENT_UPLOAD_POLICY,type AttachmentUploadPolicy}from'./attachment-upload-policy.port';
 import {AttachmentInitiationUnavailable} from '../initiation/attachment-initiation-repository';
@@ -24,7 +26,7 @@ export const ATTACHMENT_HTTP_APPLICATION='ATTACHMENT_HTTP_APPLICATION';
 export interface AttachmentHttpApplication extends Pick<AttachmentReadService,'metadata'|'patchMetadata'|'delete'|'read'> {
  initiate(refresh:()=>Promise<string|null>,input:unknown,context?:ControlledInitiationContext):Promise<unknown>;
  upload(input:Parameters<AttachmentUploadService['upload']>[0],context?:ControlledSourceUploadContext):ReturnType<AttachmentUploadService['upload']>;
- finalize(input:Parameters<AttachmentFinalizeService['finalize']>[0]):ReturnType<AttachmentFinalizeService['finalize']>;
+ finalize(input:Parameters<AttachmentFinalizeService['finalize']>[0],context?:ControlledTextFinalizationContext):ReturnType<AttachmentFinalizeService['finalize']>;
 }
 const uuid=()=>new ParseUUIDPipe({version:'4'});
 @ApiTags("Attachments")
@@ -37,7 +39,7 @@ const uuid=()=>new ParseUUIDPipe({version:'4'});
 @ApiResponse({ status: 429, description: 'Attachment rate or quota limit exceeded', schema: { $ref: '#/components/schemas/ApiError' } })
 @Controller('attachments')
 export class AttachmentController {
- constructor(@Inject(ATTACHMENT_HTTP_APPLICATION)private readonly application:AttachmentHttpApplication,private readonly sessions:SessionService,private readonly config:ConfigService,@Optional() @Inject(ATTACHMENT_REQUEST_POLICY)private readonly requestPolicy?:AttachmentRequestPolicy,@Optional() @Inject(ATTACHMENT_INITIATION_POLICY)private readonly initiationPolicy?:AttachmentInitiationPolicy,@Optional() @Inject(ATTACHMENT_UPLOAD_POLICY)private readonly uploadPolicy?:AttachmentUploadPolicy){}
+ constructor(@Inject(ATTACHMENT_HTTP_APPLICATION)private readonly application:AttachmentHttpApplication,private readonly sessions:SessionService,private readonly config:ConfigService,@Optional() @Inject(ATTACHMENT_REQUEST_POLICY)private readonly requestPolicy?:AttachmentRequestPolicy,@Optional() @Inject(ATTACHMENT_INITIATION_POLICY)private readonly initiationPolicy?:AttachmentInitiationPolicy,@Optional() @Inject(ATTACHMENT_UPLOAD_POLICY)private readonly uploadPolicy?:AttachmentUploadPolicy,@Optional() @Inject(ATTACHMENT_FINALIZE_POLICY)private readonly finalizePolicy?:AttachmentFinalizePolicy){}
  private query(value:Record<string,unknown>):void{if(Object.keys(value).length)throw new AttachmentValidationError('ATTACHMENT_INVALID_REQUEST');}
  private identity(request:AuthenticatedRequest):()=>Promise<string|null>{
   const principal=request.user,authorization=request.headers.authorization;
@@ -118,7 +120,7 @@ export class AttachmentController {
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Post(':id/finalize') @UseGuards(AccessTokenGuard) @HttpCode(200) @Header('Cache-Control','private, no-store')
- async finalize(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>){const transfer=this.transfer(req,response);try{this.query(query);this.sessions.assertCsrfForCookie(req);return success(await this.application.finalize({...this.protectedIdentity(req),attachmentId:id,signal:transfer.signal}));}catch(e){throw attachmentHttpError(e);}finally{transfer.release();}}
+ async finalize(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>){const transfer=this.transfer(req,response);try{this.query(query);this.sessions.assertCsrfForCookie(req);const input={...this.protectedIdentity(req),attachmentId:id,signal:transfer.signal},context=this.finalizePolicy?await this.finalizePolicy.bind(req,id,response):undefined;if(this.finalizePolicy&&!context)throw new AttachmentInitiationUnavailable();return success(await(this.finalizePolicy?this.application.finalize(input,context):this.application.finalize(input)));}catch(e){throw attachmentHttpError(e);}finally{transfer.release();}}
  @ApiOperation({ summary: "Head Content - Attachments", security: [{}, { bearer: [] }] })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'Range', required: false, description: 'Optional byte range', schema: { type: 'string' } })
