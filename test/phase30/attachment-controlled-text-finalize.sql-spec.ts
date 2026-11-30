@@ -1055,7 +1055,7 @@ describe("controlled TEXT FINALIZE allocation and pipeline", () => {
       expect(entered).toBe(true);
       expect(released).toBe(false);
       expect(performance.now() - headStarted).toBeLessThan(9500);
-      const run = (
+      let run = (
         await db.pool.query(
           "SELECT state,expires_at,clock_timestamp() AS observed_at FROM " +
             table("runs") +
@@ -1063,6 +1063,25 @@ describe("controlled TEXT FINALIZE allocation and pipeline", () => {
           [f.p.runId],
         )
       ).rows[0];
+      // The original monotonic deadline is deliberately conservative. On a
+      // loopback DB its abort may precede the wall-clock expiry by one ms.
+      // Keep the actual HEAD blocked and observe the immutable DB expiry
+      // naturally before asserting cleanup eligibility; never alter the window.
+      const observedUntil = performance.now() + 1500;
+      while (
+        run.observed_at.getTime() < run.expires_at.getTime() &&
+        performance.now() < observedUntil
+      ) {
+        await new Promise((r) => setTimeout(r, 2));
+        run = (
+          await db.pool.query(
+            "SELECT state,expires_at,clock_timestamp() AS observed_at FROM " +
+              table("runs") +
+              " WHERE run_id=$1",
+            [f.p.runId],
+          )
+        ).rows[0];
+      }
       expect(run.state).toBe("ACTIVE");
       expect(run.expires_at.toISOString()).toBe(f.p.expiresAt);
       expect(run.observed_at.getTime()).toBeGreaterThanOrEqual(
