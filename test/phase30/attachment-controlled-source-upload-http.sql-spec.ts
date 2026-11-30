@@ -1,3 +1,4 @@
+import * as uploadTransport from "../../src/attachments/transport/attachment-upload";
 import type { Readable } from "node:stream";
 import { randomUUID, createHash } from "node:crypto";
 import { readdir, mkdtemp, rm } from "node:fs/promises";
@@ -271,10 +272,13 @@ describe("native controlled source upload with exact planned ownership", () => {
       }),
     });
     await app.init();
+    // Transparent observer: default spy delegates the ORIGINAL spool implementation.
+    const helper = jest.spyOn(uploadTransport, "withAttachmentUpload");
     const close = async () => {
       try {
         await app.close();
       } finally {
+        helper.mockRestore();
         if (
           !temporaryRoot.startsWith(path.join(tmpdir(), "phase30-source-http-"))
         )
@@ -539,6 +543,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         source,
         replayOwners,
         originalBodies,
+        helper,
         identity,
         userId: user.id,
         owner,
@@ -570,6 +575,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         if (mode === "complete")
           expect(replay.body.data).toEqual({ state: "PENDING" });
         expect(await drained(f)).toEqual({ remaining: 0 });
+        expect(f.helper).toHaveBeenCalledTimes(2);
         expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
         expect(f.transport.supervisePut).toHaveBeenCalledTimes(1);
         expect(f.transport.putTemporary).not.toHaveBeenCalled();
@@ -713,7 +719,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         }
         if (mode === "intake-ack") {
           expect(readAtAdmission).toBe(false);
-          expect(f.originalBodies[1].readableDidRead).toBe(false);
+          expect(f.helper).toHaveBeenCalledTimes(1);
         }
         expect(await drained(f)).toEqual({ remaining: 0 });
         expect(f.originalBodies[1].closed).toBe(true);
@@ -830,7 +836,7 @@ describe("native controlled source upload with exact planned ownership", () => {
           } while (!expired && performance.now() < until);
           expect(expired).toBe(true);
         }
-        expect(f.originalBodies[1].readableDidRead).toBe(false);
+        expect(f.helper).toHaveBeenCalledTimes(1);
         expect(await drained(f)).toEqual({ remaining: 0 });
         expect(f.originalBodies[1].closed).toBe(true);
         expect(await replayDebt(f)).toEqual(before);
