@@ -1,4 +1,4 @@
-import { createNativeTimeObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserverConfiguration } from "./native-time-observer";
+import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
 import { createVideoCommandAdmission, VideoCommandOffer, VideoCommandRequest, VideoCommandTicket } from "./video-command-admission";
 export interface TimeVersionAdmissionOptions {
   readonly owner: object;
@@ -10,66 +10,114 @@ export interface TimeVersionAdmissionOptions {
   readonly admitBroker: (ticket: VideoCommandTicket, request: Readonly<VideoCommandRequest>, deadline: number) => Promise<number>;
   readonly admitCommand: (ticket: VideoCommandTicket, request: Readonly<VideoCommandRequest>, deadline: number) => Promise<number>;
 }
-const unavailable = (): never => { throw Error("VIDEO_COMMAND_ADMISSION_UNAVAILABLE"); };
-interface Entry {
-  invocation: NativeTimeInvocation;
-  original: Promise<NativeTimeClosure>;
-  deadline: number;
-  request?: Readonly<VideoCommandRequest>;
-  foreground?: Promise<Readonly<{ version: string }>>;
+export interface VideoVersionObserverConfiguration {
+  readonly processorsDirectory: string;
+  readonly brokerDirectory: string;
+  readonly timeBrokerSha256: string;
+  readonly ffmpegVersionBrokerSha256: string;
+  readonly ffprobeVersionBrokerSha256: string;
 }
-/** Actual first-command source binding; no worker, remaining-nine-command or publication grant. */
-export function createTimeVersionAdmission(input: TimeVersionAdmissionOptions) {
-  const keys = ["owner", "channel", "signal", "deadline", "configuration", "admitBroker", "admitCommand"];
+export interface VideoVersionAdmissionOptions extends Omit<TimeVersionAdmissionOptions, "configuration"> {
+  readonly configuration: VideoVersionObserverConfiguration;
+}
+const unavailable = (): never => { throw Error("VIDEO_COMMAND_ADMISSION_UNAVAILABLE"); };
+function record(input: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!input || Object.getPrototypeOf(input) !== Object.prototype || Reflect.ownKeys(input).length !== keys.length) return unavailable();
   const raw: Record<string, unknown> = {};
   for (const key of keys) { const d = Object.getOwnPropertyDescriptor(input, key); if (!d || !d.enumerable || !("value" in d)) return unavailable(); raw[key] = d.value; }
-  const { owner, channel, signal, deadline, configuration, admitBroker, admitCommand } = raw as unknown as TimeVersionAdmissionOptions;
-  if (typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
-  const observer = createNativeTimeObserver(configuration);
-  const entries = new WeakMap<VideoCommandTicket, Entry>();
-  let current: Entry | undefined, offered = false;
-  const entry = (ticket: VideoCommandTicket): Entry => { const value = entries.get(ticket); return value || unavailable(); };
+  return raw;
+}
+function options(input: unknown): TimeVersionAdmissionOptions {
+  return record(input, ["owner", "channel", "signal", "deadline", "configuration", "admitBroker", "admitCommand"]) as unknown as TimeVersionAdmissionOptions;
+}
+function classified() { let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; }); return { promise, resolve }; }
+interface Entry {
+  observer: NativeTimeObserver;
+  invocation: NativeTimeInvocation;
+  original: Promise<NativeTimeClosure>;
+  classification: ReturnType<typeof classified>;
+  classified: boolean;
+  sequence: number;
+  deadline: number;
+  succeeded: boolean;
+  completed: boolean;
+  request?: Readonly<VideoCommandRequest>;
+  foreground?: Promise<Readonly<{ version: string }>>;
+}
+const kinds = ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION"] as const;
+/** Actual fixed version prefix only. It cannot dispatch any of the remaining seven commands. */
+export function createVideoVersionAdmission(input: VideoVersionAdmissionOptions) {
+  const own = options(input), config = record(own.configuration, ["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256"]);
+  const configuration = (hash: unknown) => ({ processorsDirectory: config.processorsDirectory, brokerDirectory: config.brokerDirectory, brokerSha256: hash }) as NativeTimeObserverConfiguration;
+  return bindVersions(own, [createNativeTimeObserver(configuration(config.timeBrokerSha256)), createFfmpegVersionObserver(configuration(config.ffmpegVersionBrokerSha256)), createFfprobeVersionObserver(configuration(config.ffprobeVersionBrokerSha256))]);
+}
+/** Preserve the one-Time API; use the same result-and-original-closure sequencing boundary. */
+export function createTimeVersionAdmission(input: TimeVersionAdmissionOptions) {
+  const own = options(input), binding = bindVersions(own, [createNativeTimeObserver(own.configuration)]);
+  return Object.freeze({ get state() { return binding.state; }, offerTime: binding.offerNextVersion, request: binding.request,
+    result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
+}
+function bindVersions(input: TimeVersionAdmissionOptions, observers: readonly NativeTimeObserver[]) {
+  const { owner, channel, signal, admitBroker, admitCommand } = input, began = performance.now();
+  if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline) || input.deadline <= began || typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
+  const deadline = Math.min(input.deadline, began + 15000), entries = new WeakMap<VideoCommandTicket, Entry>(), originals: Entry[] = [];
+  let sealed = false;
+  const entry = (ticket: VideoCommandTicket): Entry => entries.get(ticket) || unavailable();
   const protocol = createVideoCommandAdmission({
     owner, channel, signal, deadline,
     observeOriginalClose(ticket) {
+      const sequence = originals.length, observer = observers[sequence];
+      if (!observer) return unavailable();
       const commandDeadline = Math.min(deadline, performance.now() + 1000);
       const gate = (callback: TimeVersionAdmissionOptions["admitBroker"]) => {
         const value = entry(ticket);
         if (!value.request) return unavailable();
         return callback(ticket, value.request, value.deadline);
       };
-      const invocation = observer.prepare({ signal, deadline: commandDeadline,
-        admitBroker: () => gate(admitBroker), admitCommand: () => gate(admitCommand) });
-      const original = observer.observeOriginal(invocation);
-      current = { invocation, original, deadline: commandDeadline };
-      entries.set(ticket, current);
-      return original;
+      const invocation = observer.prepare({ signal, deadline: commandDeadline, admitBroker: () => gate(admitBroker), admitCommand: () => gate(admitCommand) });
+      const nativeOriginal = observer.observeOriginal(invocation);
+      const value: Entry = { observer, invocation, original: nativeOriginal, classification: classified(), classified: false, sequence, deadline: commandDeadline, succeeded: false, completed: false };
+      entries.set(ticket, value); originals.push(value);
+      // The native receipt may arrive before the foreground result. Neither alone advances.
+      const joint = nativeOriginal.then(async receipt => { if (value.foreground) await value.foreground.catch(() => {}); return receipt; });
+      value.original = joint.then(async receipt => { await value.classification.promise; return receipt; });
+      return joint;
     },
-    inspectOriginalClose(ticket, receipt) { return observer.inspectClosure(entry(ticket).invocation, receipt as NativeTimeClosure); },
+    inspectOriginalClose(ticket, receipt) {
+      const value = entry(ticket), kind = value.observer.inspectClosure(value.invocation, receipt as NativeTimeClosure);
+      value.classified = true;
+      value.completed = kind === "COMMAND_CLOSED" && value.succeeded;
+      if (!value.completed) seal();
+      value.classification.resolve();
+      return kind;
+    },
     async admit(ticket, request) {
       const value = entry(ticket);
-      if (request.kind !== "TIME_VERSION" || request.sequence !== 0 || value.request) return unavailable();
+      if (request.kind !== kinds[value.sequence] || request.sequence !== value.sequence || value.request) return unavailable();
       value.request = request;
-      // Protocol bookkeeping is not a processing grant. Both real gates run inside the original observer.
+      // Protocol bookkeeping is not a grant. Both fresh gates run inside the original observer.
       return value.deadline;
     },
     sendPermit(ticket, permit) {
       const value = entry(ticket);
       if (!value.request || permit.kind !== value.request.kind || permit.sequence !== value.request.sequence || permit.nonce !== value.request.nonce || permit.deadline !== value.deadline || value.foreground) return unavailable();
-      value.foreground = observer.run(value.invocation);
-      void value.foreground.catch(() => { seal(); });
+      value.foreground = value.observer.run(value.invocation).then(result => { value.succeeded = true; return result; }, error => { seal(); throw error; });
+      void value.foreground.catch(() => {});
     },
   });
-  function seal() { protocol.seal(); if (current) observer.retire(current.invocation); return protocol.state; }
+  function seal() { sealed = true; protocol.seal(); for (const value of originals) value.observer.retire(value.invocation); return protocol.state; }
   return Object.freeze({
     get state() { return protocol.state; },
-    offerTime(): Readonly<VideoCommandOffer> { if (offered) return unavailable(); offered = true; return protocol.offerNext(); },
+    get versionsComplete() { return !sealed && originals.length === observers.length && originals.every(value => value.completed) && protocol.state === "PROTOCOL_OPEN"; },
+    offerNextVersion(): Readonly<VideoCommandOffer> {
+      if (sealed || originals.length >= observers.length || originals.some(value => !value.completed || !value.classified || value.observer.hasUnsettled(value.invocation))) return unavailable();
+      return protocol.offerNext();
+    },
     async request(requestChannel: object, value: unknown): Promise<void> { try { await protocol.request(requestChannel, value); } catch (e) { seal(); throw e; } },
     result(ticket: VideoCommandTicket): Promise<Readonly<{ version: string }>> { return entry(ticket).foreground || Promise.reject(Error("VIDEO_COMMAND_ADMISSION_UNAVAILABLE")); },
     observeOriginal(ticket: VideoCommandTicket): Promise<NativeTimeClosure> { return entry(ticket).original; },
-    inspectClosure(ticket: VideoCommandTicket, receipt: NativeTimeClosure) { return observer.inspectClosure(entry(ticket).invocation, receipt); },
-    hasUnsettled(ticket: VideoCommandTicket) { return observer.hasUnsettled(entry(ticket).invocation); },
+    inspectClosure(ticket: VideoCommandTicket, receipt: NativeTimeClosure) { const value = entry(ticket); return value.observer.inspectClosure(value.invocation, receipt); },
+    hasUnsettled(ticket: VideoCommandTicket) { const value = entry(ticket); return !value.classified || value.observer.hasUnsettled(value.invocation); },
     seal,
   });
 }
