@@ -18,21 +18,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "owned-child-core.h"
+
 /* Closed research self-command. No exec, arbitrary argv, native worker or runtime bridge. */
-#define LIMIT 32u
 #define MAX_SAFE_US UINT64_C(9007199254740991)
-#define PIDFD_KIND ((idtype_t)3)
-struct child_record {
-  pid_t pid;
-  int fd;
-  bool reaped;
-};
-static struct child_record children[LIMIT];
-static size_t count;
-static bool stopped, root_reaped, root_ok, out_eof, err_eof;
+static bool out_eof, err_eof;
 static char nonce[65];
-static int root_code = -1, root_signal;
-static const char *root_class = "UNOBSERVED";
 static const char *mode;
 static uint64_t now_us(void) {
   struct timespec t;
@@ -51,12 +42,7 @@ static bool allowed(const char *name) {
   for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) if (strcmp(name, names[i]) == 0) return true;
   return false;
 }
-static int open_pidfd(pid_t pid) {
-  return (int)syscall(SYS_pidfd_open, pid, 0);
-}
-static int signal_fd(int fd, int sig) {
-  return (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
-}
+
 static void preflight(void) {
   struct utsname u;
   unsigned major = 0, minor = 0;
@@ -72,85 +58,7 @@ static void preflight(void) {
   int fd = open_pidfd(getpid());
   if (fd < 0 || signal_fd(fd, 0) != 0 || close(fd) != 0) unknown("PIDFD_UNAVAILABLE");
 }
-static void add(pid_t pid) {
-  for (size_t i = 0; i < count; i++) if (!children[i].reaped && children[i].pid == pid) return;
-  if (count >= LIMIT) unknown("RECORD_CAPACITY");
-  int fd = open_pidfd(pid);
-  if (fd < 0) unknown("PIDFD_CAPTURE");
-  children[count++] = (struct child_record){pid, fd, false};
-}
-static void discover(void) {
-  char path[96], data[8192];
-  int n = snprintf(path, sizeof path, "/proc/self/task/%ld/children", (long)getpid());
-  if (n < 0 || (size_t)n >= sizeof path) unknown("HINT_PATH");
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) unknown("HINT_OPEN");
-  ssize_t bytes;
-  do {
-    bytes = read(fd, data, sizeof data - 1);
-  } while (bytes < 0 && errno == EINTR);
-  if (close(fd) != 0 || bytes < 0 || bytes == (ssize_t)sizeof data - 1) unknown("HINT_READ");
-  data[bytes] = '\0';
-  char *cursor = data;
-  while (*cursor) {
-    while (*cursor == ' ' || *cursor == '\n' || *cursor == '\t') cursor++;
-    if (!*cursor) break;
-    char *end;
-    errno = 0;
-    long pid = strtol(cursor, &end, 10);
-    if (end == cursor || errno || pid < 1 || pid > 2147483647L || (*end && *end != ' ' && *end != '\n' && *end != '\t')) unknown("HINT_FORMAT");
-    add((pid_t)pid);
-    cursor = end;
-  }
-}
-static void reap(void) {
-  for (size_t i = 0; i < count; i++) if (!children[i].reaped) {
-    siginfo_t info;
-    memset(&info, 0, sizeof info);
-    int r;
-    do {
-      r = waitid(PIDFD_KIND, (id_t)children[i].fd, &info, WEXITED | WNOHANG | __WALL);
-    } while (r < 0 && errno == EINTR);
-    if (r < 0) unknown("PIDFD_WAIT");
-    if (info.si_pid) {
-      if (info.si_pid != children[i].pid) unknown("ORIGINAL_CHILD_MISMATCH");
-      children[i].reaped = true;
-      if (i == 0) {
-        root_reaped = true;
-        root_ok = info.si_code == CLD_EXITED && info.si_status == 0;
-        if (info.si_code == CLD_EXITED) {
-          root_code = info.si_status;
-          root_class = "EXITED";
-        }
-        else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
-          root_signal = info.si_status;
-          root_class = "SIGNALED";
-        }
-        else unknown("ROOT_RESULT_CLASS");
-      }
-      if (close(children[i].fd) != 0) unknown("PIDFD_CLOSE");
-    }
-  }
-}
-static bool no_children(void) {
-  siginfo_t info;
-  memset(&info, 0, sizeof info);
-  int r;
-  do {
-    r = waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT | __WALL);
-  } while (r < 0 && errno == EINTR);
-  if (r < 0 && errno == ECHILD) {
-    for (size_t i = 0; i < count; i++) if (!children[i].reaped) unknown("ECHILD_RECORD_MISMATCH");
-    return true;
-  }
-  if (r < 0) unknown("FINAL_WAIT");
-  return false;
-  /* si_pid==0 is LIVE children, not ECHILD. */
-}
-static void stop_original(void) {
-  stopped = true;
-  for (size_t i = 0; i < count; i++) if (!children[i].reaped && signal_fd(children[i].fd, SIGKILL) != 0 && errno != ESRCH) unknown("PIDFD_SIGNAL");
-}
+
 static void result(const char *label) {
   printf("{\"status\":\"%s\",\"records\":%zu,\"rootReaped\":%s,\"stdoutEof\":%s,\"stderrEof\":%s,\"sequence\":0,\"nonce\":\"%s\",\"rootResult\":\"%s\",\"rootCode\":%d,\"rootSignal\":%d}\n", label, count, root_reaped ? "true" : "false", out_eof ? "true" : "false", err_eof ? "true" : "false", nonce, root_class, root_code, root_signal);
   fflush(stdout);
