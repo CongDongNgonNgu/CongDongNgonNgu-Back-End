@@ -1,0 +1,12 @@
+[
+  {
+    "file": "worker-custodian.c",
+    "bytes": 8800,
+    "sha256": "7f8eccb58dd673e4be2c1532c9fa71e42c623d5e02c213c4812d51b54c85606e"
+  },
+  {
+    "file": "owned-child-core.h",
+    "bytes": 3781,
+    "sha256": "df13a18f1f54a8fd16ddaf61df15fc884ca7a83f670c2c5ca23bf92fdbc084d1"
+  }
+]
