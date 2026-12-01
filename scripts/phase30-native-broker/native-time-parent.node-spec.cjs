@@ -24,16 +24,20 @@ async function namespaceInit(args, supervisor = false) {
     const brokerDirectory = path.join(root, compileFlags[mode] ? mode : "base");
     const executable = path.join(brokerDirectory, "native-time-broker");
     if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
+    const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
+    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js"];
+    if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
+    for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
     if (mode === "unprivileged" && !supervisor) {
-      const child = spawn(process.execPath, [__filename, "--observer-init", ...args], { cwd: root, env: environment, uid: 65534, gid: 65534, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(process.execPath, [path.join(root, "observer-harness.cjs"), "--observer-init", ...args], { cwd: root, env: environment, uid: 65534, gid: 65534, shell: false, stdio: ["ignore", "pipe", "pipe"] });
       let output = "", diagnostic = "";
       child.on("error", () => finish(false, { harnessError: "SUPERVISOR_SPAWN" }));
       child.stdout.on("data", b => { output += b.toString("utf8"); if (output.length > 32768) finish(false, { harnessError: "SUPERVISOR_BOUND" }); });
       child.stderr.on("data", b => { diagnostic += b.toString("utf8"); if (diagnostic.length > 1024) finish(false, { harnessError: "SUPERVISOR_STDERR" }); });
-      child.on("close", (code, signal) => { try { if (code !== 0 || signal !== null || diagnostic || output.trim().split("\n").length !== 1) throw Error("SUPERVISOR"); finish(true, JSON.parse(output)); } catch { finish(false, { harnessError: "SUPERVISOR_RESULT" }); } });
+      child.on("close", (code, signal) => { try { if (code !== 0 || signal !== null || diagnostic || output.trim().split("\n").length !== 1) throw Error("SUPERVISOR"); finish(true, JSON.parse(output)); } catch { let cause = diagnostic.match(/\b(?:MODULE_NOT_FOUND|EACCES|ENOENT|ERR_[A-Z_]+)\b/)?.[0]; try { const inner = JSON.parse(output); if (typeof inner.harnessError === "string" && /^[A-Z_]{1,80}$/.test(inner.harnessError)) cause = inner.harnessError; } catch {} finish(false, { harnessError: "SUPERVISOR_RESULT", childCode: code, childSignal: signal, cause: cause || "UNCLASSIFIED" }); } });
       return;
     }
-    const { createNativeTimeObserver } = require(moduleFile);
+    const { createNativeTimeObserver } = require(path.join(root, "source", "native-time-observer.js"));
     // Legacy synchronous native verification may not be called by this source port.
     childProcess.spawnSync = () => { throw Error("FORBIDDEN_SYNC_NATIVE"); };
     const observer = createNativeTimeObserver({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
@@ -87,6 +91,14 @@ else {
     policy.verifyNativeTimeFiles(source);
     hostNs = fs.readlinkSync("/proc/self/ns/pid");
     root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
+    fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
+    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js") };
+    const receipt = {};
+    for (const [relative, original] of Object.entries(staged)) {
+      const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
+      fs.writeFileSync(path.join(root, relative), bytes, { flag: "wx", mode: 0o444 });
+    }
+    fs.writeFileSync(path.join(root, "source-receipt.json"), JSON.stringify(receipt), { flag: "wx", mode: 0o444 });
     const processors = path.join(root, "processors");
     fs.mkdirSync(path.join(processors, "bin"), { recursive: true, mode: 0o755 });
     fs.mkdirSync(path.join(processors, "source", "time"), { recursive: true, mode: 0o755 });
