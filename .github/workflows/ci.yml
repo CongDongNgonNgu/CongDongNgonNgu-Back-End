@@ -65,6 +65,13 @@ jobs:
           set -euo pipefail
           sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/owned-process-probe.node-spec.cjs
 
+      - name: Isolated Linux fixed-command observation experiment
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/fixed-command-probe.node-spec.cjs
+
       - name: Lint
         run: npm run lint
 
