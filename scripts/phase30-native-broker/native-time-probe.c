@@ -264,6 +264,17 @@ int main(int argc, char **argv) {
   if (pipe2(output, O_NONBLOCK | O_CLOEXEC) != 0 || pipe2(error, O_NONBLOCK | O_CLOEXEC) != 0) unknown("NATIVE_OUTPUT_PIPE");
   nonblocking(5);
   nonblocking(6);
+  /* A permit never overrides an already-observed original channel seal. */
+  struct pollfd before_fork = {0, POLLIN | POLLHUP, 0};
+  int pending = poll(&before_fork, 1, 0);
+  if (pending < 0) unknown("PREFORK_CONTROL_POLL");
+  if (pending > 0) {
+    char byte;
+    ssize_t n = read(0, &byte, 1);
+    if (n == 0) { no_fork(); return 0; }
+    if (n > 0) unknown("PREFORK_CONTROL_REPLAY");
+    if (errno != EAGAIN && errno != EINTR) unknown("PREFORK_CONTROL_READ");
+  }
   uint64_t now = now_us();
   if (!now || now >= guard) {
     no_fork();
