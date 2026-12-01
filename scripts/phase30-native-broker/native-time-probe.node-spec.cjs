@@ -8,9 +8,10 @@ const flags=Object.freeze({'audit-no-eof':'NATIVE_TIME_TEST_AUDIT_NO_EOF','missi
 const env=Object.freeze({PATH:'/usr/sbin:/usr/bin:/sbin:/bin',LANG:'C',LC_ALL:'C'});
 const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
 function challenge(value){
- if(!value||Object.getPrototypeOf(value)!==Object.prototype||Reflect.ownKeys(value).length!==6)throw Error('CHALLENGE');
- for(const key of ['kind','sequence','nonce','status','clockUs','guardUs']){const d=Object.getOwnPropertyDescriptor(value,key);if(!d||!d.enumerable||!('value'in d))throw Error('CHALLENGE_DATA');}
+ if(!value||Object.getPrototypeOf(value)!==Object.prototype||Reflect.ownKeys(value).length!==9)throw Error('CHALLENGE');
+ for(const key of ['kind','sequence','nonce','status','clockUs','guardUs','uid','gid','parentPid']){const d=Object.getOwnPropertyDescriptor(value,key);if(!d||!d.enumerable||!('value'in d))throw Error('CHALLENGE_DATA');}
  if(value.kind!=='TIME_VERSION'||value.sequence!==0||value.status!=='CHALLENGE'||!/^[a-f0-9]{64}$/.test(value.nonce)||!Number.isSafeInteger(value.clockUs)||!Number.isSafeInteger(value.guardUs)||value.clockUs<=0||value.guardUs<=value.clockUs)throw Error('CHALLENGE_VALUE');
+ if(![value.uid,value.gid,value.parentPid].every(Number.isSafeInteger)||value.uid<0||value.gid<0||value.parentPid<1)throw Error('CHALLENGE_PROCESS');
  return Object.freeze({...value});
 }
 function mappedLimit(originalDeadline,p1,pNow,c){
@@ -21,20 +22,25 @@ function mappedLimit(originalDeadline,p1,pNow,c){
  return limit;
 }
 function pinnedBytes(file){const info=fs.lstatSync(file);if(!info.isFile()||info.size!==PIN.bytes)throw Error('PIN_SIZE');const bytes=fs.readFileSync(file);if(hash(bytes)!==PIN.sha256||bytes.subarray(0,6).toString('hex')!=='7f454c460201'||bytes.readUInt16LE(16)!==3||bytes.readUInt16LE(18)!==62)throw Error('PIN_HASH_ELF');return bytes;}
-function namespaceInit(args){
+function namespaceInit(args,supervisor=false){
  let finished=false;const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(watchdog);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
  const watchdog=setTimeout(()=>finish(false,{harnessError:'OWNED_NAMESPACE_TIMEOUT'}),5000);
  try{
   const [binary,digest,root,hostNs,mode,timeFile]=args;
-  if(args.length!==6||process.platform!=='linux'||process.getuid()!==0||process.pid!==1||!modes.includes(mode)||!/^pid:\[\d+\]$/.test(hostNs)||fs.readlinkSync('/proc/self/ns/pid')===hostNs)throw Error('NAMESPACE');
+  if(args.length!==6||process.platform!=='linux'||process.getuid()!==0||(supervisor?(process.pid<=1||process.ppid!==1):process.pid!==1)||!modes.includes(mode)||!/^pid:\[\d+\]$/.test(hostNs)||fs.readlinkSync('/proc/self/ns/pid')===hostNs)throw Error('NAMESPACE');
   const directory=fs.realpathSync(root),executable=fs.realpathSync(binary);
   const expectedName=flags[mode]?'native-time-probe-'+mode:'native-time-probe';
   if(directory!==root||path.dirname(directory)!==fs.realpathSync(os.tmpdir())||!path.basename(directory).startsWith('phase30-time-observation-')||executable!==path.join(directory,expectedName)||!fs.lstatSync(executable).isFile()||!/^[a-f0-9]{64}$/.test(digest)||hash(fs.readFileSync(executable))!==digest)throw Error('BROKER_HASH');
+  if(mode==='unprivileged-version'&&!supervisor){
+   const observer=spawn(process.execPath,[__filename,'--observer-init',...args],{cwd:directory,env,shell:false,stdio:['ignore','pipe','pipe']});let result='',errors='';
+   observer.on('error',()=>finish(false,{harnessError:'SUPERVISOR_SPAWN'}));observer.stdout.on('data',b=>{result+=b.toString('utf8');if(result.length>32768)finish(false,{harnessError:'SUPERVISOR_BOUND'});});observer.stderr.on('data',b=>{errors+=b.toString('utf8');if(errors.length>1024)finish(false,{harnessError:'SUPERVISOR_STDERR'});});
+   observer.on('close',(code,signal)=>{try{if(code!==0||signal!==null||errors||result.trim().split('\n').length!==1)throw Error('SUPERVISOR');finish(true,JSON.parse(result));}catch{finish(false,{harnessError:'SUPERVISOR_RESULT'});}});return;
+  }
   const original=pinnedBytes(timeFile),originalDeadline=performance.now()+(['expired-permit','late-permit'].includes(mode)?200:800);
   const child=spawn(executable,[],{cwd:directory,env,shell:false,...(mode==='unprivileged-version'?{uid:65534,gid:65534}:{}),stdio:['pipe','pipe','pipe','pipe','pipe','pipe','pipe']});
   let frames='',total=0,diagnostic='',c,p1,auditEnd=false,auditHash=false,auditSize=0,started=false,terminal,nativeOutEnd=false,nativeErrEnd=false,nativeOut=Buffer.alloc(0),nativeErr=Buffer.alloc(0),gateCalls=0,permitSent=false,aborted=false;
   const audit=crypto.createHash('sha256');
-  const summary=()=>({terminal,started,auditEnd,auditHash,auditSize,nativeOutEnd,nativeErrEnd,nativeOut:nativeOut.toString('utf8'),nativeErr:nativeErr.toString('utf8'),gateCalls,permitSent});
+  const summary=()=>({terminal,brokerUid:c?.uid,brokerGid:c?.gid,brokerParentPid:c?.parentPid,started,auditEnd,auditHash,auditSize,nativeOutEnd,nativeErrEnd,nativeOut:nativeOut.toString('utf8'),nativeErr:nativeErr.toString('utf8'),gateCalls,permitSent});
   function maybePermit(){
    if(!c||!auditEnd||permitSent||terminal||aborted)return;
    if(!auditHash||performance.now()>=originalDeadline){child.stdin.end();return;}
@@ -58,7 +64,7 @@ function namespaceInit(args){
   child.stdout.on('data',chunk=>{try{
    total+=chunk.length;if(total>4096)throw Error('BOUND');frames+=chunk.toString('ascii');let at;
    while((at=frames.indexOf('\n'))>=0){const line=frames.slice(0,at);frames=frames.slice(at+1);if(line.length>511)throw Error('FRAME');const value=JSON.parse(line);
-    if(value.status==='CHALLENGE'){if(c)throw Error('DUP_CHALLENGE');p1=performance.now();c=challenge(value);maybePermit();continue;}
+    if(value.status==='CHALLENGE'){if(c)throw Error('DUP_CHALLENGE');p1=performance.now();c=challenge(value);if(c.uid!==(mode==='unprivileged-version'?65534:process.getuid())||c.gid!==(mode==='unprivileged-version'?65534:process.getgid())||c.parentPid!==process.pid)throw Error('BROKER_PROCESS_IDENTITY');maybePermit();continue;}
     if(c&&(value.kind!=='TIME_VERSION'||value.sequence!==0||value.nonce!==c.nonce))throw Error('IDENTITY');
     if(value.status==='STARTED'){if(started||terminal||!permitSent)throw Error('STARTED');started=true;if(mode==='abort-after-fork'){aborted=true;child.stdin.end();}continue;}
     if(terminal)throw Error('DUP_TERMINAL');terminal=value;
@@ -74,10 +80,10 @@ function namespaceInit(args){
   if(mode==='input-no-eof')child.stdio[3].write(input);else child.stdio[3].end(input);
  }catch{finish(false,{harnessError:'NAMESPACE_INIT_OR_PIN'});}
 }
-if(process.argv[2]==='--namespace-init')namespaceInit(process.argv.slice(3));else{
+if(process.argv[2]==='--namespace-init'||process.argv[2]==='--observer-init')namespaceInit(process.argv.slice(3),process.argv[2]==='--observer-init');else{
  const {test,before,after}=require('node:test'),assert=require('node:assert/strict');
  if(process.argv.includes('--static-only')){
-  const c=challenge({kind:'TIME_VERSION',sequence:0,nonce:'a'.repeat(64),status:'CHALLENGE',clockUs:1000000,guardUs:2000000});
+  const c=challenge({kind:'TIME_VERSION',sequence:0,nonce:'a'.repeat(64),status:'CHALLENGE',clockUs:1000000,guardUs:2000000,uid:0,gid:0,parentPid:1});
   test('conservative mapping subtracts original receipt/transit time and never raises the original guard',()=>{assert.equal(mappedLimit(100,10,10,c),1088000);assert.equal(mappedLimit(100,10,50,c),1048000);assert.ok(mappedLimit(10000,10,10,c)<=c.guardUs);});
   test('expired original parent lifetime cannot create a renewed deadline',()=>assert.ok(mappedLimit(100,10,101,c)<c.clockUs));
   for(const v of [NaN,Infinity,'100'])test('mapping rejects '+v,()=>assert.throws(()=>mappedLimit(v,10,20,c)));
@@ -90,7 +96,7 @@ if(process.argv[2]==='--namespace-init')namespaceInit(process.argv.slice(3));els
   });
   after(()=>{if(root){assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));assert.ok(path.basename(root).startsWith('phase30-time-observation-'));fs.rmSync(root,{recursive:true,force:true});}});
   function run(mode){const binary=binaries[mode]??binaries.version;const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,__filename,'--namespace-init',binary.file,binary.digest,root,hostNs,mode,timeFile],{env,shell:false,encoding:'utf8',timeout:9000,maxBuffer:32768,killSignal:'SIGKILL'});assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.stderr,'');const rows=r.stdout.trim().split('\n');assert.equal(rows.length,1);return JSON.parse(rows[0]);}
-  test('actual pinned native observer runs without root privileges',()=>{const r=run('unprivileged-version');assert.equal(r.terminal.status,'COMMAND_CLOSED');assert.equal(r.terminal.commandOk,true);assert.equal(r.started,true);assert.equal(r.auditHash,true);assert.match(r.nativeOut,/^time \(GNU Time\)/);});
+  test('actual pinned native observer runs without root privileges',()=>{const r=run('unprivileged-version');assert.equal(r.brokerUid,65534);assert.equal(r.brokerGid,65534);assert.ok(r.brokerParentPid>1);assert.equal(r.terminal.status,'COMMAND_CLOSED');assert.equal(r.terminal.commandOk,true);assert.equal(r.started,true);assert.equal(r.auditHash,true);assert.match(r.nativeOut,/^time \(GNU Time\)/);});
   test('literal actual pinned GNUtime executes from the sealed audited descriptor and closes its original tree',()=>{const r=run('version');assert.equal(r.auditEnd,true);assert.equal(r.auditHash,true);assert.equal(r.auditSize,PIN.bytes);assert.equal(r.gateCalls,1);assert.equal(r.started,true);assert.equal(r.terminal.status,'COMMAND_CLOSED');assert.equal(r.terminal.commandOk,true);assert.equal(r.terminal.rootCode,0);assert.equal(r.terminal.rootSignal,0);assert.match(r.nativeOut,/^time \(GNU Time\)/);assert.equal(r.nativeErr,'');});
   for(const mode of ['gate-denied','mutated-input','abort-audit','expired-permit','late-permit','seal-before-fork'])test('denies actual native fork for '+mode,()=>{const r=run(mode);assert.equal(r.terminal.status,'NO_COMMAND_FORK');assert.equal(r.started,false);assert.equal(r.nativeOut,'');assert.equal(r.nativeErr,'');assert.equal(r.terminal.forked,false);if(mode==='mutated-input')assert.equal(r.auditHash,false);});
   for(const [mode,reason]of [['short-input','BINARY_INPUT_SHORT'],['extra-input','BINARY_INPUT_EXTRA'],['input-no-eof','ORIGINAL_GUARD_EXPIRED'],['audit-no-eof','ORIGINAL_GUARD_EXPIRED'],['missing-seal','MEMFD_SEAL_VERIFY'],['wrong-nonce','CONTROL_IDENTITY'],['fork-ack-unknown','SCRIPTED_FORK_ACK_UNKNOWN']])test('retains original uncertainty without native success for '+mode,()=>{const r=run(mode);assert.equal(r.terminal.status,'UNKNOWN');assert.equal(r.terminal.reason,reason);assert.equal(r.retainedOriginal,true);assert.equal(r.namespaceTeardown,true);assert.equal(r.terminal.forked,mode==='fork-ack-unknown');if(mode==='audit-no-eof')assert.equal(r.gateCalls,0);});

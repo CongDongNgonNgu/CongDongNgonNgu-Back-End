@@ -232,7 +232,7 @@ static void output_read(int fd, int external, bool *eof, unsigned char *bytes, s
 }
 int main(int argc, char **argv) {
   (void)argv;
-  if (argc != 1 || getuid() != 0 || getppid() != 1) return 64;
+  if (argc != 1 || getuid() != geteuid() || getgid() != getegid()) return 64;
   uint64_t began = now_us();
   if (!began || began > SAFE_US - UINT64_C(1000000)) return 65;
   guard = began + UINT64_C(1000000); /* Includes preflight/copy/seal/audit. */
@@ -254,7 +254,7 @@ int main(int argc, char **argv) {
   int image = sealed_image();
   fresh();
   uint64_t sample = now_us();
-  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"CHALLENGE\",\"clockUs\":%" PRIu64 ",\"guardUs\":%" PRIu64 "}\n", nonce, sample, guard);
+  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"CHALLENGE\",\"clockUs\":%" PRIu64 ",\"guardUs\":%" PRIu64 ",\"uid\":%lu,\"gid\":%lu,\"parentPid\":%ld}\n", nonce, sample, guard, (unsigned long)getuid(), (unsigned long)getgid(), (long)getppid());
   fflush(stdout);
   if (!permit()) {
     no_fork();
