@@ -1,5 +1,6 @@
 import {
   validateSourceCleanupDeclarations,
+  validateThumbnailCleanupDeclarations,
   validateNormalizedCleanupDeclarations,
   type NormalizedCleanupDeclaration,
   type SourceCleanupDeclaration,
@@ -41,6 +42,7 @@ export interface PinnedDeclarations {
   readonly catalogue: RequestCatalogue;
   readonly internalCleanup?: readonly SourceCleanupDeclaration[];
   readonly normalizedCleanup?: readonly NormalizedCleanupDeclaration[];
+  readonly thumbnailCleanup?: readonly NormalizedCleanupDeclaration[];
 }
 const fields = [
   "schema",
@@ -56,7 +58,10 @@ const fail = (): never => {
 function root(
   value: unknown,
 ): Record<
-  (typeof fields)[number] | "internalCleanup" | "normalizedCleanup",
+  | (typeof fields)[number]
+  | "internalCleanup"
+  | "normalizedCleanup"
+  | "thumbnailCleanup",
   unknown
 > {
   if (
@@ -69,13 +74,14 @@ function root(
   const keys = Reflect.ownKeys(value);
   if (
     keys.length < fields.length ||
-    keys.length > fields.length + 2 ||
+    keys.length > fields.length + 3 ||
     keys.some(
       (key) =>
         typeof key !== "string" ||
         (!fields.includes(key as (typeof fields)[number]) &&
           key !== "internalCleanup" &&
-          key !== "normalizedCleanup"),
+          key !== "normalizedCleanup" &&
+          key !== "thumbnailCleanup"),
     )
   )
     return fail();
@@ -99,8 +105,12 @@ function root(
   );
   if (normalized && (!normalized.enumerable || !("value" in normalized)))
     return fail();
+  const thumbnail = Object.getOwnPropertyDescriptor(value, "thumbnailCleanup");
+  if (thumbnail && (!thumbnail.enumerable || !("value" in thumbnail)))
+    return fail();
   return {
     ...result,
+    thumbnailCleanup: thumbnail === undefined ? [] : thumbnail.value,
     normalizedCleanup: normalized === undefined ? [] : normalized.value,
     internalCleanup: internal === undefined ? [] : internal.value,
   };
@@ -138,6 +148,13 @@ export function validatePinnedDeclarations(
       operations,
       internalCleanup,
     );
+    const thumbnailCleanup = validateThumbnailCleanupDeclarations(
+      raw.thumbnailCleanup,
+      inventory,
+      operations,
+      internalCleanup,
+      normalizedCleanup,
+    );
     const refs = operations.map((operation) => ({
       operationKey: operation.key,
       attachmentId: operation.attachmentId,
@@ -149,11 +166,13 @@ export function validatePinnedDeclarations(
       envelope,
       [
         ...refs,
-        ...[...internalCleanup, ...normalizedCleanup].map((e) => ({
-          operationKey: e.key,
-          attachmentId: e.attachmentId,
-          slotKeys: [e.jobSlotKey],
-        })),
+        ...[...internalCleanup, ...normalizedCleanup, ...thumbnailCleanup].map(
+          (e) => ({
+            operationKey: e.key,
+            attachmentId: e.attachmentId,
+            slotKeys: [e.jobSlotKey],
+          }),
+        ),
       ],
     );
     const objectIdentities = validateObjectIdentities(
@@ -179,10 +198,11 @@ export function validatePinnedDeclarations(
       )
         return fail();
     }
-    for (const e of normalizedCleanup) {
+    for (const e of [...normalizedCleanup, ...thumbnailCleanup]) {
       const object = objectIdentities.find(
           (o) =>
-            o.variant === "normalized" &&
+            o.variant ===
+              (thumbnailCleanup.includes(e) ? "thumbnail" : "normalized") &&
             o.operationKey === e.creatorOperationKey &&
             o.attachmentId === e.attachmentId,
         ),
@@ -238,6 +258,7 @@ export function validatePinnedDeclarations(
       catalogue,
       ...(internalCleanup.length ? { internalCleanup } : {}),
       ...(normalizedCleanup.length ? { normalizedCleanup } : {}),
+      ...(thumbnailCleanup.length ? { thumbnailCleanup } : {}),
     });
   } catch {
     return fail();

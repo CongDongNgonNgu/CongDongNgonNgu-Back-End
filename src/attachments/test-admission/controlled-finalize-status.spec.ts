@@ -1,3 +1,4 @@
+import { createControlledImagePlanRoot } from "../../../test/phase30/pinned-image-plan-fixture";
 import { RunLedger } from "./run-ledger";
 import type { Pool, PoolClient } from "pg";
 import {
@@ -18,41 +19,49 @@ import { AttachmentFinalizationError } from "../finalization/attachment-finaliza
 import * as drafts from "../initiation/attachment-draft-repository";
 const id = (n: number) =>
   n.toString(16).padStart(8, "0") + "-1111-4111-8111-111111111111";
-function fixture() {
-  const raw = createPinnedPlanRoot(),
+function fixture(image = false) {
+  const raw = image
+      ? createControlledImagePlanRoot(true)
+      : createPinnedPlanRoot(),
     a = raw.inventory.attachments[0];
-  a.initiation.filename = "a.txt";
-  a.initiation.mime = "text/plain";
-  raw.operations.find((o) => o.kind === "UPLOAD")!.contentType = "text/plain";
-  const thumb = raw.objectIdentities.find((o) => o.variant === "thumbnail")!,
-    removed = new Set([thumb.objectId, thumb.putClaimId, thumb.supervisionId]);
-  raw.objectIdentities = raw.objectIdentities.filter((o) => o !== thumb);
-  raw.allocationSlots = raw.allocationSlots.filter((s) => !removed.has(s.id));
-  for (const o of raw.operations)
-    o.slotKeys = (o.slotKeys as string[]).filter((k) =>
-      raw.allocationSlots.some((s) => s.key === k),
-    );
-  raw.allocationSlots.push({
-    key: "processing-owner",
-    operationKey: "finalize",
-    role: "PROCESSING_OWNER",
-    id: id(900),
-    attachmentId: a.id,
-  });
-  const final = raw.operations.find((o) => o.kind === "FINALIZE")!;
-  (final.slotKeys as string[]).push("processing-owner");
-  Object.assign(final, {
-    attemptKeys: ["z-producer", "a-status"],
-    producerAttemptKey: "z-producer",
-    statusCharges: {
-      authenticatedRequests: 1,
-      anonymousRequests: 0,
-      ingressBytes: 0,
-      authenticatedEgressBytes: 0,
-      anonymousEgressBytes: 0,
-      processingAttempts: 0,
-    },
-  });
+  if (!image) {
+    a.initiation.filename = "a.txt";
+    a.initiation.mime = "text/plain";
+    raw.operations.find((o) => o.kind === "UPLOAD")!.contentType = "text/plain";
+    const thumb = raw.objectIdentities.find((o) => o.variant === "thumbnail")!,
+      removed = new Set([
+        thumb.objectId,
+        thumb.putClaimId,
+        thumb.supervisionId,
+      ]);
+    raw.objectIdentities = raw.objectIdentities.filter((o) => o !== thumb);
+    raw.allocationSlots = raw.allocationSlots.filter((s) => !removed.has(s.id));
+    for (const o of raw.operations)
+      o.slotKeys = (o.slotKeys as string[]).filter((k) =>
+        raw.allocationSlots.some((s) => s.key === k),
+      );
+    raw.allocationSlots.push({
+      key: "processing-owner",
+      operationKey: "finalize",
+      role: "PROCESSING_OWNER",
+      id: id(900),
+      attachmentId: a.id,
+    });
+    const final = raw.operations.find((o) => o.kind === "FINALIZE")!;
+    (final.slotKeys as string[]).push("processing-owner");
+    Object.assign(final, {
+      attemptKeys: ["z-producer", "a-status"],
+      producerAttemptKey: "z-producer",
+      statusCharges: {
+        authenticatedRequests: 1,
+        anonymousRequests: 0,
+        ingressBytes: 0,
+        authenticatedEgressBytes: 0,
+        anonymousEgressBytes: 0,
+        processingAttempts: 0,
+      },
+    });
+  }
   const d = validatePinnedDeclarations(createPinnedPlanOptions(raw))!,
     p = lowerPinnedRequestPlan(d),
     policy = p.policies.find((o) => o.policyKey === "finalize")!,
@@ -96,12 +105,13 @@ function fixture() {
     commits = 0,
     operationProcessing = 0,
     actualMode: string | null = "STATUS_ONLY",
+    actualFormat: string | null = image ? "IMAGE" : null,
     closed = false;
   const events: string[] = [],
     row = () => ({
       id: a.id,
       state,
-      format: "TEXT",
+      format: image ? "IMAGE" : "TEXT",
       expectedBytes: 100,
       filename: "a.txt",
       caption: "",
@@ -167,6 +177,7 @@ function fixture() {
                     slot_count: 0,
                     processing_attempts: operationProcessing,
                     finalization_mode: actualMode,
+                    finalization_format: actualFormat,
                     ingress_bytes: "0",
                     egress_bytes: "0",
                   },
@@ -246,6 +257,9 @@ function fixture() {
     },
     loseCommit: (n: number) => {
       commitFailure = n;
+    },
+    setFormat: (format: string | null) => {
+      actualFormat = format;
     },
     setMode: (mode: string | null) => {
       actualMode = mode;
@@ -567,4 +581,99 @@ it("rechecks immutable SQL mode in projection gate after committed rate", async 
   ).rejects.toThrow(AttachmentInitiationUnavailable);
   expect(f.quota).toHaveBeenCalledTimes(1);
   expect(f.read).not.toHaveBeenCalled();
+});
+
+it.each(["PENDING", "READY", "REJECTED"])(
+  "IMAGE STATUS projects %s with read-only independent stages",
+  async (state) => {
+    const f = fixture(true);
+    f.setState(state);
+    const ctx = f.issue();
+    expect((f.executor as any).format(ctx)).toBe("IMAGE");
+    expect(() => (f.executor as any).format({ ...ctx })).toThrow(
+      AttachmentInitiationUnavailable,
+    );
+    const result = await f.executor.run(ctx, f.requestIdentity, f.refresh);
+    expect(result).toMatchObject({ state, format: "IMAGE" });
+    expect(f.quota).toHaveBeenCalledTimes(1);
+    expect(f.read).toHaveBeenCalledTimes(1);
+    expect(f.query.mock.calls.filter(([sql]) => sql === "COMMIT")).toHaveLength(
+      2,
+    );
+    expect((f.executor as any).format(ctx)).toBe("IMAGE");
+    await expect(
+      f.executor.run(ctx, f.requestIdentity, f.refresh),
+    ).rejects.toThrow(AttachmentInitiationUnavailable);
+  },
+);
+
+it.each([null, "TEXT"])(
+  "IMAGE STATUS rejects actual SQL format %s before product rate",
+  async (actual) => {
+    const f = fixture(true),
+      ctx = f.issue();
+    f.setFormat(actual);
+    await expect(
+      f.executor.run(ctx, f.requestIdentity, f.refresh),
+    ).rejects.toThrow(AttachmentInitiationUnavailable);
+    expect(f.quota).not.toHaveBeenCalled();
+    expect(f.read).not.toHaveBeenCalled();
+  },
+);
+it("legacy TEXT STATUS rejects an actual IMAGE row marker", async () => {
+  const f = fixture(),
+    ctx = f.issue();
+  f.setFormat("IMAGE");
+  await expect(
+    f.executor.run(ctx, f.requestIdentity, f.refresh),
+  ).rejects.toThrow(AttachmentInitiationUnavailable);
+  expect(f.quota).not.toHaveBeenCalled();
+});
+it("IMAGE STATUS rejects substituted prepared graph and never evaluates declaration getters", () => {
+  const f = fixture(true),
+    p = JSON.parse(JSON.stringify(f.p));
+  p.prepared.internalCleanup = p.prepared.internalCleanup.filter(
+    (e: any) => e.kind !== "THUMBNAIL",
+  );
+  expect(
+    () => new ControlledFinalizeStatuses(f.pool, f.d, p, f.original),
+  ).toThrow(AttachmentInitiationUnavailable);
+  let reads = 0;
+  const d = JSON.parse(JSON.stringify(f.d));
+  Object.defineProperty(d, "operations", {
+    enumerable: true,
+    get() {
+      reads++;
+      return f.d.operations;
+    },
+  });
+  expect(
+    () => new ControlledFinalizeStatuses(f.pool, d, f.p, f.original),
+  ).toThrow(AttachmentInitiationUnavailable);
+  expect(reads).toBe(0);
+});
+it("IMAGE STATUS rejects wrong current domain row format after read-rate commit", async () => {
+  const f = fixture(true),
+    ctx = f.issue();
+  f.lock.mockResolvedValueOnce({
+    id: f.h.attachmentId,
+    state: "READY",
+    format: "TEXT",
+  } as never);
+  await expect(
+    f.executor.run(ctx, f.requestIdentity, f.refresh),
+  ).rejects.toThrow(AttachmentFinalizationError);
+  expect(f.quota).toHaveBeenCalledTimes(1);
+  expect(f.read).not.toHaveBeenCalled();
+});
+it("format lookup retains original aborted ownership without reissuing a continuation", async () => {
+  const f = fixture(true),
+    ctx = f.issue();
+  f.abort.abort();
+  expect(f.executor.owns(ctx)).toBe(true);
+  expect((f.executor as any).format(ctx)).toBe("IMAGE");
+  await expect(
+    f.executor.run(ctx, f.requestIdentity, f.refresh),
+  ).rejects.toThrow(AttachmentInitiationUnavailable);
+  expect(f.connect).not.toHaveBeenCalled();
 });

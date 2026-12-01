@@ -1,0 +1,918 @@
+import sharp from "sharp";
+import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { ImageProcessor } from "../../src/attachments/processing/image-processor";
+import { createControlledImagePlanRoot } from "./pinned-image-plan-fixture";
+import type {
+  ControlledImageFinalizations,
+  ControlledImageFinalizationContext,
+} from "../../src/attachments/test-admission/controlled-text-finalize";
+import type { ControlledFinalizeStatusContext } from "../../src/attachments/test-admission/controlled-finalize-status";
+import { Readable } from "node:stream";
+import { AttachmentLifecycleLedger } from "../../src/attachments/lifecycle/attachment-lifecycle-ledger";
+import { transaction } from "../../src/study-groups/study-group.store";
+import {
+  PutObjectCommand,
+  HeadObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
+import { R2AttachmentStorage } from "../../src/attachments/storage/r2-attachment-storage";
+import { AttachmentFinalizeService } from "../../src/attachments/service/attachment-finalize-service";
+import { FinalizePolicyBinding } from "../../src/attachments/test-admission/finalize-policy-binding";
+import { ATTACHMENT_FINALIZE_POLICY } from "../../src/attachments/http/attachment-finalize-policy.port";
+import type { ControlledTextFinalizationContext } from "../../src/attachments/test-admission/controlled-text-finalize";
+import { randomUUID, createHash } from "node:crypto";
+import { readdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Pool, PoolClient } from "pg";
+import type { Response, RequestHandler } from "express";
+import { Test } from "@nestjs/testing";
+import { ConfigService } from "@nestjs/config";
+import request from "supertest";
+import { SqlHarness } from "../phase22/sql-harness";
+import { RunLedger } from "../../src/attachments/test-admission/run-ledger";
+import { RUN_LEDGER_DDL } from "../../src/attachments/test-admission/run-ledger-schema";
+import { ACTIVATION_CONTROL_DDL } from "../../src/attachments/test-admission/activation-control-schema";
+import {
+  ActivationControlRepository,
+  type ControlTuple,
+} from "../../src/attachments/test-admission/activation-control";
+import { RequestAccounting } from "../../src/attachments/test-admission/request-accounting";
+import { createDiagnosticBodyParser } from "../../src/attachments/test-admission/diagnostic-body-parser";
+import { validatePinnedDeclarations } from "../../src/attachments/test-admission/pinned-declarations";
+import { lowerPinnedRequestPlan } from "../../src/attachments/test-admission/request-plan-lowering";
+import { SourceUploadPolicyBinding } from "../../src/attachments/test-admission/source-upload-policy-binding";
+import {
+  createPinnedPlanRoot,
+  createPinnedPlanOptions,
+} from "./pinned-plan-fixture";
+import {
+  AttachmentController,
+  ATTACHMENT_HTTP_APPLICATION,
+} from "../../src/attachments/http/attachment.controller";
+import { ATTACHMENT_UPLOAD_POLICY } from "../../src/attachments/http/attachment-upload-policy.port";
+import { AttachmentInitiationRepository } from "../../src/attachments/initiation/attachment-initiation-repository";
+import { AttachmentUploadService } from "../../src/attachments/service/attachment-upload-service";
+import { AttachmentRuntime } from "../../src/attachments/attachment-runtime";
+import {
+  createPutSupervisionAuthority,
+  supervisionIdentity,
+  type PlannedPutSupervisionIdentity,
+} from "../../src/attachments/storage/put-supervision-proof";
+import type {
+  AttachmentStorage,
+  AttachmentObjectLocator,
+  AttachmentPutSupervision,
+} from "../../src/attachments/storage/attachment-storage.port";
+import type { ControlledSourceUploadContext } from "../../src/attachments/test-admission/controlled-source-upload";
+import { SessionService } from "../../src/auth/session/session.service";
+import { AccessTokenService } from "../../src/auth/crypto/access-token";
+import { OptionalAccessTokenGuard } from "../../src/community/optional-access-token.guard";
+import { IDENTITY_REPOSITORY } from "../../src/identity/identity.module";
+import { InMemoryIdentityRepository } from "../../src/identity/identity.repository";
+import { configureApp } from "../../src/app.setup";
+
+/** Real native HTTP/auth/parser and owned PostgreSQL, with a supervised fake
+ * transport only. IMAGE is explicitly enabled in this proof service; the actual
+ * ordinary runtime/config stay four-false. Synthetic control is not boot or
+ * deployment evidence, and no real provider or fixed schema is activated. */
+describe("native controlled IMAGE source and two original derivative observations", () => {
+  const db = new SqlHarness();
+  const capabilities = {
+    enabled: true,
+    text: true,
+    image: true,
+    video: false,
+  };
+  const table = (name: string) => '"' + db.schema + '".' + name;
+  let language: string;
+  beforeAll(async () => {
+    await db.open();
+    if (!/^phase22_test_[a-f0-9]{32}$/.test(db.schema))
+      throw Error("unsafe proof schema");
+    await db.migration("0027_phase22_study_groups.down.sql");
+    const files = (
+      await readdir(path.resolve(__dirname, "../../database/migrations"))
+    )
+      .filter(
+        (f) =>
+          f.endsWith(".sql") &&
+          !f.endsWith(".down.sql") &&
+          Number(f.slice(0, 4)) >= 2 &&
+          Number(f.slice(0, 4)) <= 39,
+      )
+      .sort();
+    for (const file of files) await db.migration(file);
+    await db.pool.query(
+      RUN_LEDGER_DDL.replace(/phase30_test_execution/g, db.schema),
+    );
+    await db.pool.query(
+      ACTIVATION_CONTROL_DDL.replace(/phase30_test_execution/g, db.schema),
+    );
+    language = (
+      await db.pool.query(
+        "INSERT INTO languages(code,slug,native_name,english_name,vietnamese_name) VALUES('en','english','English','English','English') ON CONFLICT(code) DO UPDATE SET active=true RETURNING id",
+      )
+    ).rows[0].id;
+  }, 180000);
+  let compiled: string;
+  beforeAll(async () => {
+    compiled = await mkdtemp(path.join(process.cwd(), ".image-sql-worker-"));
+    for (const directory of ["processing", "validation"]) {
+      await mkdir(path.join(compiled, directory));
+      for (const name of await readdir(
+        path.resolve("src/attachments", directory),
+      )) {
+        if (!name.endsWith(".ts") || name.endsWith(".spec.ts")) continue;
+        const source = await readFile(
+          path.resolve("src/attachments", directory, name),
+          "utf8",
+        );
+        await writeFile(
+          path.join(compiled, directory, name.replace(/\.ts$/, ".js")),
+          transpileModule(source, {
+            compilerOptions: {
+              module: ModuleKind.CommonJS,
+              target: ScriptTarget.ES2022,
+              esModuleInterop: true,
+            },
+          }).outputText,
+        );
+      }
+    }
+  });
+  afterAll(async () => {
+    await db.close();
+    if (compiled) {
+      if (
+        !path
+          .resolve(compiled)
+          .startsWith(
+            path.resolve(process.cwd()) + path.sep + ".image-sql-worker-",
+          )
+      )
+        throw Error("unsafe compiled scratch");
+      await rm(compiled, { recursive: true, force: true });
+    }
+  });
+
+  type Send = (
+    client: PoolClient,
+    sql: string,
+    values?: unknown[],
+  ) => Promise<any>;
+  async function fixture(
+    ordinary = false,
+    proofOptions: {
+      send?: Send;
+      expiresInMs?: number;
+      payload?: Buffer;
+      statusAttempts?: number;
+      replayAttempts?: number;
+      moderation?: { review: () => Promise<"ALLOW" | "REJECT" | "QUARANTINE"> };
+      beforeSend?: (command: unknown) => Promise<void>;
+    } = {},
+  ) {
+    const payload =
+        proofOptions.payload ??
+        (await sharp({
+          create: { width: 1200, height: 800, channels: 3, background: "red" },
+        })
+          .png()
+          .toBuffer()),
+      sourceBytes = Buffer.byteLength(payload);
+    const temporaryRoot = await mkdtemp(
+      path.join(tmpdir(), "phase30-source-http-"),
+    );
+    const identity = new InMemoryIdentityRepository();
+    const pool = {
+      connect: async () => {
+        const c = await db.pool.connect();
+        return {
+          query: (sql: string, values?: unknown[]) =>
+            proofOptions.send
+              ? proofOptions.send(
+                  c,
+                  sql.replace(/phase30_test_execution/g, db.schema),
+                  values,
+                )
+              : c.query(
+                  sql.replace(/phase30_test_execution/g, db.schema),
+                  values,
+                ),
+          release: () => c.release(),
+        };
+      },
+    } as unknown as Pool;
+    const ledger = new RunLedger(pool),
+      controls = new ActivationControlRepository(pool),
+      executor = ledger.controlledSourceUploads();
+    const config = new ConfigService({
+      app: { environment: "test", corsOrigins: ["http://localhost:5173"] },
+      auth: {
+        accessSecret: "synthetic-source-http-access-secret-32bytes",
+        refreshSecret: "synthetic-source-http-refresh-secret-32bytes",
+        accessTtlSeconds: 600,
+        refreshTtlSeconds: 3600,
+        refreshCookieName: "cdn_refresh",
+        csrfCookieName: "cdn_csrf",
+      },
+      attachments: { enabled: false, image: false, video: false, text: false },
+      swagger: { enabled: false },
+    });
+    const ordinaryRuntime = new AttachmentRuntime(config);
+    const objects = new Map<
+      string,
+      { bytes: Buffer; Metadata: Record<string, string>; ETag: string }
+    >();
+    const send = jest.fn(async (command: unknown) => {
+      await proofOptions.beforeSend?.(command);
+      if (command instanceof PutObjectCommand) {
+        const chunks: Buffer[] = [];
+        for await (const part of command.input.Body as Readable)
+          chunks.push(Buffer.from(part));
+        const bytes = Buffer.concat(chunks);
+        expect(bytes.length).toBe(command.input.ContentLength);
+        const value = {
+          bytes,
+          Metadata: { ...command.input.Metadata! },
+          ETag: '"synthetic-' + command.input.Metadata!["object-id"] + '"',
+        };
+        objects.set(command.input.Key!, value);
+        return { ETag: value.ETag };
+      }
+      if (
+        command instanceof HeadObjectCommand ||
+        command instanceof GetObjectCommand
+      ) {
+        const value = objects.get(command.input.Key!);
+        if (!value)
+          throw Object.assign(Error("synthetic missing object"), {
+            $metadata: { httpStatusCode: 404 },
+          });
+        return {
+          ContentLength: value.bytes.length,
+          Metadata: { ...value.Metadata },
+          ETag: value.ETag,
+          ...(command instanceof GetObjectCommand
+            ? { Body: Readable.from([Buffer.from(value.bytes)]) }
+            : {}),
+        };
+      }
+      if (command instanceof DeleteObjectCommand) {
+        objects.delete(command.input.Key!);
+        return {};
+      }
+      if (command instanceof ListObjectsV2Command)
+        return {
+          IsTruncated: false,
+          Contents: [...objects.keys()]
+            .filter((k) => k.startsWith(command.input.Prefix!))
+            .map((Key) => ({ Key })),
+        };
+      throw Error("Unplanned provider command forbidden");
+    });
+    const storage = new R2AttachmentStorage(
+      {
+        classification: "approved-test",
+        endpoint:
+          "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        bucket: "congdongngonngu",
+        accessKeyId: "synthetic-key",
+        secretAccessKey: "synthetic-secret",
+      },
+      { send, destroy: () => {} },
+    );
+    let service = new AttachmentUploadService(pool, storage, capabilities, {
+      temporaryRoot,
+      controlled: executor,
+    });
+    const processor = new ImageProcessor({
+      temporaryRoot,
+      workerFile: path.join(compiled, "processing/image-worker.js"),
+    });
+    let finalizations: ControlledImageFinalizations;
+    let finalizeService: AttachmentFinalizeService;
+    let accounting: RequestAccounting | undefined,
+      binder: SourceUploadPolicyBinding | undefined,
+      finalizeBinder: FinalizePolicyBinding | undefined;
+    const adapter = {
+      upload: (
+        input: Parameters<AttachmentUploadService["upload"]>[0],
+        context: ControlledSourceUploadContext,
+      ) => service.upload(input, context),
+      finalize: (
+        input: Parameters<AttachmentFinalizeService["finalize"]>[0],
+        context:
+          | ControlledTextFinalizationContext
+          | ControlledImageFinalizationContext
+          | ControlledFinalizeStatusContext,
+      ) =>
+        ordinary
+          ? ordinaryRuntime.finalize(input, context)
+          : finalizeService.finalize(input, context),
+    };
+    const module = await Test.createTestingModule({
+      controllers: [AttachmentController],
+      providers: [
+        { provide: ConfigService, useValue: config },
+        { provide: IDENTITY_REPOSITORY, useValue: identity },
+        SessionService,
+        AccessTokenService,
+        OptionalAccessTokenGuard,
+        { provide: ATTACHMENT_HTTP_APPLICATION, useValue: adapter },
+        {
+          provide: ATTACHMENT_FINALIZE_POLICY,
+          useValue: {
+            bind: (
+              req: Parameters<FinalizePolicyBinding["bind"]>[0],
+              id: string,
+              res: Response,
+            ) => {
+              if (!finalizeBinder) throw Error("proof not ready");
+              return finalizeBinder.bind(req, id, res);
+            },
+          },
+        },
+        {
+          provide: ATTACHMENT_UPLOAD_POLICY,
+          useValue: {
+            bind: (
+              req: Parameters<SourceUploadPolicyBinding["bind"]>[0],
+              id: string,
+              res: Response,
+            ) => {
+              if (!binder) throw Error("proof not ready");
+              return binder.bind(req, id, res);
+            },
+          },
+        },
+      ],
+    }).compile();
+    const app = module.createNestApplication({ bodyParser: false });
+    const middleware: RequestHandler = (req, res, next) => {
+      if (!accounting) throw Error("proof not ready");
+      return accounting.middleware(req, res, next);
+    };
+    configureApp(app, {
+      attachmentRequestAccounting: middleware,
+      attachmentBodyParser: createDiagnosticBodyParser({
+        peekCandidate: (req) => accounting!.peekCandidate(req),
+        peekBodyRemaining: (req) => accounting!.peekBodyRemaining(req),
+      }),
+    });
+    await app.init();
+    const close = async () => {
+      try {
+        await app.close();
+        await processor.shutdown();
+        storage.close();
+      } finally {
+        if (
+          !temporaryRoot.startsWith(path.join(tmpdir(), "phase30-source-http-"))
+        )
+          throw Error("unsafe owned temp");
+        await rm(temporaryRoot, { recursive: true, force: true });
+      }
+    };
+    try {
+      const user = await identity.createUser({
+        email: randomUUID() + "@phase30.invalid",
+        displayName: "Synthetic native source",
+        passwordHash: null,
+        status: "ACTIVE",
+        emailVerifiedAt: new Date(),
+      });
+      await db.pool.query(
+        "INSERT INTO users(id,email,normalized_email,display_name,status,email_verified_at) VALUES($1,$2,$2,'Synthetic native source','ACTIVE',clock_timestamp())",
+        [user.id, user.email],
+      );
+      const sessions = app.get(SessionService),
+        credentials = await sessions.issue(user, {
+          append: () => {},
+        } as unknown as Response);
+      const remap = new Map<string, string>();
+      let raw = JSON.stringify(createControlledImagePlanRoot()).replace(
+        /[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/g,
+        (id) => {
+          if (!remap.has(id)) remap.set(id, randomUUID());
+          return remap.get(id)!;
+        },
+      );
+      let root = JSON.parse(raw) as ReturnType<
+        typeof createControlledImagePlanRoot
+      >;
+      const body = {
+        clientUploadId: randomUUID(),
+        scope: {
+          kind: "COMMUNITY",
+          postType: "DISCUSSION",
+          languageId: language,
+          visibility: "PUBLIC",
+        },
+        filename: "source.png",
+        mime: "image/png",
+        bytes: sourceBytes,
+      };
+      const draft = await new AttachmentInitiationRepository(
+        pool,
+        capabilities,
+      ).initiate(user.id, body);
+      if (!("id" in draft)) throw Error("unexpected bound fixture");
+      raw = raw.split(root.inventory.attachments[0].id).join(draft.id);
+      root = JSON.parse(raw) as typeof root;
+      const sha256 = createHash("sha256").update(payload).digest("hex");
+      Object.assign(root.inventory.attachments[0].initiation, body);
+      root.inventory.attachments[0].ownerId = user.id;
+      root.inventory.attachments[0].sourceSha256 = sha256;
+      root.inventory.actors[0] = {
+        id: user.id,
+        sessionIds: [credentials.sessionId],
+      };
+      for (const operation of root.operations) {
+        operation.principal = {
+          kind: "ACTOR",
+          actorId: user.id,
+          sessionId: credentials.sessionId,
+        };
+        operation.slotKeys = (operation.slotKeys as string[]).filter((k) =>
+          root.allocationSlots.some((s) => s.key === k),
+        );
+        if (operation.kind === "INITIATE")
+          operation.body = root.inventory.attachments[0].initiation;
+        if (operation.kind === "UPLOAD")
+          Object.assign(operation, {
+            contentType: "image/png",
+            contentLength: sourceBytes,
+            inputSha256: sha256,
+            transmittedBytes: sourceBytes,
+            charges: {
+              ...(operation.charges as object),
+              ingressBytes: sourceBytes,
+            },
+          });
+      }
+      const source = root.objectIdentities.find((o) => o.variant === "source")!,
+        normalized = root.objectIdentities.find(
+          (o) => o.variant === "normalized",
+        )!,
+        thumbnail = root.objectIdentities.find(
+          (o) => o.variant === "thumbnail",
+        )!;
+      const owner = root.allocationSlots.find(
+          (s) => s.key === "upload-owner",
+        )!.id,
+        job = root.allocationSlots.find((s) => s.key === "source-job")!.id,
+        processingOwner = root.allocationSlots.find(
+          (s) => s.key === "processing-owner",
+        )!.id,
+        normalizedJob = root.allocationSlots.find(
+          (s) => s.key === "normal-job",
+        )!.id;
+      const replayOwners = Array.from(
+        { length: proofOptions.replayAttempts ?? 0 },
+        () => randomUUID(),
+      );
+      if (replayOwners.length) {
+        const operation = root.operations.find((o) => o.kind === "UPLOAD")!;
+        Object.assign(operation, {
+          creatorAttemptKey: "z-creator",
+          attemptKeys: [
+            "z-creator",
+            ...replayOwners.map((_, i) => "a-replay-" + i),
+          ],
+          replayOwners: replayOwners.map((_, i) => ({
+            attemptKey: "a-replay-" + i,
+            slotKey: "replay-owner-" + i,
+          })),
+        });
+        replayOwners.forEach((id, i) => {
+          const key = "replay-owner-" + i;
+          root.allocationSlots.push({
+            key,
+            id,
+            role: "REPLAY_OWNER",
+            operationKey: "upload",
+            attachmentId: draft.id,
+          });
+          (operation.slotKeys as string[]).push(key);
+        });
+      }
+      if (proofOptions.statusAttempts) {
+        Object.assign(
+          root.operations.find((o) => o.kind === "FINALIZE")!,
+          {
+            producerAttemptKey: "z-producer",
+            attemptKeys: [
+              "z-producer",
+              ...Array.from(
+                { length: proofOptions.statusAttempts },
+                (_, i) => "a-status-" + i,
+              ),
+            ],
+            statusCharges: {
+              authenticatedRequests: 1,
+              anonymousRequests: 0,
+              ingressBytes: 0,
+              authenticatedEgressBytes: 0,
+              anonymousEgressBytes: 0,
+              processingAttempts: 0,
+            },
+          },
+        );
+      }
+      const now = (
+        (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
+      ).getTime();
+      root.envelope.notBefore = new Date(now - 1000).toISOString();
+      root.envelope.expiresAt = new Date(
+        now + (proofOptions.expiresInMs ?? 180000),
+      ).toISOString();
+      const options = createPinnedPlanOptions(root);
+      options.nowMs = now;
+      options.receipt.observedAt = new Date(now).toISOString();
+      const declarations = validatePinnedDeclarations(options)!,
+        lowered = lowerPinnedRequestPlan(declarations),
+        p = lowered.prepared;
+      const replays = replayOwners.length
+        ? ledger.controlledCompletedUploadReplays(declarations, lowered)
+        : undefined;
+      if (replays)
+        service = new AttachmentUploadService(pool, storage, capabilities, {
+          temporaryRoot,
+          controlled: executor,
+          controlledReplays: replays,
+        });
+      finalizations = ledger.controlledImageFinalizations(
+        declarations,
+        lowered,
+        processor,
+      );
+      const statuses = proofOptions.statusAttempts
+        ? ledger.controlledFinalizeStatuses(declarations, lowered)
+        : undefined;
+      finalizeService = new AttachmentFinalizeService(
+        pool,
+        storage,
+        capabilities,
+        {
+          controlledImages: finalizations,
+          controlledStatuses: statuses,
+          ...(proofOptions.moderation
+            ? { moderation: proofOptions.moderation }
+            : {}),
+        },
+      );
+      await ledger.prepare(p);
+      const tuple: ControlTuple = {
+        runId: p.runId,
+        activationId: p.activationId,
+        sourceSha: p.sourceSha,
+        manifestSha256: p.manifestSha256,
+        service: "srv-dahnerh594qs73fp3420",
+        branch: "dev",
+        deploymentId: declarations.deploymentId,
+        bootId: randomUUID(),
+        notBefore: p.notBefore,
+        expiresAt: p.expiresAt,
+      };
+      await controls.arm(tuple);
+      await controls.storeReceipt(tuple, {
+        service: tuple.service,
+        branch: tuple.branch,
+        sha: tuple.sourceSha,
+        manifestSha256: tuple.manifestSha256,
+        deploymentId: tuple.deploymentId,
+        bootId: tuple.bootId,
+        observedAt: (
+          (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
+        ).toISOString(),
+        liveObserved: true,
+        originalDisabledCommandObserved: true,
+        allFourFlagsFalseObserved: true,
+      });
+      accounting = new RequestAccounting(
+        ledger,
+        await ledger.activateControlled(tuple),
+        lowered.coarse,
+      );
+      binder = new SourceUploadPolicyBinding(
+        declarations,
+        lowered,
+        accounting,
+        ledger,
+        executor,
+        replays,
+      );
+      finalizeBinder = new FinalizePolicyBinding(
+        declarations,
+        lowered,
+        accounting,
+        ledger,
+        finalizations,
+        statuses,
+      );
+      const issue = jest.spyOn(finalizations, "issue"),
+        authenticate = jest.spyOn(sessions, "authenticate");
+      const state = async () => ({
+        counters: (
+          await db.pool.query(
+            "SELECT counters FROM " + table("runs") + " WHERE run_id=$1",
+            [p.runId],
+          )
+        ).rows[0].counters,
+        operation: (
+          await db.pool.query(
+            "SELECT state FROM " +
+              table("bound_operations") +
+              " WHERE run_id=$1 AND policy_key=$2",
+            [p.runId, "upload"],
+          )
+        ).rows,
+        slots: (
+          await db.pool.query(
+            "SELECT role,id,state FROM " +
+              table("slots") +
+              " WHERE run_id=$1 AND operation_key=$2 ORDER BY role",
+            [
+              p.runId,
+              lowered.policies.find((p) => p.policyKey === "upload")!
+                .instances[0].instanceKey,
+            ],
+          )
+        ).rows,
+        jobs: (
+          await db.pool.query(
+            "SELECT id FROM attachment_cleanup_jobs WHERE attachment_id=$1",
+            [draft.id],
+          )
+        ).rows,
+      });
+      return {
+        app,
+        close,
+        prepared: p,
+        prepare: (value: typeof p) => ledger.prepare(value),
+        expiresAt: p.expiresAt,
+        retry: () => service.retryControlledRetirements(),
+        credentials,
+        payload,
+        issue,
+        authenticate,
+        send,
+        objects,
+        cleanupSource: async () => {
+          // Exact proof-owned source/job only; synthetic SDK transport, no global worker.
+          const lifecycle = new AttachmentLifecycleLedger();
+          const claim = await transaction(pool, (c) =>
+            lifecycle.claimCleanup(
+              c,
+              { attachmentId: draft.id, objectId: source.objectId, jobId: job },
+              randomUUID(),
+            ),
+          );
+          if (!claim.expected) throw Error("missing acknowledged source");
+          await storage.deleteOwned(claim.expected);
+          await storage.confirmAbsent(claim.manifest.locator);
+          await transaction(pool, (c) => lifecycle.finishCleanup(c, claim));
+        },
+        replayOwners,
+        finalizations,
+        finalizeService,
+        thumbnail,
+        normalized,
+        processingOwner,
+        normalizedJob,
+        sessions,
+        user,
+        source,
+        owner,
+        job,
+        runId: p.runId,
+        attachmentId: draft.id,
+        url: "/api/v1/attachments/" + draft.id + "/content",
+        state,
+      };
+    } catch (error) {
+      await close();
+      throw error;
+    }
+  }
+
+  const upload = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    request(f.app.getHttpServer())
+      .put(f.url)
+      .set("Authorization", "Bearer " + f.credentials.accessToken)
+      .set("Content-Type", "image/png")
+      .send(f.payload)
+      .expect(200);
+  const finalizeUrl = (f: Awaited<ReturnType<typeof fixture>>) =>
+    "/api/v1/attachments/" + f.attachmentId + "/finalize";
+  const finalizeCall = (f: Awaited<ReturnType<typeof fixture>>) =>
+    request(f.app.getHttpServer())
+      .post(finalizeUrl(f))
+      .set("Authorization", "Bearer " + f.credentials.accessToken);
+
+  it("native HTTP publishes both actual IMAGE derivatives and STATUS observes historical READY without a new worker, PUT or job", async () => {
+    const f = await fixture(false, { statusAttempts: 1 });
+    try {
+      await upload(f);
+      const ready = await finalizeCall(f).expect(200);
+      expect(ready.body.data.state).toBe("READY");
+      const rows = (
+        await db.pool.query(
+          "SELECT id,variant,status FROM attachment_objects WHERE attachment_id=$1 ORDER BY variant",
+          [f.attachmentId],
+        )
+      ).rows;
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          {
+            id: f.normalized.objectId,
+            variant: "normalized",
+            status: "WRITTEN",
+          },
+          { id: f.thumbnail.objectId, variant: "thumbnail", status: "WRITTEN" },
+        ]),
+      );
+      const beforeCalls = f.send.mock.calls.length,
+        beforeJobs = (await f.state()).jobs;
+      const status = await finalizeCall(f).expect(200);
+      expect(status.body.data.state).toBe("READY");
+      expect(status.body.data.format).toBe("IMAGE");
+      expect(f.send.mock.calls.length).toBe(beforeCalls);
+      expect((await f.state()).jobs).toEqual(beforeJobs);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof PutObjectCommand),
+      ).toHaveLength(3);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof HeadObjectCommand),
+      ).toHaveLength(4);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof GetObjectCommand),
+      ).toHaveLength(1);
+      expect((await f.finalizations.retryRetirements()).remaining).toBe(0);
+    } finally {
+      await f.close();
+    }
+  }, 120000);
+  it("native HTTP rejects original IMAGE context at the cold ordinary runtime without reading or processing source", async () => {
+    const f = await fixture(true);
+    try {
+      await upload(f);
+      const count = f.send.mock.calls.length;
+      await finalizeCall(f).expect(503);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect(f.send.mock.calls.length).toBe(count);
+      expect((await f.state()).jobs).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  }, 90000);
+  it("native IMAGE STATUS rechecks current session before binding and dispatches no provider request", async () => {
+    const f = await fixture(false, { statusAttempts: 1 });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(200);
+      const count = f.send.mock.calls.length;
+      await f.sessions.logout(f.credentials.sessionId, {
+        append: () => {},
+      } as unknown as Response);
+      await finalizeCall(f).expect(401);
+      expect(f.send.mock.calls.length).toBe(count);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.close();
+    }
+  }, 120000);
+  it("native completed IMAGE upload replay survives paired READY and exact proof-owned source cleanup without another SDK call", async () => {
+    const f = await fixture(false, { replayAttempts: 1, statusAttempts: 1 });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(200);
+      await f.cleanupSource();
+      const calls = f.send.mock.calls.length,
+        jobs = (await f.state()).jobs;
+      const replay = await upload(f);
+      expect(replay.body.data.state).toBe("READY");
+      expect(f.send.mock.calls.length).toBe(calls);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT status FROM attachment_objects WHERE id=$1",
+            [f.source.objectId],
+          )
+        ).rows[0].status,
+      ).toBe("DELETED");
+    } finally {
+      await f.close();
+    }
+  }, 120000);
+  it("native IMAGE STATUS reports busy PENDING while the original source HEAD is blocked and allocates no second producer", async () => {
+    let enter!: () => void, release!: () => void;
+    const started = new Promise<void>((r) => (enter = r)),
+      pending = new Promise<void>((r) => (release = r));
+    let blocked = false;
+    const f = await fixture(false, {
+      statusAttempts: 1,
+      beforeSend: async (command) => {
+        if (!blocked && command instanceof HeadObjectCommand) {
+          blocked = true;
+          enter();
+          await pending;
+        }
+      },
+    });
+    try {
+      await upload(f);
+      const original = finalizeCall(f).then((r) => r);
+      await started;
+      const calls = f.send.mock.calls.length;
+      const status = await finalizeCall(f).expect(200);
+      expect(status.body.data.state).toBe("PENDING");
+      expect(f.send.mock.calls.length).toBe(calls);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      release();
+      expect((await original).body.data.state).toBe("READY");
+    } finally {
+      release();
+      await f.close();
+    }
+  }, 120000);
+  it("native IMAGE STATUS reports historical REJECTED after original moderation without any derivative PUT or additional job", async () => {
+    const f = await fixture(false, {
+      statusAttempts: 1,
+      moderation: { review: async () => "REJECT" },
+    });
+    try {
+      await upload(f);
+      await finalizeCall(f).expect(503);
+      const deadline = performance.now() + 30000;
+      while (performance.now() < deadline) {
+        if (!(await f.finalizations.retryRetirements()).remaining) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect((await f.finalizations.retryRetirements()).remaining).toBe(0);
+      const calls = f.send.mock.calls.length,
+        jobs = (await f.state()).jobs;
+      const status = await finalizeCall(f).expect(200);
+      expect(status.body.data.state).toBe("REJECTED");
+      expect(f.send.mock.calls.length).toBe(calls);
+      expect((await f.state()).jobs).toEqual(jobs);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof PutObjectCommand),
+      ).toHaveLength(1);
+    } finally {
+      await f.close();
+    }
+  }, 120000);
+  it("native IMAGE rechecks the original session between successful source HEAD and GET without spawning or publishing", async () => {
+    let revoke!: () => Promise<void>,
+      done = false;
+    const f = await fixture(false, {
+      beforeSend: async (command) => {
+        if (!done && command instanceof HeadObjectCommand) {
+          done = true;
+          await revoke();
+        }
+      },
+    });
+    try {
+      revoke = () =>
+        f.sessions.logout(f.credentials.sessionId, {
+          append: () => {},
+        } as unknown as Response);
+      await upload(f);
+      await finalizeCall(f).expect(401);
+      expect(done).toBe(true);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof GetObjectCommand),
+      ).toHaveLength(0);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof PutObjectCommand),
+      ).toHaveLength(1);
+      const deadline = performance.now() + 30000;
+      while (performance.now() < deadline) {
+        if (!(await f.finalizations.retryRetirements()).remaining) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect((await f.finalizations.retryRetirements()).remaining).toBe(0);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state,lease_owner FROM attachments WHERE id=$1",
+            [f.attachmentId],
+          )
+        ).rows[0],
+      ).toEqual({ state: "REJECTED", lease_owner: null });
+    } finally {
+      await f.close();
+    }
+  }, 120000);
+});

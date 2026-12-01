@@ -21,6 +21,7 @@ export interface LoweredPolicy {
     readonly initiationMode?: "CREATE_ALLOWED" | "REPLAY_ONLY";
     /** Declared correlation only; zero slots do not confer STATUS authority. */
     readonly sourceUploadMode?: "CREATE_SOURCE" | "COMPLETED_REPLAY";
+    readonly finalizationFormat?: "IMAGE";
     readonly finalizationMode?: "PRODUCER" | "STATUS_ONLY";
   }[];
 }
@@ -105,12 +106,31 @@ export function lowerPinnedRequestPlan(
         c.policyKeys.includes(policy.key),
       );
       if (groups.length !== 1) return fail();
+      // Legacy single IMAGE declarations remain inert unless a controlled family
+      // or linked cleanup declaration explicitly selects the complete profile.
+      const image = policy.kind === 'FINALIZE' &&
+        declarations.inventory.attachments.find(a => a.id === policy.attachmentId)?.initiation.format === 'IMAGE' && (
+          policy.producerAttemptKey !== undefined ||
+          (declarations.internalCleanup ?? []).some(e => e.retirementOperationKey === policy.key) ||
+          (declarations.normalizedCleanup ?? []).some(e => e.creatorOperationKey === policy.key) ||
+          (declarations.thumbnailCleanup ?? []).some(e => e.creatorOperationKey === policy.key)
+        );
+      if (image) {
+        const sources = (declarations.internalCleanup ?? []).filter(e => e.retirementOperationKey === policy.key && e.attachmentId === policy.attachmentId),
+          normal = (declarations.normalizedCleanup ?? []).filter(e => e.creatorOperationKey === policy.key && e.attachmentId === policy.attachmentId),
+          thumb = (declarations.thumbnailCleanup ?? []).filter(e => e.creatorOperationKey === policy.key && e.attachmentId === policy.attachmentId),
+          mapped = policy.slotKeys.map(k => sourceSlots.get(k)),
+          roles = ['PROCESSING_OWNER', 'DERIVATIVE_ATTEMPT', 'NORMALIZED_OBJECT', 'THUMBNAIL_OBJECT', 'PUT_CLAIM', 'PUT_SUPERVISION'];
+        if (sources.length !== 1 || normal.length !== 1 || thumb.length !== 1 ||
+          mapped.length !== 8 || mapped.some(s => !s) ||
+          roles.some(role => mapped.filter(s => s!.role === role).length !== (['PUT_CLAIM', 'PUT_SUPERVISION'].includes(role) ? 2 : 1))) return fail();
+      }
       const candidateKey = groups[0].candidateKey;
       const creator =
         (policy.kind === "INITIATE" || policy.kind === "UPLOAD")
           ? (policy.creatorAttemptKey ?? (policy.kind === "INITIATE" ? policy.attemptKeys[0] : undefined))
           : policy.kind === "FINALIZE"
-            ? policy.producerAttemptKey
+            ? (policy.producerAttemptKey ?? (image?policy.attemptKeys[0]:undefined))
             : undefined;
       const ordered = [...policy.attemptKeys].sort(compare);
       if (creator !== undefined)
@@ -152,6 +172,7 @@ export function lowerPinnedRequestPlan(
           key: instanceKey,
           policyKey: policy.key,
           policyAttemptKey,
+          ...(image?{finalizationFormat:"IMAGE" as const}:{}),
           attachmentId: policy.attachmentId,
           ingressBytes: charges.ingressBytes,
           egressBytes:
@@ -162,8 +183,9 @@ export function lowerPinnedRequestPlan(
             ],
           processingAttempts: charges.processingAttempts,
           slotKeys,
+          ...(image?{finalizationFormat:"IMAGE" as const}:{}),
           ...(policy.kind==='UPLOAD'&&policy.creatorAttemptKey!==undefined?{sourceUploadMode:policyAttemptKey===creator?('CREATE_SOURCE' as const):('COMPLETED_REPLAY' as const)}:{}),
-          ...(policy.kind==='FINALIZE'&&policy.producerAttemptKey!==undefined?{finalizationMode:policyAttemptKey===creator?('PRODUCER' as const):('STATUS_ONLY' as const)}:{}),
+          ...(policy.kind==='FINALIZE'&&(policy.producerAttemptKey!==undefined||image)?{finalizationMode:policyAttemptKey===creator?('PRODUCER' as const):('STATUS_ONLY' as const)}:{}),
         });
         return Object.freeze({
           instanceKey,
@@ -279,14 +301,15 @@ export function lowerPinnedRequestPlan(
         byteCount: fixture.initiation.bytes,
       });
     }
-    for (const entry of declarations.normalizedCleanup ?? []) {
+    for (const entry of [...(declarations.normalizedCleanup??[]),...(declarations.thumbnailCleanup??[])]) {
+      const thumbnail=(declarations.thumbnailCleanup??[]).includes(entry),image=declarations.inventory.attachments.find(a=>a.id===entry.attachmentId)?.initiation.format==='IMAGE';
       const policy = policies.find(
           (p) => p.policyKey === entry.creatorOperationKey,
         ),
         object = declarations.objectIdentities.find(
           (o) =>
             o.operationKey === entry.creatorOperationKey &&
-            o.variant === "normalized" &&
+            o.variant === (thumbnail?"thumbnail":"normalized") &&
             o.attachmentId === entry.attachmentId,
         ),
         slot = sourceSlots.get(entry.jobSlotKey),
@@ -318,22 +341,21 @@ export function lowerPinnedRequestPlan(
           "PUT_SUPERVISION",
         ];
       if (
-        mapped.length !== 5 ||
-        roles.some((r) => mapped.filter((s) => s.role === r).length !== 1) ||
-        mapped.find((s) => s.role === "NORMALIZED_OBJECT")?.id !==
+        mapped.length !== (image?8:5) ||
+        roles.some((r) => mapped.filter((s) => s.role === r).length !== (image&&["PUT_CLAIM","PUT_SUPERVISION"].includes(r)?2:1)) ||
+        (image && mapped.filter(s=>s.role==='THUMBNAIL_OBJECT').length!==1) ||
+        mapped.find((s) => s.role === (thumbnail?"THUMBNAIL_OBJECT":"NORMALIZED_OBJECT"))?.id !==
           object.objectId ||
         mapped.find((s) => s.role === "DERIVATIVE_ATTEMPT")?.id !==
           object.attemptId ||
-        mapped.find((s) => s.role === "PUT_CLAIM")?.id !== object.putClaimId ||
-        mapped.find((s) => s.role === "PUT_SUPERVISION")?.id !==
-          object.supervisionId
+        !mapped.some((s) => s.role === "PUT_CLAIM"&&s.id===object.putClaimId) ||
+        !mapped.some((s) => s.role === "PUT_SUPERVISION"&&s.id===object.supervisionId)
       )
         return fail();
       transferred.add(slot.key);
       slots.push({ ...slot });
       internalCleanup.push({
-        kind: "NORMALIZED",
-        format: "TEXT",
+        ...(thumbnail ? {kind:"THUMBNAIL" as const,format:"IMAGE" as const} : {kind:"NORMALIZED" as const,format:image?("IMAGE" as const):("TEXT" as const)}),
         key: entry.key,
         creatorOperationKey: operation.key,
         attachmentId: entry.attachmentId,

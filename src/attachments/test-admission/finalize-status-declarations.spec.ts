@@ -341,7 +341,7 @@ it("keeps legacy zero-slot FINALIZE attempts as producers rather than inventing 
   ).toEqual([1, 1]);
 });
 
-it("rejects explicit producer/status families for IMAGE without changing omitted legacy image declarations", () => {
+it("accepts explicit IMAGE producer/status declarations while preserving omitted legacy declarations", () => {
   const d = declared(),
     r = createPinnedPlanRoot(),
     inventory = validateFixtureInventory(r.inventory, d.envelope),
@@ -363,7 +363,7 @@ it("rejects explicit producer/status families for IMAGE without changing omitted
   });
   expect(() =>
     validateOperationDeclarations(r.operations, inventory, d.envelope),
-  ).toThrow("TEST_ADMISSION_OPERATIONS");
+  ).not.toThrow();
 });
 
 function preparationFixture(){const plan=lowerPinnedRequestPlan(declared(root(3))).prepared,query=jest.fn(async(_sql:string,_values?:unknown[])=>({rows:[],rowCount:1})),connect=jest.fn(async()=>({query,release:jest.fn()})),ledger=new RunLedger({connect} as unknown as Pool);return {plan,query,connect,ledger};}

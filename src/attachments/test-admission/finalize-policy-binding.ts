@@ -10,6 +10,8 @@ import type { RequestAccounting } from "./request-accounting";
 import type { RunLedger, RequestCandidate } from "./run-ledger";
 import type {
   ControlledTextFinalizations,
+  ControlledImageFinalizations,
+  ControlledImageFinalizationContext,
   ControlledTextFinalizationContext,
 } from "./controlled-text-finalize";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
@@ -29,7 +31,7 @@ export class FinalizePolicyBinding {
       RunLedger,
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
-    private readonly finalizations: ControlledTextFinalizations,
+    private readonly finalizations: ControlledTextFinalizations | ControlledImageFinalizations,
     private readonly statuses?: Pick<ControlledFinalizeStatuses, "issue">,
   ) {
     this.policies = Object.freeze(
@@ -53,7 +55,7 @@ export class FinalizePolicyBinding {
     attachmentId: string,
     res: Response,
   ): Promise<
-    ControlledTextFinalizationContext | ControlledFinalizeStatusContext
+    ControlledTextFinalizationContext | ControlledImageFinalizationContext | ControlledFinalizeStatusContext
   > {
     if (
       res.destroyed ||

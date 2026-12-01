@@ -45,7 +45,7 @@ export function parseCleanupPreparation(
   if (
     !Array.isArray(value) ||
     Object.getPrototypeOf(value) !== Array.prototype ||
-    value.length > 8 ||
+    value.length > 12 ||
     Reflect.ownKeys(value).length !== value.length + 1
   )
     return fail();
@@ -91,7 +91,9 @@ export function parseCleanupPreparation(
           [...base, "kind", "creatorOperationKey", "sha256", "byteCount"],
           ["retirementOperationKey"],
         );
-      else if (kindDescriptor.value === "NORMALIZED")
+      else if (
+        ["NORMALIZED", "THUMBNAIL"].includes(kindDescriptor.value as string)
+      )
         r = closed(raw, [...base, "kind", "format", "creatorOperationKey"]);
       else return fail();
     }
@@ -116,7 +118,12 @@ export function parseCleanupPreparation(
         ("retirementOperationKey" in r && !key(r.retirementOperationKey))
       )
         return fail();
-    } else if (r.format !== "TEXT") return fail();
+    } else if (
+      !(r.kind === "THUMBNAIL"
+        ? r.format === "IMAGE"
+        : ["TEXT", "IMAGE"].includes(r.format as string))
+    )
+      return fail();
     const slot = slots.find((s) => s.key === r.jobSlotKey);
     if (
       !slot ||
@@ -125,7 +132,7 @@ export function parseCleanupPreparation(
       slot.attachmentId !== r.attachmentId
     )
       return fail();
-    for (const v of [r.key, r.creatorOperationKey, r.objectId, r.jobSlotKey]) {
+    for (const v of [r.key, r.objectId, r.jobSlotKey]) {
       if (seen.has(String(v))) return fail();
       seen.add(String(v));
     }
@@ -133,7 +140,8 @@ export function parseCleanupPreparation(
   }
   if (
     out.filter((e) => e.kind === "SOURCE").length > 4 ||
-    out.filter((e) => e.kind === "NORMALIZED").length > 4
+    out.filter((e) => e.kind === "NORMALIZED").length > 4 ||
+    out.filter((e) => e.kind === "THUMBNAIL").length > 4
   )
     return fail();
   return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -144,12 +152,35 @@ export function validateCleanupPreparation(
   slots: RunSlot[],
   controlled: boolean,
 ): void {
+  for (const op of bindings?.operations ?? []) {
+    if (op.finalizationFormat !== "IMAGE" || op.finalizationMode !== "PRODUCER")
+      continue;
+    const family = entries.filter(
+      (e) => e.kind !== "SOURCE" && e.creatorOperationKey === op.key,
+    );
+    if (
+      family.length !== 2 ||
+      family.filter((e) => e.kind === "NORMALIZED").length !== 1 ||
+      family.filter((e) => e.kind === "THUMBNAIL").length !== 1 ||
+      family.some(
+        (e) =>
+          e.kind === "SOURCE" ||
+          e.format !== "IMAGE" ||
+          e.attachmentId !== op.attachmentId,
+      ) ||
+      family[0].attemptId !== family[1].attemptId ||
+      family[0].claimId === family[1].claimId ||
+      family[0].supervisionId === family[1].supervisionId
+    )
+      return fail();
+  }
   for (const e of entries) {
     const op = bindings?.operations.find(
         (o) => o.key === e.creatorOperationKey,
       ),
       mapped = slots.filter((s) => s.operationKey === e.creatorOperationKey),
       source = e.kind === "SOURCE",
+      image = !source && e.format === "IMAGE",
       roles = source
         ? [
             "UPLOAD_OWNER",
@@ -172,17 +203,34 @@ export function validateCleanupPreparation(
       op.processingAttempts !== (source ? 0 : 1) ||
       (source && op.ingressBytes < e.byteCount) ||
       (!source && op.ingressBytes !== 0) ||
-      mapped.length !== 5 ||
-      roles.some((r) => mapped.filter((s) => s.role === r).length !== 1) ||
+      mapped.length !== (image ? 8 : 5) ||
+      roles.some(
+        (r) =>
+          mapped.filter((s) => s.role === r).length !==
+          (image && ["PUT_CLAIM", "PUT_SUPERVISION"].includes(r) ? 2 : 1),
+      ) ||
+      (image &&
+        mapped.filter((s) => s.role === "THUMBNAIL_OBJECT").length !== 1) ||
+      (!source &&
+        (image
+          ? op.finalizationFormat !== "IMAGE"
+          : op.finalizationFormat !== undefined)) ||
       mapped.find(
-        (s) => s.role === (source ? "SOURCE_OBJECT" : "NORMALIZED_OBJECT"),
+        (s) =>
+          s.role ===
+          (source
+            ? "SOURCE_OBJECT"
+            : e.kind === "THUMBNAIL"
+              ? "THUMBNAIL_OBJECT"
+              : "NORMALIZED_OBJECT"),
       )?.id !== e.objectId ||
       mapped.find(
         (s) => s.role === (source ? "SOURCE_ATTEMPT" : "DERIVATIVE_ATTEMPT"),
       )?.id !== e.attemptId ||
-      mapped.find((s) => s.role === "PUT_CLAIM")?.id !== e.claimId ||
-      mapped.find((s) => s.role === "PUT_SUPERVISION")?.id !==
-        e.supervisionId ||
+      !mapped.some((s) => s.role === "PUT_CLAIM" && s.id === e.claimId) ||
+      !mapped.some(
+        (s) => s.role === "PUT_SUPERVISION" && s.id === e.supervisionId,
+      ) ||
       bindings!.operations.some((o) => o.key === e.key)
     )
       return fail();
