@@ -25,6 +25,18 @@
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
 #endif
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+#ifndef BROKER_OUTPUT_BOUND
+#define BROKER_OUTPUT_BOUND 8192u
+#endif
+#ifdef BROKER_SOURCE_COMMAND
+#define BROKER_GUARD_US UINT64_C(15000000)
+static int time_image, source_image, metric;
+#else
+#define BROKER_GUARD_US UINT64_C(1000000)
+#endif
 #define SAFE_US UINT64_C(9007199254740991)
 static char nonce[65];
 static uint64_t guard;
@@ -113,20 +125,28 @@ static void preflight(void) {
   int fd = open_pidfd(getpid());
   if (fd < 0 || signal_fd(fd, 0) != 0 || close(fd) != 0) unknown("PIDFD_UNAVAILABLE");
 }
-static int sealed_image(void) {
-  int memory = memfd_create("phase30-pinned-" BROKER_PROGRAM, MFD_EXEC | MFD_ALLOW_SEALING | MFD_CLOEXEC);
+/* Original input fd -> exact sealed readonly audit fd. Regular reads use explicit
+ * offsets; a blocked kernel read retains this custodian, never a quiet receipt. */
+static int sealed_image(int input, int audit, size_t maximum, bool executable, bool regular, bool exact) {
+  if (regular) {
+    struct stat info;
+    int access = fcntl(input, F_GETFL);
+    if (fstat(input, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != (off_t)maximum || access < 0 || (access & O_ACCMODE) != O_RDONLY) unknown("BINARY_INPUT_IDENTITY");
+  } else nonblocking(input);
+  nonblocking(audit);
+  unsigned flags = MFD_ALLOW_SEALING | MFD_CLOEXEC | (executable ? MFD_EXEC : MFD_NOEXEC_SEAL);
+  int memory = memfd_create("phase30-pinned-image", flags);
   if (memory < 0) unknown("EXEC_MEMFD_UNAVAILABLE");
-  nonblocking(3);
-  nonblocking(4);
   size_t copied = 0;
   unsigned char buffer[4096];
   for (;;) {
-    wait_fd(3, POLLIN | POLLHUP);
-    ssize_t n = read(3, buffer, sizeof buffer);
+    fresh();
+    if (!regular) wait_fd(input, POLLIN | POLLHUP);
+    ssize_t n = regular ? pread(input, buffer, sizeof buffer, (off_t)copied) : read(input, buffer, sizeof buffer);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
     if (n < 0) unknown("BINARY_INPUT_READ");
     if (n == 0) break;
-    if ((size_t)n > BROKER_BYTES - copied) unknown("BINARY_INPUT_EXTRA");
+    if ((size_t)n > maximum - copied) unknown("BINARY_INPUT_EXTRA");
     size_t at = 0;
     while (at < (size_t)n) {
       fresh();
@@ -137,10 +157,10 @@ static int sealed_image(void) {
     }
     copied += (size_t)n;
   }
-  if (copied != BROKER_BYTES) unknown("BINARY_INPUT_SHORT");
-  if (close(3) != 0) unknown("BINARY_INPUT_CLOSE");
+  if (!copied || (exact && copied != maximum)) unknown("BINARY_INPUT_SHORT");
+  if (close(input) != 0) unknown("BINARY_INPUT_CLOSE");
   struct stat before, after;
-  if (fstat(memory, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size != BROKER_BYTES || fchmod(memory, 0500) != 0) unknown("MEMFD_METADATA");
+  if (fstat(memory, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size != (off_t)copied || fchmod(memory, executable ? 0500 : 0400) != 0) unknown("MEMFD_METADATA");
   const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
   int applied = required;
 #ifdef NATIVE_TIME_TEST_MISSING_SEAL
@@ -154,22 +174,21 @@ static int sealed_image(void) {
   int written = snprintf(held, sizeof held, "/proc/self/fd/%d", memory);
   if (written < 0 || (size_t)written >= sizeof held) unknown("MEMFD_FD_PATH");
   int readonly = open(held, O_RDONLY | O_CLOEXEC);
-  if (readonly < 0 || fstat(readonly, &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino || after.st_size != BROKER_BYTES) unknown("MEMFD_READONLY_IDENTITY");
+  if (readonly < 0 || fstat(readonly, &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino || after.st_size != (off_t)copied) unknown("MEMFD_READONLY_IDENTITY");
   int readonly_seals = fcntl(readonly, F_GET_SEALS);
   if (readonly_seals < 0 || (readonly_seals & required) != required) unknown("MEMFD_READONLY_SEALS");
   if (close(memory) != 0) unknown("MEMFD_WRITABLE_CLOSE");
-  /* Audit FROM the exact immutable readonly descriptor retained for fexecve. */
   size_t offset = 0;
-  while (offset < BROKER_BYTES) {
+  while (offset < copied) {
     fresh();
     ssize_t n = pread(readonly, buffer, sizeof buffer, (off_t)offset);
     if (n < 0 && errno == EINTR) continue;
-    if (n <= 0 || (size_t)n > BROKER_BYTES - offset) unknown("MEMFD_AUDIT_READ");
-    write_all(4, buffer, (size_t)n, false);
+    if (n <= 0 || (size_t)n > copied - offset) unknown("MEMFD_AUDIT_READ");
+    write_all(audit, buffer, (size_t)n, false);
     offset += (size_t)n;
   }
 #ifndef NATIVE_TIME_TEST_AUDIT_NO_EOF
-  if (close(4) != 0) unknown("AUDIT_CLOSE");
+  if (close(audit) != 0) unknown("AUDIT_CLOSE");
 #endif
   return readonly;
 }
@@ -222,6 +241,29 @@ static bool permit(void) {
 _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
   if (null < 0 || dup2(null, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error[1], 2) < 0) _exit(120);
+#ifdef BROKER_SOURCE_COMMAND
+  /* Four fresh copies form the complete native-child inherited allowlist. */
+  int originals[4] = {time_image, image, source_image, metric}, held[4];
+  for (size_t i = 0; i < 4; i++) {
+    held[i] = fcntl(originals[i], F_DUPFD_CLOEXEC, 40);
+    if (held[i] < 0 || (i && held[i] <= held[i - 1])) _exit(121);
+  }
+  unsigned start = 3;
+  for (size_t i = 0; i < 4; i++) {
+    if (start < (unsigned)held[i] && syscall(SYS_close_range, start, (unsigned)held[i] - 1u, 0u) != 0) _exit(121);
+    start = (unsigned)held[i] + 1u;
+    if (fcntl(held[i], F_SETFD, i == 0 ? FD_CLOEXEC : 0) != 0) _exit(122);
+  }
+  if (syscall(SYS_close_range, start, UINT_MAX, 0u) != 0) _exit(122);
+  char native_path[64], source_path[64], metric_path[64];
+  if (snprintf(native_path, sizeof native_path, "/proc/self/fd/%d", held[1]) < 1 || snprintf(source_path, sizeof source_path, "/proc/self/fd/%d", held[2]) < 1 || snprintf(metric_path, sizeof metric_path, "/proc/self/fd/%d", held[3]) < 1) _exit(122);
+  char *const argv[] = {"time", "-q", "-f", "PHASE30_RSS_KIB=%M", "-o", metric_path, "--", native_path, BROKER_SOURCE_ARGUMENTS, NULL};
+  char *const environment[] = {"LANG=C", "LC_ALL=C", NULL};
+#ifdef NATIVE_TIME_TEST_HOLD_EXEC
+  for (;;) pause();
+#endif
+  fexecve(held[0], argv, environment);
+#else
   /* Never blindly close fd3: the retained executable may have reused that slot. */
   if (image > 3 && syscall(SYS_close_range, 3u, (unsigned)image - 1u, 0u) != 0) _exit(121);
   if (syscall(SYS_close_range, (unsigned)image + 1u, UINT_MAX, 0u) != 0 || fcntl(image, F_SETFD, FD_CLOEXEC) != 0) _exit(122);
@@ -231,11 +273,12 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   for (;;) pause();
 #endif
   fexecve(image, argv, environment);
+#endif
   _exit(123);
 }
 static void output_read(int fd, int external, bool *eof, unsigned char *bytes, size_t *size) {
   if (*eof) return;
-  ssize_t n = read(fd, bytes + *size, 8192u - *size);
+  ssize_t n = read(fd, bytes + *size, BROKER_OUTPUT_BOUND - *size);
   if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
   if (n < 0) unknown("NATIVE_OUTPUT_READ");
   if (n == 0) {
@@ -245,15 +288,15 @@ static void output_read(int fd, int external, bool *eof, unsigned char *bytes, s
   }
   size_t previous = *size;
   *size += (size_t)n;
-  if (*size >= 8192) unknown("NATIVE_OUTPUT_BOUND");
+  if (*size >= BROKER_OUTPUT_BOUND) unknown("NATIVE_OUTPUT_BOUND");
   write_all(external, bytes + previous, (size_t)n, true);
 }
 int main(int argc, char **argv) {
   (void)argv;
   if (argc != 1 || getuid() != geteuid() || getgid() != getegid()) return 64;
   uint64_t began = now_us();
-  if (!began || began > SAFE_US - UINT64_C(1000000)) return 65;
-  guard = began + UINT64_C(1000000); /* Includes preflight/copy/seal/audit. */
+  if (!began || began > SAFE_US - BROKER_GUARD_US) return 65;
+  guard = began + BROKER_GUARD_US; /* Includes preflight/copy/seal/audit. */
   preflight();
   size_t at = 0;
   unsigned char entropy[32];
@@ -269,7 +312,16 @@ int main(int argc, char **argv) {
     nonce[i * 2] = hex[entropy[i] >> 4];
     nonce[i * 2 + 1] = hex[entropy[i] & 15u];
   }
-  int image = sealed_image();
+#ifdef BROKER_SOURCE_COMMAND
+  int image = sealed_image(3, 4, BROKER_BYTES, true, true, true);
+  time_image = sealed_image(8, 9, 27384u, true, true, true);
+  source_image = sealed_image(10, 11, 3145728u, false, false, false);
+  metric = memfd_create("phase30-original-native-metric", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING | MFD_CLOEXEC);
+  if (metric < 0) unknown("METRIC_CREATE");
+  nonblocking(12);
+#else
+  int image = sealed_image(3, 4, BROKER_BYTES, true, false, true);
+#endif
   fresh();
   uint64_t sample = now_us();
   printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"CHALLENGE\",\"clockUs\":%" PRIu64 ",\"guardUs\":%" PRIu64 ",\"uid\":%lu,\"gid\":%lu,\"parentPid\":%ld}\n", nonce, sample, guard, (unsigned long)getuid(), (unsigned long)getgid(), (long)getppid());
@@ -327,7 +379,7 @@ int main(int argc, char **argv) {
   if (close(output[1]) != 0 || close(error[1]) != 0) unknown("NATIVE_OUTPUT_PARENT_CLOSE");
   printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"STARTED\"}\n", nonce);
   fflush(stdout);
-  unsigned char out[8192], err[8192];
+  unsigned char out[BROKER_OUTPUT_BOUND], err[BROKER_OUTPUT_BOUND];
   size_t out_size = 0, err_size = 0;
   uint64_t stop_began = 0;
   for (;;) {
@@ -352,8 +404,18 @@ int main(int argc, char **argv) {
     if (!now) unknown("CLOCK_FAILURE");
     if (now >= guard) stopped = true;
     if (no_children() && root_reaped && stdout_eof && stderr_eof) {
+#ifdef BROKER_SOURCE_COMMAND
+      unsigned char observed[129];
+      ssize_t measured;
+      do { measured = pread(metric, observed, sizeof observed, 0); } while (measured < 0 && errno == EINTR);
+      if (measured < 0 || measured > 128 || close(metric) != 0) unknown("METRIC_READ_CLOSE");
+      if (measured) write_all(12, observed, (size_t)measured, true);
+      if (close(12) != 0 || close(image) != 0 || close(time_image) != 0 || close(source_image) != 0) unknown("ORIGINAL_IMAGE_CLOSE");
+      bool ok = !stopped && root_ok && err_size == 0;
+#else
       const char prefix[] = BROKER_VERSION_PREFIX;
       bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
+#endif
       printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
       fflush(stdout);
       return 0;

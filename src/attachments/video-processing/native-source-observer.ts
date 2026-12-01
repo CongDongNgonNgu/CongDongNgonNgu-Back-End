@@ -1,0 +1,497 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { constants } from "node:fs";
+import { createHash } from "node:crypto";
+import { isAbsolute, join, resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { MINIMAL_NATIVE, assertMinimalNativeHost, assertMinimalNativeManifest } from "./native-identity";
+import { MINIMAL_NATIVE_DISTRIBUTION } from "./native-distribution";
+import { open as openOriginalFile, type FileHandle } from "node:fs/promises";
+import { NATIVE_TIME, NATIVE_TIME_DISTRIBUTION, assertNativeTimeHost, assertNativeTimeManifest } from "./native-time";
+import { validateMp4Structure } from "../video/mp4";
+import { inspectProbe } from "./probe";
+import { parseCompletedNativePeak } from "./native-memory";
+
+import type { NativeTimeInvocation, NativeTimeClosure, NativeTimeClosureKind, NativeTimeState } from "./native-time-observer";
+// Shared native-command capability family; each factory still verifies its OWN WeakMap.
+export type NativeSourceInvocation = NativeTimeInvocation;
+export type NativeSourceClosure = NativeTimeClosure;
+export type NativeSourceClosureKind = NativeTimeClosureKind;
+export type NativeSourceState = NativeTimeState;
+export interface NativeSourceObserverConfiguration {
+  readonly processorsDirectory: string;
+  readonly brokerDirectory: string;
+  /** Trusted reviewed startup artifact pin, never a request/worker declaration. */
+  readonly brokerSha256: string;
+  readonly source: Buffer;
+  readonly sourceSha256: string;
+}
+export interface NativeSourcePreparation {
+  readonly signal: AbortSignal;
+  readonly deadline: number;
+  readonly admitBroker: () => Promise<number>;
+  readonly admitCommand: () => Promise<number>;
+}
+export interface NativeSourceResult { readonly peakRssBytes: number; readonly sourceSha256: string; readonly probe: Readonly<ReturnType<typeof inspectProbe>> | null }
+export interface NativeSourceObserver {
+  prepare(options: NativeSourcePreparation): NativeSourceInvocation;
+  run(invocation: NativeSourceInvocation): Promise<Readonly<NativeSourceResult>>;
+  retire(invocation: NativeSourceInvocation): void;
+  observeOriginal(invocation: NativeSourceInvocation): Promise<NativeSourceClosure>;
+  inspectClosure(invocation: NativeSourceInvocation, closure: NativeSourceClosure): NativeSourceClosureKind;
+  hasUnsettled(invocation: NativeSourceInvocation): boolean;
+  state(invocation: NativeSourceInvocation): NativeSourceState;
+}
+type Failure = "PROCESSING_UNAVAILABLE" | "PROCESSING_CANCELLED" | "PROCESSING_TIMEOUT" | "PROCESSING_INVALID";
+const error = (code: Failure = "PROCESSING_UNAVAILABLE") => new Error(code);
+const unavailable = (): never => { throw error(); };
+function own(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Reflect.ownKeys(value).length !== keys.length) return unavailable();
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (!d || !d.enumerable || !("value" in d)) return unavailable();
+    out[key] = d.value;
+  }
+  return out;
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  // An unused prepared invocation must not create an unhandled rejection.
+  void promise.catch(() => {});
+  return { promise, resolve, reject };
+}
+interface Challenge { nonce: string; clockUs: number; guardUs: number }
+interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
+interface Facts {
+  state: NativeSourceState;
+  signal: AbortSignal;
+  deadline: number;
+  admitBroker: () => Promise<number>;
+  admitCommand: () => Promise<number>;
+  closure: ReturnType<typeof deferred<NativeSourceClosure>>;
+  result: ReturnType<typeof deferred<Readonly<NativeSourceResult>>>;
+  timer: ReturnType<typeof setTimeout>;
+  abort: () => void;
+  used: boolean;
+  sealed: boolean;
+  rejected: boolean;
+  gatePending: boolean;
+  preflightPending: boolean;
+  sourceFiles: Set<FileHandle>;
+  imageClosures: Map<FileHandle, Promise<void>>;
+  spawnIntent: boolean;
+  brokerHandle?: FileHandle;
+  brokerClose?: Promise<void>;
+  brokerClosing: boolean;
+  child?: ChildProcess;
+  control?: Writable;
+  challenge?: Challenge;
+  commandGateStarted: boolean;
+  permitIntent: boolean;
+  nativeStarted: boolean;
+  nativeLimit?: number;
+  terminal?: Terminal;
+  childClosed: boolean;
+  inputClosed: boolean;
+  controlClosed: boolean;
+  statusEnd: boolean;
+  diagnosticEnd: boolean;
+  auditEnd: boolean;
+  outEnd: boolean;
+  errEnd: boolean;
+  partial: string;
+  statusBytes: number;
+  diagnosticBytes: number;
+  auditBytes: number;
+  auditHash: ReturnType<typeof createHash>;
+  auditValid: boolean;
+  timeAuditEnd: boolean; sourceAuditEnd: boolean; metricEnd: boolean;
+  timeAuditBytes: number; sourceAuditBytes: number;
+  timeAuditHash: ReturnType<typeof createHash>; sourceAuditHash: ReturnType<typeof createHash>;
+  timeAuditValid: boolean; sourceAuditValid: boolean; metric: Buffer;
+  stdout: Buffer;
+  stderr: Buffer;
+}
+const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const environment = Object.freeze({ LANG: "C", LC_ALL: "C" });
+
+/** Trusted internal source port. No constructor I/O or ordinary-runtime activation. */
+export function createSourceProbeObserver(configuration: NativeSourceObserverConfiguration): NativeSourceObserver { return createFixedSourceObserver(configuration, "SOURCE_PROBE"); }
+export function createSourceDecodeObserver(configuration: NativeSourceObserverConfiguration): NativeSourceObserver { return createFixedSourceObserver(configuration, "SOURCE_DECODE"); }
+function createFixedSourceObserver(configuration: NativeSourceObserverConfiguration, kind: "SOURCE_PROBE" | "SOURCE_DECODE"): NativeSourceObserver {
+  const tool = kind === "SOURCE_PROBE" ? "ffprobe" : "ffmpeg", nativePin = MINIMAL_NATIVE[tool];
+  const brokerName = kind === "SOURCE_PROBE" ? "native-source-probe-broker" : "native-source-decode-broker";
+  const config = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256", "source", "sourceSha256"]);
+  if (typeof config.processorsDirectory !== "string" || typeof config.brokerDirectory !== "string" ||
+      !isAbsolute(config.processorsDirectory) || !isAbsolute(config.brokerDirectory) ||
+      resolve(config.processorsDirectory) !== config.processorsDirectory || resolve(config.brokerDirectory) !== config.brokerDirectory ||
+      typeof config.brokerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.brokerSha256) ||
+      !Buffer.isBuffer(config.source) || config.source.length < 1 || config.source.length > 3145728 || typeof config.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.sourceSha256)) return unavailable();
+  const source = Buffer.from(config.source), sourceHash = config.sourceSha256;
+  if (sha(source) !== sourceHash) return unavailable();
+  const structure = validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
+  const processors = config.processorsDirectory, broker = join(config.brokerDirectory, brokerName), brokerHash = config.brokerSha256;
+  const invocations = new WeakMap<object, Facts>();
+  const receipts = new WeakMap<object, { facts: Facts; kind: NativeSourceClosureKind }>();
+  const facts = (invocation: NativeSourceInvocation) => {
+    const f = invocation && typeof invocation === "object" ? invocations.get(invocation) : undefined;
+    return f ?? unavailable();
+  };
+  function reject(f: Facts, code: Failure) {
+    if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
+  }
+  function closeBroker(f: Facts): Promise<void> {
+    if (f.brokerClose) return f.brokerClose;
+    const handle = f.brokerHandle;
+    if (!handle) return Promise.resolve();
+    f.brokerClosing = true;
+    f.brokerClose = handle.close().then(() => {
+      f.brokerHandle = undefined; f.brokerClosing = false;
+      finalize(f);
+    }, () => { f.brokerClosing = false; uncertain(f); throw error(); });
+    return f.brokerClose;
+  }
+  function known(f: Facts, kind: NativeSourceClosureKind) {
+    if (f.state === "CLOSED") return true;
+    if (f.state === "UNKNOWN") return false;
+    if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
+    const receipt = Object.freeze({}) as NativeSourceClosure;
+    receipts.set(receipt, { facts: f, kind });
+    f.state = "CLOSED";
+    clearTimeout(f.timer);
+    f.signal.removeEventListener("abort", f.abort);
+    f.closure.resolve(receipt);
+    return true;
+  }
+  function endControl(f: Facts) {
+    if (f.control && !f.control.destroyed && !f.control.writableEnded) {
+      try { f.control.end(); } catch { f.state = "UNKNOWN"; f.sealed = true; reject(f, "PROCESSING_UNAVAILABLE"); }
+    }
+  }
+  function uncertain(f: Facts) {
+    if (f.state === "CLOSED") return;
+    f.state = "UNKNOWN";
+    f.sealed = true;
+    reject(f, "PROCESSING_UNAVAILABLE");
+    // Original streams/child remain attached. No killing the last observer.
+    endControl(f);
+  }
+  function retire(f: Facts, code: Failure) {
+    if (f.state === "CLOSED") return;
+    f.sealed = true;
+    reject(f, code);
+    endControl(f);
+    if (!f.spawnIntent && !f.child && !f.gatePending && !f.preflightPending && f.sourceFiles.size === 0 && !f.brokerHandle && !f.brokerClosing) known(f, "NO_BROKER_DISPATCH");
+  }
+  function live(f: Facts) {
+    if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
+    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+  }
+  function checkLimit(value: unknown, f: Facts): number {
+    live(f);
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    return value;
+  }
+  function finalize(f: Facts) {
+    if (f.state === "UNKNOWN" || f.state === "CLOSED" || !f.childClosed || !f.terminal ||
+        f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || f.brokerHandle || f.brokerClosing || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.timeAuditEnd || !f.sourceAuditEnd || !f.metricEnd || !f.outEnd || !f.errEnd) return;
+    if (f.partial || f.diagnosticBytes || ((!f.auditValid || !f.timeAuditValid || !f.sourceAuditValid) && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
+    const terminal = f.terminal;
+    const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
+      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
+      f.stderr.length === 0;
+    let observed: NativeSourceResult | undefined;
+    if (canSucceed) {
+      try {
+        const peakRssBytes = parseCompletedNativePeak(f.metric);
+        const probe = kind === "SOURCE_PROBE" ? inspectProbe(JSON.parse(f.stdout.toString("utf8"))) : null;
+        if (probe ? probe.width !== structure.width || probe.height !== structure.height || probe.frameRate !== structure.frameRate : f.stdout.length !== 0) throw error("PROCESSING_INVALID");
+        observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: probe && Object.freeze(probe) });
+      } catch { /* Native failure still permits only genuine original retirement. */ }
+    }
+    if (!known(f, terminal.kind)) return;
+    if (observed && !f.rejected) f.result.resolve(observed);
+    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+  }
+  async function commandGate(f: Facts) {
+    if (!f.challenge || !f.auditEnd || !f.timeAuditEnd || !f.sourceAuditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
+    if (!f.auditValid || !f.timeAuditValid || !f.sourceAuditValid) { retire(f, "PROCESSING_INVALID"); return; }
+    f.commandGateStarted = true;
+    try {
+      live(f);
+      f.state = "COMMAND_GATE";
+      f.gatePending = true;
+      const pending = f.admitCommand();
+      if (!(pending instanceof Promise)) return unavailable();
+      let value: unknown;
+      try { value = await pending; } finally { f.gatePending = false; finalize(f); }
+      const limit = checkLimit(value, f);
+      const c = f.challenge, now = performance.now();
+      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - now) * 1000 - 2000));
+      if (!Number.isSafeInteger(mapped) || mapped <= 0 || now >= limit) return unavailable();
+      live(f);
+      if (performance.now() >= limit || !f.control || f.control.destroyed || f.control.writableEnded) return unavailable();
+      f.nativeLimit = limit;
+      f.permitIntent = true; // Submission uncertainty precedes the actual original write.
+      f.control.write("PERMIT " + kind + " 0 " + c.nonce + " " + mapped + "\n");
+      live(f);
+      if (performance.now() >= limit) throw error("PROCESSING_TIMEOUT");
+    } catch (e) {
+      f.gatePending = false;
+      retire(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
+    }
+  }
+  function status(f: Facts, value: unknown) {
+    if (!value || typeof value !== "object") return unavailable();
+    const type = Object.getOwnPropertyDescriptor(value, "status")?.value;
+    const keys = type === "CHALLENGE" ? ["clockUs", "guardUs", "uid", "gid", "parentPid"] :
+      type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
+      type === "COMMAND_CLOSED" ? ["commandOk", "rootCode", "rootSignal", "rootResult", "stdoutEof", "stderrEof", "records"] :
+      type === "UNKNOWN" ? ["reason", "forked"] : undefined;
+    if (!keys) return unavailable();
+    const raw = own(value, ["kind", "sequence", "nonce", "status", ...keys]);
+    if (raw.kind !== kind || raw.sequence !== 0 || typeof raw.nonce !== "string" || !/^[a-f0-9]{64}$/.test(raw.nonce) || f.terminal) return unavailable();
+    if (type === "CHALLENGE") {
+      if (f.challenge || !Number.isSafeInteger(raw.clockUs) || !Number.isSafeInteger(raw.guardUs) ||
+          (raw.clockUs as number) <= 0 || (raw.guardUs as number) <= (raw.clockUs as number) ||
+          raw.uid !== process.getuid?.() || raw.gid !== process.getgid?.() || raw.parentPid !== process.pid) return unavailable();
+      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number };
+      void commandGate(f);
+      return;
+    }
+    if (f.challenge && raw.nonce !== f.challenge.nonce) return unavailable();
+    if (type === "UNKNOWN") { uncertain(f); return; }
+    if (!f.challenge) return unavailable();
+    if (type === "STARTED") {
+      if (!f.permitIntent || f.nativeStarted) return unavailable();
+      f.nativeStarted = true;
+      if (f.state !== "UNKNOWN") f.state = "COMMAND_STARTED";
+      if (f.sealed) endControl(f);
+      return;
+    }
+    if (type === "NO_COMMAND_FORK") {
+      if (f.nativeStarted || raw.forked !== false) return unavailable();
+      f.terminal = { kind: "NO_COMMAND_FORK", ok: false };
+    } else {
+      if (!f.nativeStarted || raw.stdoutEof !== true || raw.stderrEof !== true ||
+          typeof raw.commandOk !== "boolean" || !Number.isSafeInteger(raw.records) || (raw.records as number) < 1 || (raw.records as number) > 32) return unavailable();
+      const exited = raw.rootResult === "EXITED" && Number.isInteger(raw.rootCode) && (raw.rootCode as number) >= 0 && (raw.rootCode as number) <= 255 && raw.rootSignal === 0;
+      const signaled = raw.rootResult === "SIGNALED" && raw.rootCode === -1 && Number.isInteger(raw.rootSignal) && (raw.rootSignal as number) > 0 && (raw.rootSignal as number) <= 64;
+      if (!exited && !signaled) return unavailable();
+      if (raw.commandOk && (!exited || raw.rootCode !== 0)) return unavailable();
+      f.terminal = { kind: "COMMAND_CLOSED", ok: raw.commandOk as boolean };
+    }
+    finalize(f);
+  }
+  function attach(f: Facts, child: ChildProcess) {
+    const stream = (index: number): Readable | Writable => {
+      const value = child.stdio[index];
+      if (!(value instanceof Readable) && !(value instanceof Writable)) return unavailable();
+      return value;
+    };
+    const control = stream(0) as Writable, input = stream(10) as Writable;
+    f.control = control;
+    for (const [port, field] of [[control, "controlClosed"], [input, "inputClosed"]] as const) {
+      port.once("close", () => { f[field] = true; finalize(f); });
+      port.on("error", () => { retire(f, "PROCESSING_UNAVAILABLE"); });
+    }
+    const observe = (index: number, end: "statusEnd" | "diagnosticEnd" | "auditEnd" | "timeAuditEnd" | "sourceAuditEnd" | "metricEnd" | "outEnd" | "errEnd", onData: (chunk: Buffer) => void) => {
+      const port = stream(index) as Readable;
+      port.on("error", () => uncertain(f));
+      port.on("data", (chunk: unknown) => {
+        try { if (!Buffer.isBuffer(chunk)) return unavailable(); onData(chunk); }
+        catch { uncertain(f); }
+      });
+      port.once("end", () => {
+        f[end] = true;
+        if (end === "auditEnd") {
+          f.auditValid = f.auditBytes === nativePin.bytes && f.auditHash.digest("hex") === nativePin.sha256;
+        } else if (end === "timeAuditEnd") {
+          f.timeAuditValid = f.timeAuditBytes === NATIVE_TIME.bytes && f.timeAuditHash.digest("hex") === NATIVE_TIME.sha256;
+        } else if (end === "sourceAuditEnd") {
+          f.sourceAuditValid = f.sourceAuditBytes === source.length && f.sourceAuditHash.digest("hex") === sourceHash;
+        }
+        if (end === "auditEnd" || end === "timeAuditEnd" || end === "sourceAuditEnd") void commandGate(f);
+        finalize(f);
+      });
+    };
+    observe(1, "statusEnd", chunk => {
+      f.statusBytes += chunk.length;
+      if (f.statusBytes > 4096 || [...chunk].some(byte => byte > 0x7f)) return unavailable();
+      f.partial += chunk.toString("ascii");
+      let at: number;
+      while ((at = f.partial.indexOf("\n")) >= 0) {
+        const line = f.partial.slice(0, at); f.partial = f.partial.slice(at + 1);
+        if (line.length > 511) return unavailable();
+        status(f, JSON.parse(line));
+      }
+      if (f.partial.length > 511) return unavailable();
+    });
+    observe(2, "diagnosticEnd", chunk => { f.diagnosticBytes += chunk.length; if (f.diagnosticBytes > 1024) return unavailable(); });
+    observe(4, "auditEnd", chunk => { f.auditBytes += chunk.length; if (f.auditBytes > nativePin.bytes) return unavailable(); f.auditHash.update(chunk); });
+    observe(9, "timeAuditEnd", chunk => { f.timeAuditBytes += chunk.length; if (f.timeAuditBytes > NATIVE_TIME.bytes) return unavailable(); f.timeAuditHash.update(chunk); });
+    observe(11, "sourceAuditEnd", chunk => { f.sourceAuditBytes += chunk.length; if (f.sourceAuditBytes > source.length) return unavailable(); f.sourceAuditHash.update(chunk); });
+    observe(12, "metricEnd", chunk => { if (f.metric.length + chunk.length > 128) return unavailable(); f.metric = Buffer.concat([f.metric, chunk]); });
+    observe(5, "outEnd", chunk => { if (f.stdout.length + chunk.length > 131072) return unavailable(); f.stdout = Buffer.concat([f.stdout, chunk]); });
+    observe(6, "errEnd", chunk => { if (f.stderr.length + chunk.length > 131072) return unavailable(); f.stderr = Buffer.concat([f.stderr, chunk]); });
+    child.once("error", () => uncertain(f));
+    child.once("close", (code, signal) => {
+      f.childClosed = true;
+      if (code !== 0 || signal !== null || !f.terminal) uncertain(f);
+      else finalize(f);
+    });
+  }
+  async function ownedSource(f: Facts, file: string, maximum: number, expected?: { bytes: number; sha256: string }, retainBytes = false): Promise<Buffer> {
+    live(f);
+    const handle = await openOriginalFile(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    f.sourceFiles.add(handle);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
+      const hash = createHash("sha256"), buffer = Buffer.alloc(65536), chunks: Buffer[] = [];
+      let size = 0;
+      for (;;) {
+        live(f);
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
+        if (!bytesRead) break;
+        size += bytesRead;
+        if (size > maximum) return unavailable();
+        hash.update(buffer.subarray(0, bytesRead));
+        if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+      }
+      if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
+      return expected && !retainBytes ? Buffer.alloc(0) : Buffer.concat(chunks);
+    } finally {
+      await closeOriginal(f, handle); // Retain the exact uncertain handle and original promise.
+    }
+  }
+  async function retainedImage(f: Facts, file: string, pin: { bytes: number; sha256: string }): Promise<FileHandle> {
+    live(f);
+    const handle = await openOriginalFile(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    f.sourceFiles.add(handle);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size !== pin.bytes) return unavailable();
+    const digest = createHash("sha256"), buffer = Buffer.alloc(65536);
+    let at = 0;
+    while (at < pin.bytes) {
+      live(f);
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, pin.bytes - at), at);
+      if (!bytesRead) return unavailable(); digest.update(buffer.subarray(0, bytesRead)); at += bytesRead;
+    }
+    live(f);
+    if ((await handle.read(buffer, 0, 1, at)).bytesRead !== 0 || digest.digest("hex") !== pin.sha256) return unavailable();
+    return handle;
+  }
+  function closeOriginal(f: Facts, handle: FileHandle): Promise<void> {
+    let original = f.imageClosures.get(handle);
+    if (!original) {
+      original = handle.close().then(() => { f.sourceFiles.delete(handle); }, () => { uncertain(f); throw error(); });
+      f.imageClosures.set(handle, original);
+    }
+    return original;
+  }
+  async function closeImages(f: Facts) { for (const handle of f.sourceFiles) await closeOriginal(f, handle); }
+  async function execute(f: Facts) {
+    try {
+      live(f);
+      const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
+      assertMinimalNativeHost(process.platform, process.arch, glibc); assertNativeTimeHost(process.platform, process.arch, glibc);
+      let nativeImage!: FileHandle, timeImage!: FileHandle;
+      f.preflightPending = true;
+      try {
+        const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
+        assertMinimalNativeManifest(manifest, process.platform, process.arch);
+        for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+        assertNativeTimeManifest(JSON.parse((await ownedSource(f, join(processors, "time-manifest.json"), 16384)).toString("utf8")));
+        for (const pin of NATIVE_TIME_DISTRIBUTION) await ownedSource(f, join(processors, "source", "time", pin.file), pin.bytes, pin);
+        nativeImage = await retainedImage(f, join(processors, "bin", tool), nativePin);
+        timeImage = await retainedImage(f, join(processors, "bin", "time"), NATIVE_TIME);
+      } finally { f.preflightPending = false; }
+      f.preflightPending = true;
+      try {
+        f.brokerHandle = await openOriginalFile(broker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const info = await f.brokerHandle.stat();
+        if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || info.mode & 0o222) return unavailable();
+        const code = Buffer.alloc(info.size + 1); let size = 0;
+        for (;;) {
+          live(f);
+          const { bytesRead } = await f.brokerHandle.read(code, size, code.length - size, size);
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > info.size) return unavailable();
+        }
+        if (size !== info.size || sha(code.subarray(0, size)) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      } finally { f.preflightPending = false; }
+      live(f);
+      f.state = "BROKER_GATE"; f.gatePending = true;
+      const pending = f.admitBroker();
+      if (!(pending instanceof Promise)) return unavailable();
+      let value: unknown;
+      try { value = await pending; } finally { f.gatePending = false; }
+      const limit = checkLimit(value, f);
+      live(f);
+      if (performance.now() >= limit) return unavailable();
+      f.spawnIntent = true;
+      const child: ChildProcess = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", nativeImage.fd, "pipe", "pipe", "pipe", f.brokerHandle.fd, timeImage.fd, "pipe", "pipe", "pipe", "pipe"] });
+      f.child = child; f.state = "BROKER_STARTED";
+      attach(f, child);
+      const closing = Promise.all([closeBroker(f), closeImages(f)]);
+      live(f);
+      ((child.stdio as readonly unknown[])[10] as Writable).end(source);
+      await closing;
+      finalize(f);
+    } catch (e) {
+      f.gatePending = false;
+      reject(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
+      f.sealed = true;
+      endControl(f);
+      try { await Promise.all([closeBroker(f), closeImages(f)]); } catch { uncertain(f); return; }
+      if (!f.spawnIntent && !f.child) known(f, "NO_BROKER_DISPATCH");
+      else if (!f.child) uncertain(f);
+    }
+  }
+  const observer: NativeSourceObserver = {
+    prepare(options) {
+      const raw = own(options, ["signal", "deadline", "admitBroker", "admitCommand"]), now = performance.now();
+      if (!(raw.signal instanceof AbortSignal) || raw.signal.aborted || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline) || raw.deadline <= now ||
+          typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
+      const f: Facts = {
+        state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000),
+        admitBroker: raw.admitBroker as NativeSourcePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeSourcePreparation["admitCommand"],
+        closure: deferred<NativeSourceClosure>(), result: deferred<Readonly<NativeSourceResult>>(),
+        timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
+        used: false, sealed: false, rejected: false, gatePending: false, preflightPending: false, sourceFiles: new Set(), imageClosures: new Map(), brokerClosing: false, spawnIntent: false, commandGateStarted: false,
+        permitIntent: false, nativeStarted: false, childClosed: false, inputClosed: false, controlClosed: false,
+        statusEnd: false, diagnosticEnd: false, auditEnd: false, outEnd: false, errEnd: false,
+        partial: "", statusBytes: 0, diagnosticBytes: 0, auditBytes: 0, auditHash: createHash("sha256"), auditValid: false,
+        timeAuditEnd: false, sourceAuditEnd: false, metricEnd: false, timeAuditBytes: 0, sourceAuditBytes: 0,
+        timeAuditHash: createHash("sha256"), sourceAuditHash: createHash("sha256"), timeAuditValid: false, sourceAuditValid: false, metric: Buffer.alloc(0),
+        stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
+      };
+      f.abort = () => retire(f, "PROCESSING_CANCELLED");
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(f.deadline - performance.now())));
+      f.signal.addEventListener("abort", f.abort, { once: true });
+      const invocation = Object.freeze({}) as NativeSourceInvocation;
+      invocations.set(invocation, f);
+      return invocation;
+    },
+    run(invocation) {
+      const f = facts(invocation);
+      if (f.used || f.state !== "ISSUED" || f.sealed) return Promise.reject(error());
+      f.used = true;
+      void execute(f).catch(() => uncertain(f));
+      return f.result.promise;
+    },
+    retire(invocation) { retire(facts(invocation), "PROCESSING_CANCELLED"); },
+    observeOriginal(invocation) { return facts(invocation).closure.promise; },
+    inspectClosure(invocation, closure) {
+      const f = facts(invocation), receipt = closure && typeof closure === "object" ? receipts.get(closure) : undefined;
+      if (!receipt || receipt.facts !== f) return unavailable();
+      return receipt.kind;
+    },
+    hasUnsettled(invocation) { return facts(invocation).state !== "CLOSED"; },
+    state(invocation) { return facts(invocation).state; },
+  };
+  return Object.freeze(observer);
+}
