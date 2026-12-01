@@ -1,0 +1,157 @@
+"use strict";
+// Real compiled source port + original C child only. No injected quiet promise.
+const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
+const childProcess = require("node:child_process");
+const { spawn, spawnSync } = childProcess;
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin"]);
+const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
+const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
+const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+const moduleFile = path.resolve(__dirname, "../../dist/attachments/video-processing/native-time-observer.js");
+const timeFile = path.resolve(__dirname, "../../dist/attachments/video-processing/native-time.js");
+async function namespaceInit(args, supervisor = false) {
+  let done = false;
+  const finish = (ok, value) => { if (done) return; done = true; clearTimeout(watchdog); process.stdout.write(JSON.stringify(value) + "\n", () => process.exit(ok ? 0 : 1)); };
+  const watchdog = setTimeout(() => finish(false, { harnessError: "OWNED_NAMESPACE_TIMEOUT" }), 5000);
+  try {
+    const [root, hostNs, mode, brokerHash] = args;
+    const uid = supervisor ? 65534 : 0;
+    if (args.length !== 4 || process.platform !== "linux" || process.getuid() !== uid ||
+        (supervisor ? process.pid <= 1 || process.ppid !== 1 : process.pid !== 1) || !modes.includes(mode) ||
+        !/^pid:\[\d+\]$/.test(hostNs) || fs.readlinkSync("/proc/self/ns/pid") === hostNs ||
+        !/^[a-f0-9]{64}$/.test(brokerHash)) throw Error("NAMESPACE");
+    if (fs.realpathSync(root) !== root || path.dirname(root) !== fs.realpathSync(os.tmpdir()) || !path.basename(root).startsWith("phase30-time-parent-")) throw Error("ROOT");
+    const brokerDirectory = path.join(root, compileFlags[mode] ? mode : "base");
+    const executable = path.join(brokerDirectory, "native-time-broker");
+    if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
+    const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
+    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js"];
+    if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
+    for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
+    if (mode === "unprivileged" && !supervisor) {
+      const child = spawn(process.execPath, [path.join(root, "observer-harness.cjs"), "--observer-init", ...args], { cwd: root, env: environment, uid: 65534, gid: 65534, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "", diagnostic = "";
+      child.on("error", () => finish(false, { harnessError: "SUPERVISOR_SPAWN" }));
+      child.stdout.on("data", b => { output += b.toString("utf8"); if (output.length > 32768) finish(false, { harnessError: "SUPERVISOR_BOUND" }); });
+      child.stderr.on("data", b => { diagnostic += b.toString("utf8"); if (diagnostic.length > 1024) finish(false, { harnessError: "SUPERVISOR_STDERR" }); });
+      child.on("close", (code, signal) => { try { if (code !== 0 || signal !== null || diagnostic || output.trim().split("\n").length !== 1) throw Error("SUPERVISOR"); finish(true, JSON.parse(output)); } catch { let cause = diagnostic.match(/\b(?:MODULE_NOT_FOUND|EACCES|ENOENT|ERR_[A-Z_]+)\b/)?.[0]; try { const inner = JSON.parse(output); if (typeof inner.harnessError === "string" && /^[A-Z_]{1,80}$/.test(inner.harnessError)) cause = inner.harnessError; } catch {} finish(false, { harnessError: "SUPERVISOR_RESULT", childCode: code, childSignal: signal, cause: cause || "UNCLASSIFIED" }); } });
+      return;
+    }
+    const { createNativeTimeObserver } = require(path.join(root, "source", "native-time-observer.js"));
+    // Legacy synchronous native verification may not be called by this source port.
+    childProcess.spawnSync = () => { throw Error("FORBIDDEN_SYNC_NATIVE"); };
+    const observer = createNativeTimeObserver({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
+    const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : 800);
+    let brokerCalls = 0, commandCalls = 0, releaseGate;
+    const pending = new Promise(resolve => { releaseGate = resolve; });
+    const invocation = observer.prepare({
+      signal: abort.signal, deadline,
+      admitBroker: async () => { brokerCalls++; if (mode === "broker-denied") throw Error("DENIED"); return deadline; },
+      admitCommand: async () => { commandCalls++; if (mode === "command-denied") throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
+    });
+    const original = observer.observeOriginal(invocation);
+    let originalSettled = false;
+    void original.then(() => { originalSettled = true; });
+    const foreground = observer.run(invocation).then(value => ({ ok: true, version: value.version }), e => ({ ok: false, code: e.message }));
+    const until = async state => { const bound = performance.now() + 500; while (observer.state(invocation) !== state) { if (performance.now() >= bound) throw Error("STATE_" + state); await new Promise(resolve => setTimeout(resolve, 1)); } };
+    let retainedPendingGate = false, retainedAfterForeground = false;
+    if (mode === "pending-gate-abort") {
+      await until("COMMAND_GATE"); abort.abort();
+      const result = await foreground;
+      await new Promise(resolve => setTimeout(resolve, 30));
+      retainedPendingGate = !originalSettled && observer.hasUnsettled(invocation);
+      releaseGate(deadline);
+      const closure = await original;
+      return finish(true, { result, kind: observer.inspectClosure(invocation, closure), retainedPendingGate, brokerCalls, commandCalls, unsettled: observer.hasUnsettled(invocation) });
+    }
+    if (mode === "native-abort") { await until("COMMAND_STARTED"); abort.abort(); }
+    const result = await foreground;
+    if (mode === "unknown-original") {
+      await new Promise(resolve => setTimeout(resolve, 30));
+      if (originalSettled || !observer.hasUnsettled(invocation) || observer.state(invocation) !== "UNKNOWN") throw Error("UNKNOWN_RELEASED");
+      return finish(true, { result, retainedOriginal: true, namespaceTeardown: true, brokerCalls, commandCalls });
+    }
+    if (mode === "late-original") retainedAfterForeground = !originalSettled && observer.hasUnsettled(invocation);
+    const closure = await original;
+    finish(true, { result, kind: observer.inspectClosure(invocation, closure), retainedAfterForeground, brokerCalls, commandCalls, unsettled: observer.hasUnsettled(invocation), uid: process.getuid(), parentPid: process.pid });
+  } catch (e) {
+    finish(false, { harnessError: typeof e?.message === "string" && /^STATE_[A-Z_]+$/.test(e.message) ? e.message : "ORIGINAL_PARENT_OBSERVER" });
+  }
+}
+if (process.argv[2] === "--namespace-init" || process.argv[2] === "--observer-init") namespaceInit(process.argv.slice(3), process.argv[2] === "--observer-init");
+else {
+  const { test, before, after } = require("node:test"), assert = require("node:assert/strict");
+  let root, hostNs, binaries;
+  before(() => {
+    assert.equal(process.platform, "linux", "NOT_RUN_LINUX: actual original observer tests require Linux");
+    assert.equal(process.getuid(), 0, "Whole owned namespace harness must be root");
+    assert.ok(process.env.PHASE30_PROCESSOR_DIR, "Authenticated processor directory required");
+    assert.ok(fs.existsSync(moduleFile), "Build actual source port before kernel tests");
+    const policy = require(timeFile), source = fs.realpathSync(process.env.PHASE30_PROCESSOR_DIR);
+    policy.verifyNativeTimeFiles(source);
+    hostNs = fs.readlinkSync("/proc/self/ns/pid");
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
+    fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
+    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js") };
+    const receipt = {};
+    for (const [relative, original] of Object.entries(staged)) {
+      const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
+      fs.writeFileSync(path.join(root, relative), bytes, { flag: "wx", mode: 0o444 });
+    }
+    fs.writeFileSync(path.join(root, "source-receipt.json"), JSON.stringify(receipt), { flag: "wx", mode: 0o444 });
+    const processors = path.join(root, "processors");
+    fs.mkdirSync(path.join(processors, "bin"), { recursive: true, mode: 0o755 });
+    fs.mkdirSync(path.join(processors, "source", "time"), { recursive: true, mode: 0o755 });
+    for (const relative of ["time-manifest.json", "bin/time", ...policy.NATIVE_TIME_DISTRIBUTION.map(p => "source/time/" + p.file)]) {
+      const destination = path.join(processors, relative);
+      fs.copyFileSync(path.join(source, relative), destination);
+      fs.chmodSync(destination, relative === "bin/time" ? 0o555 : 0o444);
+    }
+    binaries = {};
+    for (const mode of ["base", ...Object.keys(compileFlags)]) {
+      const directory = path.join(root, mode); fs.mkdirSync(directory, { mode: 0o755 });
+      const executable = path.join(directory, "native-time-broker");
+      const flags = ["-std=c11", "-D_FORTIFY_SOURCE=2", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic"];
+      if (compileFlags[mode]) flags.push("-D" + compileFlags[mode]);
+      flags.push(path.join(__dirname, "native-time-probe.c"), "-o", executable);
+      const built = spawnSync("cc", flags, { env: environment, shell: false, encoding: "utf8", timeout: 10000, maxBuffer: 16384, killSignal: "SIGKILL" });
+      assert.equal(built.error, undefined); assert.equal(built.status, 0, built.stderr);
+      fs.chmodSync(executable, 0o555);
+      binaries[mode] = hash(fs.readFileSync(executable));
+    }
+  });
+  after(() => {
+    if (!root) return;
+    assert.equal(path.dirname(root), fs.realpathSync(os.tmpdir())); assert.ok(path.basename(root).startsWith("phase30-time-parent-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  function run(mode) {
+    const digest = binaries[compileFlags[mode] ? mode : "base"];
+    const result = spawnSync("unshare", ["--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", "--", process.execPath, __filename, "--namespace-init", root, hostNs, mode, digest], { env: environment, shell: false, encoding: "utf8", timeout: 9000, maxBuffer: 32768, killSignal: "SIGKILL" });
+    assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stdout + " " + result.stderr); assert.equal(result.stderr, "");
+    assert.equal(result.stdout.trim().split("\n").length, 1); return JSON.parse(result.stdout);
+  }
+  for (const mode of ["success", "unprivileged"]) test("actual compiled parent source observes pinned native success: " + mode, () => {
+    const r = run(mode); assert.equal(r.result.ok, true); assert.match(r.result.version, /^time \(GNU Time\)/);
+    assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.brokerCalls, 1); assert.equal(r.commandCalls, 1); assert.equal(r.unsettled, false);
+    if (mode === "unprivileged") { assert.equal(r.uid, 65534); assert.ok(r.parentPid > 1); }
+  });
+  for (const mode of ["broker-denied", "command-denied", "wrong-broker-pin"]) test("actual parent rejects without native dispatch: " + mode, () => {
+    const r = run(mode); assert.equal(r.result.ok, false); assert.equal(r.unsettled, false);
+    assert.equal(r.kind, mode === "command-denied" ? "NO_COMMAND_FORK" : "NO_BROKER_DISPATCH");
+    assert.equal(r.commandCalls, mode === "command-denied" ? 1 : 0);
+    assert.equal(r.brokerCalls, mode === "wrong-broker-pin" ? 0 : 1);
+  });
+  test("actual pending original admission remains owned after broker closes", () => {
+    const r = run("pending-gate-abort"); assert.equal(r.result.ok, false); assert.equal(r.result.code, "PROCESSING_CANCELLED");
+    assert.equal(r.retainedPendingGate, true); assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.unsettled, false);
+  });
+  for (const mode of ["native-abort", "native-deadline", "late-original"]) test("actual foreground rejection cannot upgrade on late original closure: " + mode, () => {
+    const r = run(mode); assert.equal(r.result.ok, false); assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.unsettled, false);
+    if (mode === "native-abort") assert.equal(r.result.code, "PROCESSING_CANCELLED");
+    if (mode === "late-original") { assert.equal(r.result.code, "PROCESSING_TIMEOUT"); assert.equal(r.retainedAfterForeground, true); }
+  });
+  test("actual UNKNOWN retains the original observer and never publishes quiet", () => {
+    const r = run("unknown-original"); assert.equal(r.result.ok, false); assert.equal(r.retainedOriginal, true); assert.equal(r.namespaceTeardown, true);
+  });
+}

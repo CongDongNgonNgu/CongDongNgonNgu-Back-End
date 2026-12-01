@@ -1,0 +1,385 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { isAbsolute, join, resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { NATIVE_TIME, assertNativeTimeHost, verifyNativeTimeFiles } from "./native-time";
+
+declare const invocationBrand: unique symbol;
+declare const closureBrand: unique symbol;
+export interface NativeTimeInvocation { readonly [invocationBrand]: true }
+export interface NativeTimeClosure { readonly [closureBrand]: true }
+export type NativeTimeClosureKind = "NO_BROKER_DISPATCH" | "NO_COMMAND_FORK" | "COMMAND_CLOSED";
+export type NativeTimeState = "ISSUED" | "BROKER_GATE" | "BROKER_STARTED" | "COMMAND_GATE" | "COMMAND_STARTED" | "UNKNOWN" | "CLOSED";
+export interface NativeTimeObserverConfiguration {
+  readonly processorsDirectory: string;
+  readonly brokerDirectory: string;
+  /** Trusted reviewed startup artifact pin, never a request/worker declaration. */
+  readonly brokerSha256: string;
+}
+export interface NativeTimePreparation {
+  readonly signal: AbortSignal;
+  readonly deadline: number;
+  readonly admitBroker: () => Promise<number>;
+  readonly admitCommand: () => Promise<number>;
+}
+export interface NativeTimeObserver {
+  prepare(options: NativeTimePreparation): NativeTimeInvocation;
+  run(invocation: NativeTimeInvocation): Promise<Readonly<{ version: string }>>;
+  retire(invocation: NativeTimeInvocation): void;
+  observeOriginal(invocation: NativeTimeInvocation): Promise<NativeTimeClosure>;
+  inspectClosure(invocation: NativeTimeInvocation, closure: NativeTimeClosure): NativeTimeClosureKind;
+  hasUnsettled(invocation: NativeTimeInvocation): boolean;
+  state(invocation: NativeTimeInvocation): NativeTimeState;
+}
+type Failure = "PROCESSING_UNAVAILABLE" | "PROCESSING_CANCELLED" | "PROCESSING_TIMEOUT" | "PROCESSING_INVALID";
+const error = (code: Failure = "PROCESSING_UNAVAILABLE") => new Error(code);
+const unavailable = (): never => { throw error(); };
+function own(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Reflect.ownKeys(value).length !== keys.length) return unavailable();
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (!d || !d.enumerable || !("value" in d)) return unavailable();
+    out[key] = d.value;
+  }
+  return out;
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (reason: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  // An unused prepared invocation must not create an unhandled rejection.
+  void promise.catch(() => {});
+  return { promise, resolve, reject };
+}
+interface Challenge { nonce: string; clockUs: number; guardUs: number }
+interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
+interface Facts {
+  state: NativeTimeState;
+  signal: AbortSignal;
+  deadline: number;
+  admitBroker: () => Promise<number>;
+  admitCommand: () => Promise<number>;
+  closure: ReturnType<typeof deferred<NativeTimeClosure>>;
+  result: ReturnType<typeof deferred<Readonly<{ version: string }>>>;
+  timer: ReturnType<typeof setTimeout>;
+  abort: () => void;
+  used: boolean;
+  sealed: boolean;
+  rejected: boolean;
+  gatePending: boolean;
+  spawnIntent: boolean;
+  brokerFd?: number;
+  child?: ChildProcess;
+  control?: Writable;
+  challenge?: Challenge;
+  commandGateStarted: boolean;
+  permitIntent: boolean;
+  nativeStarted: boolean;
+  nativeLimit?: number;
+  terminal?: Terminal;
+  childClosed: boolean;
+  inputClosed: boolean;
+  controlClosed: boolean;
+  statusEnd: boolean;
+  diagnosticEnd: boolean;
+  auditEnd: boolean;
+  outEnd: boolean;
+  errEnd: boolean;
+  partial: string;
+  statusBytes: number;
+  diagnosticBytes: number;
+  auditBytes: number;
+  auditHash: ReturnType<typeof createHash>;
+  auditValid: boolean;
+  stdout: Buffer;
+  stderr: Buffer;
+}
+const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const environment = Object.freeze({ LANG: "C", LC_ALL: "C" });
+
+/** Trusted internal source port. No constructor I/O or ordinary-runtime activation. */
+export function createNativeTimeObserver(configuration: NativeTimeObserverConfiguration): NativeTimeObserver {
+  const config = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256"]);
+  if (typeof config.processorsDirectory !== "string" || typeof config.brokerDirectory !== "string" ||
+      !isAbsolute(config.processorsDirectory) || !isAbsolute(config.brokerDirectory) ||
+      resolve(config.processorsDirectory) !== config.processorsDirectory || resolve(config.brokerDirectory) !== config.brokerDirectory ||
+      typeof config.brokerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.brokerSha256)) return unavailable();
+  const processors = config.processorsDirectory, broker = join(config.brokerDirectory, "native-time-broker"), brokerHash = config.brokerSha256;
+  const invocations = new WeakMap<object, Facts>();
+  const receipts = new WeakMap<object, { facts: Facts; kind: NativeTimeClosureKind }>();
+  const facts = (invocation: NativeTimeInvocation) => {
+    const f = invocation && typeof invocation === "object" ? invocations.get(invocation) : undefined;
+    return f ?? unavailable();
+  };
+  function reject(f: Facts, code: Failure) {
+    if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
+  }
+  function closeFd(f: Facts): boolean {
+    if (f.brokerFd === undefined) return true;
+    const fd = f.brokerFd;
+    f.brokerFd = undefined;
+    try { closeSync(fd); return true; } catch { return false; }
+  }
+  function known(f: Facts, kind: NativeTimeClosureKind) {
+    if (f.state === "CLOSED") return true;
+    if (f.state === "UNKNOWN") return false;
+    if (!closeFd(f)) { uncertain(f); return false; }
+    const receipt = Object.freeze({}) as NativeTimeClosure;
+    receipts.set(receipt, { facts: f, kind });
+    f.state = "CLOSED";
+    clearTimeout(f.timer);
+    f.signal.removeEventListener("abort", f.abort);
+    f.closure.resolve(receipt);
+    return true;
+  }
+  function endControl(f: Facts) {
+    if (f.control && !f.control.destroyed && !f.control.writableEnded) {
+      try { f.control.end(); } catch { f.state = "UNKNOWN"; f.sealed = true; reject(f, "PROCESSING_UNAVAILABLE"); }
+    }
+  }
+  function uncertain(f: Facts) {
+    if (f.state === "CLOSED") return;
+    f.state = "UNKNOWN";
+    f.sealed = true;
+    reject(f, "PROCESSING_UNAVAILABLE");
+    // Original streams/child remain attached. No killing the last observer.
+    endControl(f);
+  }
+  function retire(f: Facts, code: Failure) {
+    if (f.state === "CLOSED") return;
+    f.sealed = true;
+    reject(f, code);
+    endControl(f);
+    if (!f.spawnIntent && !f.child && !f.gatePending) known(f, "NO_BROKER_DISPATCH");
+  }
+  function live(f: Facts) {
+    if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
+    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+  }
+  function checkLimit(value: unknown, f: Facts): number {
+    live(f);
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    return value;
+  }
+  function finalize(f: Facts) {
+    if (f.state === "UNKNOWN" || f.state === "CLOSED" || !f.childClosed || !f.terminal ||
+        f.gatePending || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
+    if (f.partial || f.diagnosticBytes || (!f.auditValid && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
+    const terminal = f.terminal;
+    const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
+      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
+      f.stdout.toString("utf8").startsWith("time (GNU Time)") && f.stderr.length === 0;
+    if (!known(f, terminal.kind)) return;
+    if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version: f.stdout.toString("utf8") }));
+    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+  }
+  async function commandGate(f: Facts) {
+    if (!f.challenge || !f.auditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
+    if (!f.auditValid) { retire(f, "PROCESSING_INVALID"); return; }
+    f.commandGateStarted = true;
+    try {
+      live(f);
+      f.state = "COMMAND_GATE";
+      f.gatePending = true;
+      const pending = f.admitCommand();
+      if (!(pending instanceof Promise)) return unavailable();
+      let value: unknown;
+      try { value = await pending; } finally { f.gatePending = false; finalize(f); }
+      const limit = checkLimit(value, f);
+      const c = f.challenge, now = performance.now();
+      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - now) * 1000 - 2000));
+      if (!Number.isSafeInteger(mapped) || mapped <= 0 || now >= limit) return unavailable();
+      live(f);
+      if (performance.now() >= limit || !f.control || f.control.destroyed || f.control.writableEnded) return unavailable();
+      f.nativeLimit = limit;
+      f.permitIntent = true; // Submission uncertainty precedes the actual original write.
+      f.control.write("PERMIT TIME_VERSION 0 " + c.nonce + " " + mapped + "\n");
+      live(f);
+      if (performance.now() >= limit) throw error("PROCESSING_TIMEOUT");
+    } catch (e) {
+      f.gatePending = false;
+      retire(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
+    }
+  }
+  function status(f: Facts, value: unknown) {
+    if (!value || typeof value !== "object") return unavailable();
+    const type = Object.getOwnPropertyDescriptor(value, "status")?.value;
+    const keys = type === "CHALLENGE" ? ["clockUs", "guardUs", "uid", "gid", "parentPid"] :
+      type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
+      type === "COMMAND_CLOSED" ? ["commandOk", "rootCode", "rootSignal", "rootResult", "stdoutEof", "stderrEof", "records"] :
+      type === "UNKNOWN" ? ["reason", "forked"] : undefined;
+    if (!keys) return unavailable();
+    const raw = own(value, ["kind", "sequence", "nonce", "status", ...keys]);
+    if (raw.kind !== "TIME_VERSION" || raw.sequence !== 0 || typeof raw.nonce !== "string" || !/^[a-f0-9]{64}$/.test(raw.nonce) || f.terminal) return unavailable();
+    if (type === "CHALLENGE") {
+      if (f.challenge || !Number.isSafeInteger(raw.clockUs) || !Number.isSafeInteger(raw.guardUs) ||
+          (raw.clockUs as number) <= 0 || (raw.guardUs as number) <= (raw.clockUs as number) ||
+          raw.uid !== process.getuid?.() || raw.gid !== process.getgid?.() || raw.parentPid !== process.pid) return unavailable();
+      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number };
+      void commandGate(f);
+      return;
+    }
+    if (f.challenge && raw.nonce !== f.challenge.nonce) return unavailable();
+    if (type === "UNKNOWN") { uncertain(f); return; }
+    if (!f.challenge) return unavailable();
+    if (type === "STARTED") {
+      if (!f.permitIntent || f.nativeStarted) return unavailable();
+      f.nativeStarted = true;
+      if (f.state !== "UNKNOWN") f.state = "COMMAND_STARTED";
+      if (f.sealed) endControl(f);
+      return;
+    }
+    if (type === "NO_COMMAND_FORK") {
+      if (f.nativeStarted || raw.forked !== false) return unavailable();
+      f.terminal = { kind: "NO_COMMAND_FORK", ok: false };
+    } else {
+      if (!f.nativeStarted || raw.stdoutEof !== true || raw.stderrEof !== true ||
+          typeof raw.commandOk !== "boolean" || !Number.isSafeInteger(raw.records) || (raw.records as number) < 1 || (raw.records as number) > 32) return unavailable();
+      const exited = raw.rootResult === "EXITED" && Number.isInteger(raw.rootCode) && (raw.rootCode as number) >= 0 && (raw.rootCode as number) <= 255 && raw.rootSignal === 0;
+      const signaled = raw.rootResult === "SIGNALED" && raw.rootCode === -1 && Number.isInteger(raw.rootSignal) && (raw.rootSignal as number) > 0 && (raw.rootSignal as number) <= 64;
+      if (!exited && !signaled) return unavailable();
+      if (raw.commandOk && (!exited || raw.rootCode !== 0)) return unavailable();
+      f.terminal = { kind: "COMMAND_CLOSED", ok: raw.commandOk as boolean };
+    }
+    finalize(f);
+  }
+  function attach(f: Facts, child: ChildProcess) {
+    const stream = (index: number): Readable | Writable => {
+      const value = child.stdio[index];
+      if (!(value instanceof Readable) && !(value instanceof Writable)) return unavailable();
+      return value;
+    };
+    const control = stream(0) as Writable, input = stream(3) as Writable;
+    f.control = control;
+    for (const [port, field] of [[control, "controlClosed"], [input, "inputClosed"]] as const) {
+      port.once("close", () => { f[field] = true; finalize(f); });
+      port.on("error", () => { retire(f, "PROCESSING_UNAVAILABLE"); });
+    }
+    const observe = (index: number, end: "statusEnd" | "diagnosticEnd" | "auditEnd" | "outEnd" | "errEnd", onData: (chunk: Buffer) => void) => {
+      const port = stream(index) as Readable;
+      port.on("error", () => uncertain(f));
+      port.on("data", (chunk: unknown) => {
+        try { if (!Buffer.isBuffer(chunk)) return unavailable(); onData(chunk); }
+        catch { uncertain(f); }
+      });
+      port.once("end", () => {
+        f[end] = true;
+        if (end === "auditEnd") {
+          f.auditValid = f.auditBytes === NATIVE_TIME.bytes && f.auditHash.digest("hex") === NATIVE_TIME.sha256;
+          void commandGate(f);
+        }
+        finalize(f);
+      });
+    };
+    observe(1, "statusEnd", chunk => {
+      f.statusBytes += chunk.length;
+      if (f.statusBytes > 4096 || [...chunk].some(byte => byte > 0x7f)) return unavailable();
+      f.partial += chunk.toString("ascii");
+      let at: number;
+      while ((at = f.partial.indexOf("\n")) >= 0) {
+        const line = f.partial.slice(0, at); f.partial = f.partial.slice(at + 1);
+        if (line.length > 511) return unavailable();
+        status(f, JSON.parse(line));
+      }
+      if (f.partial.length > 511) return unavailable();
+    });
+    observe(2, "diagnosticEnd", chunk => { f.diagnosticBytes += chunk.length; if (f.diagnosticBytes > 1024) return unavailable(); });
+    observe(4, "auditEnd", chunk => { f.auditBytes += chunk.length; if (f.auditBytes > NATIVE_TIME.bytes) return unavailable(); f.auditHash.update(chunk); });
+    observe(5, "outEnd", chunk => { if (f.stdout.length + chunk.length > 8192) return unavailable(); f.stdout = Buffer.concat([f.stdout, chunk]); });
+    observe(6, "errEnd", chunk => { if (f.stderr.length + chunk.length > 8192) return unavailable(); f.stderr = Buffer.concat([f.stderr, chunk]); });
+    child.once("error", () => uncertain(f));
+    child.once("close", (code, signal) => {
+      f.childClosed = true;
+      if (code !== 0 || signal !== null || !f.terminal) uncertain(f);
+      else finalize(f);
+    });
+  }
+  function boundedFile(fd: number, bytes: number): Buffer {
+    const buffer = Buffer.alloc(bytes + 1);
+    const size = readSync(fd, buffer, 0, buffer.length, 0);
+    if (size !== bytes) return unavailable();
+    return buffer.subarray(0, bytes);
+  }
+  async function execute(f: Facts) {
+    try {
+      live(f);
+      const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
+      assertNativeTimeHost(process.platform, process.arch, glibc);
+      const time = verifyNativeTimeFiles(processors);
+      const sourceFd = openSync(time, constants.O_RDONLY | constants.O_NOFOLLOW);
+      let bytes: Buffer;
+      try { bytes = boundedFile(sourceFd, NATIVE_TIME.bytes); } finally { closeSync(sourceFd); }
+      if (sha(bytes) !== NATIVE_TIME.sha256) return unavailable();
+      f.brokerFd = openSync(broker, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const info = fstatSync(f.brokerFd);
+      if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || (info.mode & 0o222)) return unavailable();
+      const code = boundedFile(f.brokerFd, info.size);
+      if (sha(code) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      live(f);
+      f.state = "BROKER_GATE"; f.gatePending = true;
+      const pending = f.admitBroker();
+      if (!(pending instanceof Promise)) return unavailable();
+      let value: unknown;
+      try { value = await pending; } finally { f.gatePending = false; }
+      const limit = checkLimit(value, f);
+      live(f);
+      if (performance.now() >= limit) return unavailable();
+      f.spawnIntent = true;
+      const child = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", f.brokerFd] });
+      f.child = child; f.state = "BROKER_STARTED";
+      attach(f, child);
+      if (!closeFd(f)) uncertain(f);
+      live(f);
+      (child.stdio[3] as Writable).end(bytes);
+    } catch (e) {
+      f.gatePending = false;
+      reject(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
+      f.sealed = true;
+      endControl(f);
+      if (!f.spawnIntent && !f.child) known(f, "NO_BROKER_DISPATCH");
+      else if (!f.child) uncertain(f);
+    }
+  }
+  const observer: NativeTimeObserver = {
+    prepare(options) {
+      const raw = own(options, ["signal", "deadline", "admitBroker", "admitCommand"]), now = performance.now();
+      if (!(raw.signal instanceof AbortSignal) || raw.signal.aborted || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline) || raw.deadline <= now ||
+          typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
+      const f: Facts = {
+        state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
+        admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
+        closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
+        timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
+        used: false, sealed: false, rejected: false, gatePending: false, spawnIntent: false, commandGateStarted: false,
+        permitIntent: false, nativeStarted: false, childClosed: false, inputClosed: false, controlClosed: false,
+        statusEnd: false, diagnosticEnd: false, auditEnd: false, outEnd: false, errEnd: false,
+        partial: "", statusBytes: 0, diagnosticBytes: 0, auditBytes: 0, auditHash: createHash("sha256"), auditValid: false,
+        stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
+      };
+      f.abort = () => retire(f, "PROCESSING_CANCELLED");
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(f.deadline - performance.now())));
+      f.signal.addEventListener("abort", f.abort, { once: true });
+      const invocation = Object.freeze({}) as NativeTimeInvocation;
+      invocations.set(invocation, f);
+      return invocation;
+    },
+    run(invocation) {
+      const f = facts(invocation);
+      if (f.used || f.state !== "ISSUED" || f.sealed) return Promise.reject(error());
+      f.used = true;
+      void execute(f).catch(() => uncertain(f));
+      return f.result.promise;
+    },
+    retire(invocation) { retire(facts(invocation), "PROCESSING_CANCELLED"); },
+    observeOriginal(invocation) { return facts(invocation).closure.promise; },
+    inspectClosure(invocation, closure) {
+      const f = facts(invocation), receipt = closure && typeof closure === "object" ? receipts.get(closure) : undefined;
+      if (!receipt || receipt.facts !== f) return unavailable();
+      return receipt.kind;
+    },
+    hasUnsettled(invocation) { return facts(invocation).state !== "CLOSED"; },
+    state(invocation) { return facts(invocation).state; },
+  };
+  return Object.freeze(observer);
+}
