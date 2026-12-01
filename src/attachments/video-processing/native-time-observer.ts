@@ -74,7 +74,9 @@ interface Facts {
   preflightPending: boolean;
   sourceFiles: Set<FileHandle>;
   spawnIntent: boolean;
-  brokerFd?: number;
+  brokerHandle?: FileHandle;
+  brokerClose?: Promise<void>;
+  brokerClosing: boolean;
   child?: ChildProcess;
   control?: Writable;
   challenge?: Challenge;
@@ -130,16 +132,21 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
   function reject(f: Facts, code: Failure) {
     if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
   }
-  function closeFd(f: Facts): boolean {
-    if (f.brokerFd === undefined) return true;
-    const fd = f.brokerFd;
-    f.brokerFd = undefined;
-    try { closeSync(fd); return true; } catch { return false; }
+  function closeBroker(f: Facts): Promise<void> {
+    if (f.brokerClose) return f.brokerClose;
+    const handle = f.brokerHandle;
+    if (!handle) return Promise.resolve();
+    f.brokerClosing = true;
+    f.brokerClose = handle.close().then(() => {
+      f.brokerHandle = undefined; f.brokerClosing = false;
+      finalize(f);
+    }, () => { f.brokerClosing = false; uncertain(f); throw error(); });
+    return f.brokerClose;
   }
   function known(f: Facts, kind: NativeTimeClosureKind) {
     if (f.state === "CLOSED") return true;
     if (f.state === "UNKNOWN") return false;
-    if (!closeFd(f)) { uncertain(f); return false; }
+    if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
     const receipt = Object.freeze({}) as NativeTimeClosure;
     receipts.set(receipt, { facts: f, kind });
     f.state = "CLOSED";
@@ -166,7 +173,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     f.sealed = true;
     reject(f, code);
     endControl(f);
-    if (!f.spawnIntent && !f.child && !f.gatePending && !f.preflightPending && f.sourceFiles.size === 0) known(f, "NO_BROKER_DISPATCH");
+    if (!f.spawnIntent && !f.child && !f.gatePending && !f.preflightPending && f.sourceFiles.size === 0 && !f.brokerHandle && !f.brokerClosing) known(f, "NO_BROKER_DISPATCH");
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
@@ -179,7 +186,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
   }
   function finalize(f: Facts) {
     if (f.state === "UNKNOWN" || f.state === "CLOSED" || !f.childClosed || !f.terminal ||
-        f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
+        f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || f.brokerHandle || f.brokerClosing || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
     if (f.partial || f.diagnosticBytes || (!f.auditValid && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
@@ -316,7 +323,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (size !== bytes) return unavailable();
     return buffer.subarray(0, bytes);
   }
-  async function ownedSource(f: Facts, file: string, maximum: number, expected?: { bytes: number; sha256: string }): Promise<Buffer> {
+  async function ownedSource(f: Facts, file: string, maximum: number, expected?: { bytes: number; sha256: string }, retainBytes = false): Promise<Buffer> {
     live(f);
     const handle = await openOriginalFile(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     f.sourceFiles.add(handle);
@@ -332,10 +339,10 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         size += bytesRead;
         if (size > maximum) return unavailable();
         hash.update(buffer.subarray(0, bytesRead));
-        if (!expected) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+        if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
       }
       if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
-      return expected ? Buffer.alloc(0) : Buffer.concat(chunks);
+      return expected && !retainBytes ? Buffer.alloc(0) : Buffer.concat(chunks);
     } finally {
       try { await handle.close(); f.sourceFiles.delete(handle); }
       catch { uncertain(f); throw error(); } // Retain the exact uncertain handle and original promise.
@@ -345,8 +352,13 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     try {
       live(f);
       const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
-      let time: string;
-      if (tool === "time") { assertNativeTimeHost(process.platform, process.arch, glibc); time = verifyNativeTimeFiles(processors); }
+      let bytes: Buffer;
+      if (tool === "time") {
+        assertNativeTimeHost(process.platform, process.arch, glibc); const time = verifyNativeTimeFiles(processors);
+        const sourceFd = openSync(time, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try { const info = fstatSync(sourceFd); if (!info.isFile() || info.size !== nativePin.bytes) return unavailable(); bytes = boundedFile(sourceFd, nativePin.bytes); }
+        finally { try { closeSync(sourceFd); } catch { uncertain(f); throw error(); } }
+      }
       else {
         assertMinimalNativeHost(process.platform, process.arch, glibc);
         f.preflightPending = true;
@@ -354,19 +366,27 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
           const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
           assertMinimalNativeManifest(manifest, process.platform, process.arch);
           for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+          bytes = await ownedSource(f, join(processors, "bin", tool), nativePin.bytes, nativePin, true);
         } finally { f.preflightPending = false; }
         live(f);
-        time = join(processors, "bin", tool);
+
       }
-      const sourceFd = openSync(time, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      let bytes: Buffer;
-      try { const info = fstatSync(sourceFd); if (!info.isFile() || info.size !== nativePin.bytes) return unavailable(); bytes = boundedFile(sourceFd, nativePin.bytes); } finally { try { closeSync(sourceFd); } catch { uncertain(f); throw error(); } }
       if (sha(bytes) !== nativePin.sha256) return unavailable();
-      f.brokerFd = openSync(broker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const info = fstatSync(f.brokerFd);
-      if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || (info.mode & 0o222)) return unavailable();
-      const code = boundedFile(f.brokerFd, info.size);
-      if (sha(code) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      f.preflightPending = true;
+      try {
+        f.brokerHandle = await openOriginalFile(broker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const info = await f.brokerHandle.stat();
+        if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || info.mode & 0o222) return unavailable();
+        const code = Buffer.alloc(info.size + 1); let size = 0;
+        for (;;) {
+          live(f);
+          const { bytesRead } = await f.brokerHandle.read(code, size, code.length - size, size);
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > info.size) return unavailable();
+        }
+        if (size !== info.size || sha(code.subarray(0, size)) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      } finally { f.preflightPending = false; }
       live(f);
       f.state = "BROKER_GATE"; f.gatePending = true;
       const pending = f.admitBroker();
@@ -377,17 +397,20 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       live(f);
       if (performance.now() >= limit) return unavailable();
       f.spawnIntent = true;
-      const child = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", f.brokerFd] });
+      const child = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", f.brokerHandle.fd] });
       f.child = child; f.state = "BROKER_STARTED";
       attach(f, child);
-      if (!closeFd(f)) uncertain(f);
+      const closing = closeBroker(f);
       live(f);
       (child.stdio[3] as Writable).end(bytes);
+      await closing;
+      finalize(f);
     } catch (e) {
       f.gatePending = false;
       reject(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
       f.sealed = true;
       endControl(f);
+      try { await closeBroker(f); } catch { uncertain(f); return; }
       if (!f.spawnIntent && !f.child) known(f, "NO_BROKER_DISPATCH");
       else if (!f.child) uncertain(f);
     }
@@ -402,7 +425,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
-        used: false, sealed: false, rejected: false, gatePending: false, preflightPending: false, sourceFiles: new Set(), spawnIntent: false, commandGateStarted: false,
+        used: false, sealed: false, rejected: false, gatePending: false, preflightPending: false, sourceFiles: new Set(), brokerClosing: false, spawnIntent: false, commandGateStarted: false,
         permitIntent: false, nativeStarted: false, childClosed: false, inputClosed: false, controlClosed: false,
         statusEnd: false, diagnosticEnd: false, auditEnd: false, outEnd: false, errEnd: false,
         partial: "", statusBytes: 0, diagnosticBytes: 0, auditBytes: 0, auditHash: createHash("sha256"), auditValid: false,

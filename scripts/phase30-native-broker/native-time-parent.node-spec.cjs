@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind"]);
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending"]);
 const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -78,6 +78,24 @@ async function namespaceInit(args, supervisor = false) {
       let foreignRejected = false; try { manager.inspectClosure(offer.ticket, { ...receipt }); } catch { foreignRejected = true; }
       return finish(true, { result, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, foreignRejected, unsettled: manager.hasUnsettled(offer.ticket) });
     }
+    let releaseBrokerClose, brokerCloseReached = false, brokerHasClosed = false;
+    if (mode === "broker-close-pending") {
+      const promises = require("node:fs/promises"), originalOpen = promises.open, originalSpawn = childProcess.spawn;
+      const heldClose = new Promise(resolve => { releaseBrokerClose = resolve; });
+      promises.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] === executable) {
+          const originalClose = handle.close.bind(handle);
+          handle.close = () => { brokerCloseReached = true; return heldClose.then(() => originalClose()); };
+        }
+        return handle;
+      };
+      childProcess.spawn = (...args) => {
+        const child = originalSpawn(...args);
+        if (args[0] === "/proc/self/fd/7") child.once("close", () => { brokerHasClosed = true; });
+        return child;
+      };
+    }
     const factory = tool === "time" ? createNativeTimeObserver : tool === "ffmpeg" ? createFfmpegVersionObserver : createFfprobeVersionObserver;
     const observer = factory({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
     const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : 800);
@@ -86,7 +104,7 @@ async function namespaceInit(args, supervisor = false) {
     const invocation = observer.prepare({
       signal: abort.signal, deadline,
       admitBroker: async () => { brokerCalls++; if (mode === "broker-denied") throw Error("DENIED"); return deadline; },
-      admitCommand: async () => { commandCalls++; if (mode === "command-denied" || mode.endsWith("-denied")) throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
+      admitCommand: async () => { commandCalls++; if (mode === "command-denied" || mode === "broker-close-pending" || mode.endsWith("-denied")) throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
     });
     const original = observer.observeOriginal(invocation);
     let originalSettled = false;
@@ -105,6 +123,15 @@ async function namespaceInit(args, supervisor = false) {
     }
     if (mode === "native-abort") { await until("COMMAND_STARTED"); abort.abort(); }
     const result = await foreground;
+    if (mode === "broker-close-pending") {
+      const bound = performance.now() + 500;
+      while (!brokerHasClosed) { if (performance.now() >= bound) throw Error("BROKER_CLOSE_TIMEOUT"); await new Promise(resolve => setTimeout(resolve, 1)); }
+      await new Promise(resolve => setTimeout(resolve, 30));
+      const retainedOriginalClose = brokerCloseReached && !originalSettled && observer.hasUnsettled(invocation);
+      releaseBrokerClose();
+      const closure = await original;
+      return finish(true, { result, brokerHasClosed, retainedOriginalClose, kind: observer.inspectClosure(invocation, closure), unsettled: observer.hasUnsettled(invocation) });
+    }
     if (mode === "unknown-original" || mode.endsWith("cross-kind")) {
       await new Promise(resolve => setTimeout(resolve, 30));
       if (originalSettled || !observer.hasUnsettled(invocation) || observer.state(invocation) !== "UNKNOWN") throw Error("UNKNOWN_RELEASED");
@@ -213,6 +240,10 @@ else {
       const r = run(tool + "-cross-kind"); assert.equal(r.result.ok, false); assert.equal(r.retainedOriginal, true); assert.equal(r.namespaceTeardown, true); assert.equal(r.commandCalls, 0);
     });
   }
+  test("actual broker exit cannot retire its still-pending original file close", () => {
+    const r = run("broker-close-pending"); assert.equal(r.result.ok, false); assert.equal(r.brokerHasClosed, true); assert.equal(r.retainedOriginalClose, true);
+    assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.unsettled, false);
+  });
   after(() => {
     if (!root) return;
     assert.equal(path.dirname(root), fs.realpathSync(os.tmpdir())); assert.ok(path.basename(root).startsWith("phase30-time-parent-"));
