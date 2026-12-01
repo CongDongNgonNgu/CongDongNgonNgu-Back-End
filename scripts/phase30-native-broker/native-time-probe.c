@@ -1,0 +1,332 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "owned-child-core.h"
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+#define TIME_BYTES 27384u
+#define SAFE_US UINT64_C(9007199254740991)
+static char nonce[65];
+static uint64_t guard;
+static bool forked, stdout_eof, stderr_eof;
+static uint64_t now_us(void) {
+  struct timespec t;
+  if (clock_gettime(CLOCK_MONOTONIC, &t) != 0 || t.tv_sec < 0 || (uint64_t)t.tv_sec > SAFE_US / UINT64_C(1000000)) return 0;
+  uint64_t n = (uint64_t)t.tv_sec * UINT64_C(1000000) + (uint64_t)t.tv_nsec / 1000u;
+  return n <= SAFE_US ? n : 0;
+}
+_Noreturn static void unknown(const char *reason) {
+  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"UNKNOWN\",\"reason\":\"%s\",\"forked\":%s}\n", nonce, reason, forked ? "true" : "false");
+  fflush(stdout);
+  for (;;) pause();
+}
+static void fresh(void) {
+  uint64_t n = now_us();
+  if (!n || n >= guard) unknown("ORIGINAL_GUARD_EXPIRED");
+}
+static void nonblocking(int fd) {
+  int flags = fcntl(fd, F_GETFL);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) unknown("FD_NONBLOCK");
+}
+static void wait_fd(int fd, short event) {
+  for (;;) {
+    fresh();
+    struct pollfd p = {fd, event, 0};
+    int r = poll(&p, 1, 2);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) unknown("FD_POLL");
+    if (r > 0) return;
+  }
+}
+static void write_all(int fd, const unsigned char *data, size_t size, bool output) {
+  size_t at = 0;
+  while (at < size) {
+    if (output) {
+      uint64_t now = now_us();
+      if (!now) unknown("CLOCK_FAILURE");
+      if (now >= guard) { stopped = true; return; }
+      struct pollfd p = {fd, POLLOUT, 0};
+      int ready = poll(&p, 1, 2);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready < 0) unknown("OUTPUT_POLL");
+      if (!ready) continue;
+    } else wait_fd(fd, POLLOUT);
+    ssize_t n = write(fd, data + at, size - at);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    if (n <= 0) unknown("FD_WRITE");
+    at += (size_t)n;
+  }
+}
+static void preflight(void) {
+  struct utsname u;
+  unsigned major = 0, minor = 0;
+  if (uname(&u) != 0 || sscanf(u.release, "%u.%u", &major, &minor) != 2 || major < 6 || (major == 6 && minor < 3)) unknown("KERNEL_MINIMUM_6_3");
+  sigset_t mask;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = SIG_DFL;
+  if (sigemptyset(&mask) != 0 || sigprocmask(SIG_SETMASK, &mask, NULL) != 0 || sigemptyset(&sa.sa_mask) != 0 || sigaction(SIGCHLD, &sa, NULL) != 0) unknown("SIGCHLD_SETUP");
+  sa.sa_handler = SIG_IGN;
+  if (sigaction(SIGPIPE, &sa, NULL) != 0) unknown("SIGPIPE_SETUP");
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1L) != 0) unknown("SUBREAPER");
+  int enabled = 0;
+  if (prctl(PR_GET_CHILD_SUBREAPER, &enabled) != 0 || enabled != 1) unknown("SUBREAPER_VERIFY");
+  int fd = open_pidfd(getpid());
+  if (fd < 0 || signal_fd(fd, 0) != 0 || close(fd) != 0) unknown("PIDFD_UNAVAILABLE");
+}
+static int sealed_image(void) {
+  int memory = memfd_create("phase30-pinned-gnu-time", MFD_EXEC | MFD_ALLOW_SEALING | MFD_CLOEXEC);
+  if (memory < 0) unknown("EXEC_MEMFD_UNAVAILABLE");
+  nonblocking(3);
+  nonblocking(4);
+  size_t copied = 0;
+  unsigned char buffer[4096];
+  for (;;) {
+    wait_fd(3, POLLIN | POLLHUP);
+    ssize_t n = read(3, buffer, sizeof buffer);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    if (n < 0) unknown("BINARY_INPUT_READ");
+    if (n == 0) break;
+    if ((size_t)n > TIME_BYTES - copied) unknown("BINARY_INPUT_EXTRA");
+    size_t at = 0;
+    while (at < (size_t)n) {
+      fresh();
+      ssize_t wrote = write(memory, buffer + at, (size_t)n - at);
+      if (wrote < 0 && errno == EINTR) continue;
+      if (wrote <= 0) unknown("MEMFD_COPY");
+      at += (size_t)wrote;
+    }
+    copied += (size_t)n;
+  }
+  if (copied != TIME_BYTES) unknown("BINARY_INPUT_SHORT");
+  if (close(3) != 0) unknown("BINARY_INPUT_CLOSE");
+  struct stat before, after;
+  if (fstat(memory, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size != TIME_BYTES || fchmod(memory, 0500) != 0) unknown("MEMFD_METADATA");
+  const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+  int applied = required;
+#ifdef NATIVE_TIME_TEST_MISSING_SEAL
+  applied &= ~F_SEAL_WRITE;
+#endif
+  fresh();
+  if (fcntl(memory, F_ADD_SEALS, applied) != 0) unknown("MEMFD_SEAL");
+  int seals = fcntl(memory, F_GET_SEALS);
+  if (seals < 0 || (seals & required) != required) unknown("MEMFD_SEAL_VERIFY");
+  char held[64];
+  int written = snprintf(held, sizeof held, "/proc/self/fd/%d", memory);
+  if (written < 0 || (size_t)written >= sizeof held) unknown("MEMFD_FD_PATH");
+  int readonly = open(held, O_RDONLY | O_CLOEXEC);
+  if (readonly < 0 || fstat(readonly, &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino || after.st_size != TIME_BYTES) unknown("MEMFD_READONLY_IDENTITY");
+  int readonly_seals = fcntl(readonly, F_GET_SEALS);
+  if (readonly_seals < 0 || (readonly_seals & required) != required) unknown("MEMFD_READONLY_SEALS");
+  if (close(memory) != 0) unknown("MEMFD_WRITABLE_CLOSE");
+  /* Audit FROM the exact immutable readonly descriptor retained for fexecve. */
+  size_t offset = 0;
+  while (offset < TIME_BYTES) {
+    fresh();
+    ssize_t n = pread(readonly, buffer, sizeof buffer, (off_t)offset);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0 || (size_t)n > TIME_BYTES - offset) unknown("MEMFD_AUDIT_READ");
+    write_all(4, buffer, (size_t)n, false);
+    offset += (size_t)n;
+  }
+#ifndef NATIVE_TIME_TEST_AUDIT_NO_EOF
+  if (close(4) != 0) unknown("AUDIT_CLOSE");
+#endif
+  return readonly;
+}
+static bool uint_us(const char *text, uint64_t *value) {
+  if (!*text || *text == '0' || strlen(text) > 16) return false;
+  uint64_t n = 0;
+  for (const char *p = text; *p; p++) {
+    if (*p < '0' || *p > '9') return false;
+    unsigned digit = (unsigned)(*p - '0');
+    if (n > (SAFE_US - digit) / 10u) return false;
+    n = n * 10u + digit;
+  }
+  *value = n;
+  return true;
+}
+static void no_fork(void) {
+  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"NO_COMMAND_FORK\",\"forked\":false}\n", nonce);
+  fflush(stdout);
+}
+static bool permit(void) {
+  char frame[256];
+  size_t size = 0;
+  nonblocking(0);
+  for (;;) {
+    fresh();
+    struct pollfd p = {0, POLLIN | POLLHUP, 0};
+    int r = poll(&p, 1, 2);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) unknown("CONTROL_POLL");
+    if (r == 0) continue;
+    char c;
+    ssize_t n = read(0, &c, 1);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    if (n < 0) unknown("CONTROL_READ");
+    if (n == 0) return false;
+    if (c == '\n') break;
+    if (c < 0x20 || c > 0x7e || size >= sizeof frame - 1) unknown("CONTROL_FRAME");
+    frame[size++] = c;
+  }
+  frame[size] = '\0';
+  char received[65], text[24], tail;
+  if (sscanf(frame, "PERMIT TIME_VERSION 0 %64s %23s%c", received, text, &tail) != 2 || strcmp(received, nonce) != 0) unknown("CONTROL_IDENTITY");
+  char canonical[256];
+  int n = snprintf(canonical, sizeof canonical, "PERMIT TIME_VERSION 0 %s %s", nonce, text);
+  uint64_t limit;
+  if (n < 0 || (size_t)n >= sizeof canonical || strcmp(canonical, frame) != 0 || !uint_us(text, &limit) || limit > guard) unknown("CONTROL_DEADLINE");
+  guard = limit; /* Only shorten the ORIGINAL pre-copy guard. */
+  uint64_t now = now_us();
+  return now && now < guard;
+}
+_Noreturn static void exec_time(int image, int output[2], int error[2]) {
+  int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  if (null < 0 || dup2(null, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error[1], 2) < 0) _exit(120);
+  /* Never blindly close fd3: the retained executable may have reused that slot. */
+  if (image > 3 && syscall(SYS_close_range, 3u, (unsigned)image - 1u, 0u) != 0) _exit(121);
+  if (syscall(SYS_close_range, (unsigned)image + 1u, UINT_MAX, 0u) != 0 || fcntl(image, F_SETFD, FD_CLOEXEC) != 0) _exit(122);
+  char *const argv[] = {"time", "--version", NULL};
+  char *const environment[] = {"LANG=C", "LC_ALL=C", NULL};
+#ifdef NATIVE_TIME_TEST_HOLD_EXEC
+  for (;;) pause();
+#endif
+  fexecve(image, argv, environment);
+  _exit(123);
+}
+static void output_read(int fd, int external, bool *eof, unsigned char *bytes, size_t *size) {
+  if (*eof) return;
+  ssize_t n = read(fd, bytes + *size, 8192u - *size);
+  if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+  if (n < 0) unknown("NATIVE_OUTPUT_READ");
+  if (n == 0) {
+    *eof = true;
+    if (close(external) != 0) unknown("NATIVE_OUTPUT_CLOSE");
+    return;
+  }
+  size_t previous = *size;
+  *size += (size_t)n;
+  if (*size >= 8192) unknown("NATIVE_OUTPUT_BOUND");
+  write_all(external, bytes + previous, (size_t)n, true);
+}
+int main(int argc, char **argv) {
+  (void)argv;
+  if (argc != 1 || getuid() != 0 || getppid() != 1) return 64;
+  uint64_t began = now_us();
+  if (!began || began > SAFE_US - UINT64_C(1000000)) return 65;
+  guard = began + UINT64_C(1000000); /* Includes preflight/copy/seal/audit. */
+  preflight();
+  size_t at = 0;
+  unsigned char entropy[32];
+  while (at < sizeof entropy) {
+    fresh();
+    ssize_t n = getrandom(entropy + at, sizeof entropy - at, GRND_NONBLOCK);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) unknown("NONCE_ENTROPY");
+    at += (size_t)n;
+  }
+  const char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof entropy; i++) {
+    nonce[i * 2] = hex[entropy[i] >> 4];
+    nonce[i * 2 + 1] = hex[entropy[i] & 15u];
+  }
+  int image = sealed_image();
+  fresh();
+  uint64_t sample = now_us();
+  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"CHALLENGE\",\"clockUs\":%" PRIu64 ",\"guardUs\":%" PRIu64 "}\n", nonce, sample, guard);
+  fflush(stdout);
+  if (!permit()) {
+    no_fork();
+    return 0;
+  }
+  int output[2], error[2];
+  if (pipe2(output, O_NONBLOCK | O_CLOEXEC) != 0 || pipe2(error, O_NONBLOCK | O_CLOEXEC) != 0) unknown("NATIVE_OUTPUT_PIPE");
+  nonblocking(5);
+  nonblocking(6);
+  /* A permit never overrides an already-observed original channel seal. */
+  struct pollfd before_fork = {0, POLLIN | POLLHUP, 0};
+  int pending = poll(&before_fork, 1, 0);
+  if (pending < 0) unknown("PREFORK_CONTROL_POLL");
+  if (pending > 0) {
+    char byte;
+    ssize_t n = read(0, &byte, 1);
+    if (n == 0) { no_fork(); return 0; }
+    if (n > 0) unknown("PREFORK_CONTROL_REPLAY");
+    if (errno != EAGAIN && errno != EINTR) unknown("PREFORK_CONTROL_READ");
+  }
+  uint64_t now = now_us();
+  if (!now || now >= guard) {
+    no_fork();
+    return 0;
+  }
+  pid_t root = fork();
+  if (root < 0) unknown("NATIVE_FORK");
+  if (root == 0) exec_time(image, output, error);
+  forked = true;
+#ifdef NATIVE_TIME_TEST_FORK_ACK_UNKNOWN
+  unknown("SCRIPTED_FORK_ACK_UNKNOWN");
+#endif
+  add(root);
+  if (close(output[1]) != 0 || close(error[1]) != 0) unknown("NATIVE_OUTPUT_PARENT_CLOSE");
+  printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"STARTED\"}\n", nonce);
+  fflush(stdout);
+  unsigned char out[8192], err[8192];
+  size_t out_size = 0, err_size = 0;
+  uint64_t stop_began = 0;
+  for (;;) {
+#ifdef NATIVE_TIME_TEST_LATE_COMPLETION
+    if (!stopped) usleep(1100000);
+#endif
+    discover();
+    reap();
+    output_read(output[0], 5, &stdout_eof, out, &out_size);
+    output_read(error[0], 6, &stderr_eof, err, &err_size);
+    struct pollfd control = {0, POLLIN | POLLHUP, 0};
+    int polled = poll(&control, 1, 0);
+    if (polled < 0 && errno != EINTR) unknown("CONTROL_POLL");
+    if (polled > 0) {
+      char c;
+      ssize_t n = read(0, &c, 1);
+      if (n == 0) stopped = true;
+      else if (n > 0) unknown("CONTROL_REPLAY");
+      else if (errno != EINTR && errno != EAGAIN) unknown("CONTROL_READ");
+    }
+    now = now_us();
+    if (!now) unknown("CLOCK_FAILURE");
+    if (now >= guard) stopped = true;
+    if (no_children() && root_reaped && stdout_eof && stderr_eof) {
+      const char prefix[] = "time (GNU Time)";
+      bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
+      printf("{\"kind\":\"TIME_VERSION\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
+      fflush(stdout);
+      return 0;
+    }
+    if (stopped) {
+      if (!stop_began) stop_began = now;
+      stop_original();
+      if (now - stop_began > UINT64_C(750000)) unknown("ORIGINAL_DRAIN_TIMEOUT");
+    }
+    usleep(1000);
+  }
+}

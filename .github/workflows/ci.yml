@@ -84,6 +84,13 @@ jobs:
       - name: Package checksum-pinned TEST native processors
         run: npm run build:attachments -- --download
 
+      - name: Isolated original pinned GNU Time observation
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-probe.node-spec.cjs
+
       - name: Unit tests
         run: npm test -- --runInBand
         env:
