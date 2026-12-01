@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied"]);
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort"]);
 const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -43,11 +43,13 @@ async function namespaceInit(args, supervisor = false) {
     if (mode.startsWith("binding-")) {
       const { createTimeVersionAdmission } = require(path.join(root, "source", "time-version-admission.js"));
       const channel = {}, calls = [], abort = new AbortController(), deadline = performance.now() + 800;
-      let originalTicket, originalRequest;
+      let originalTicket, originalRequest, releaseGate;
+      const pending = new Promise(resolve => { releaseGate = resolve; });
       const fresh = (phase, ticket, request) => {
         if (ticket !== originalTicket || request.kind !== "TIME_VERSION" || request.sequence !== 0 || request.nonce !== originalRequest.nonce) throw Error("BOUND_TICKET_REQUEST");
         calls.push(phase);
         if (mode === "binding-denied" && phase === "COMMAND") throw Error("DENIED");
+        if (mode === "binding-pending-gate-abort" && phase === "COMMAND") return pending;
         return Promise.resolve(deadline);
       };
       const manager = createTimeVersionAdmission({ owner: {}, channel, signal: abort.signal, deadline,
@@ -56,7 +58,19 @@ async function namespaceInit(args, supervisor = false) {
         admitCommand: (ticket, request) => fresh("COMMAND", ticket, request) });
       const offer = manager.offerTime(); originalTicket = offer.ticket; originalRequest = offer.request;
       const original = manager.observeOriginal(offer.ticket);
+      let settled = false; void original.then(() => { settled = true; });
       await manager.request(channel, offer.request);
+      if (mode === "binding-pending-gate-abort") {
+        const bound = performance.now() + 500;
+        while (!calls.includes("COMMAND")) { if (performance.now() >= bound) throw Error("BOUND_GATE_TIMEOUT"); await new Promise(resolve => setTimeout(resolve, 1)); }
+        abort.abort();
+        const result = await manager.result(offer.ticket).then(() => ({ ok: true }), e => ({ ok: false, code: e.message }));
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const retainedPendingGate = !settled && manager.hasUnsettled(offer.ticket);
+        releaseGate(deadline);
+        const receipt = await original; await Promise.resolve(); await Promise.resolve();
+        return finish(true, { result, retainedPendingGate, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, unsettled: manager.hasUnsettled(offer.ticket) });
+      }
       const result = await manager.result(offer.ticket).then(value => ({ ok: true, version: value.version }), e => ({ ok: false, code: e.message }));
       const receipt = await original;
       await Promise.resolve(); await Promise.resolve();
@@ -150,6 +164,10 @@ else {
     const r = run("binding-success"); assert.equal(r.result.ok, true); assert.match(r.result.version, /^time \(GNU Time\)/);
     assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.state, "PROTOCOL_OPEN"); assert.deepEqual(r.calls, ["BROKER", "COMMAND"]);
     assert.equal(r.unsettled, false); assert.equal(r.foreignRejected, true);
+  });
+  test("the actual bound original gate remains owned after cancellation and broker exit", () => {
+    const r = run("binding-pending-gate-abort"); assert.equal(r.result.ok, false); assert.equal(r.retainedPendingGate, true);
+    assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.state, "SEALED_CLOSED"); assert.equal(r.unsettled, false);
   });
   test("a denied bound command retires without a successor or success", () => {
     const r = run("binding-denied"); assert.equal(r.result.ok, false); assert.equal(r.kind, "NO_COMMAND_FORK");
