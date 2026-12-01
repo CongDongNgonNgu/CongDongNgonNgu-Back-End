@@ -52,6 +52,7 @@ function fixture() {
     admit: gate,
     sendPermit: send,
     observeOriginalClose: observe,
+    inspectOriginalClose: jest.fn(() => "COMMAND_CLOSED"),
   };
   const manager = create(options);
   return {
@@ -346,6 +347,7 @@ it("never promotes the tenth original close to COMPLETE after the immutable glob
     deadline,
     admit: async () => deadline,
     sendPermit: () => {},
+    inspectOriginalClose: () => "COMMAND_CLOSED",
     observeOriginalClose: (ticket: object) => {
       const close = deferred<void>();
       closes.set(ticket, close);
@@ -383,4 +385,42 @@ it("settles historical send uncertainty only through the same original close wit
   await expect(f.manager.request(f.channel, offer.request)).rejects.toThrow();
   expect(f.send).toHaveBeenCalledTimes(1);
   expect(f.observe).toHaveBeenCalledTimes(1);
+});
+
+it.each(["NO_BROKER_DISPATCH", "NO_COMMAND_FORK"])("retires %s without authorizing the next command", async kind => {
+  const f = fixture(), offer = f.manager.offerNext();
+  f.options.inspectOriginalClose.mockReturnValue(kind);
+  f.close.get(offer.ticket)!.resolve();
+  await tick();
+  expect(f.options.inspectOriginalClose).toHaveBeenCalledWith(offer.ticket, undefined);
+  expect(f.manager.state).toBe("SEALED_CLOSED");
+  expect(() => f.manager.offerNext()).toThrow();
+  expect(f.send).not.toHaveBeenCalled();
+});
+it("retains an unrecognized original receipt instead of treating resolution as closure", async () => {
+  const f = fixture(), offer = f.manager.offerNext();
+  f.options.inspectOriginalClose.mockReturnValue("FORGED");
+  f.close.get(offer.ticket)!.resolve();
+  await tick();
+  expect(f.manager.state).toBe("SEALED_PENDING");
+  expect(() => f.manager.offerNext()).toThrow();
+});
+
+it("holds a denied original command receipt while its original gate is still pending", async () => {
+  const f = fixture(), offer = f.manager.offerNext(), pending = deferred<number>();
+  f.gate.mockImplementation(() => pending.promise);
+  const request = f.manager.request(f.channel, offer.request);
+  f.options.inspectOriginalClose.mockReturnValue("NO_COMMAND_FORK");
+  f.close.get(offer.ticket)!.resolve(); await tick();
+  expect(f.manager.state).toBe("SEALED_PENDING");
+  pending.resolve(performance.now() + 100);
+  await expect(request).rejects.toThrow();
+  expect(f.manager.state).toBe("SEALED_CLOSED");
+  expect(f.send).not.toHaveBeenCalled();
+});
+it("retains a rejected original capability inspector without an unhandled promise", async () => {
+  const f = fixture(), offer = f.manager.offerNext();
+  f.options.inspectOriginalClose.mockImplementation(() => { throw Error("foreign capability"); });
+  f.close.get(offer.ticket)!.resolve(); await tick();
+  expect(f.manager.state).toBe("SEALED_PENDING");
 });
