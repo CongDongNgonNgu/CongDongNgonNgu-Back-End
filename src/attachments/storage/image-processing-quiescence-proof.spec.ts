@@ -646,4 +646,71 @@ describe("original IMAGE processing scope, no fabricated native success", () => 
       ),
     ).toBe(true);
   });
+  it.each(["ABORT", "NATIVE_DEADLINE"] as const)(
+    "returns %s promptly while original owned removal remains pending, retaining native custody until the actual task closes",
+    async (mode) => {
+      const originalRm = files.rm;
+      let release!: () => void,
+        entered = false;
+      const pending = new Promise<void>((r) => (release = r));
+      jest.spyOn(files, "rm").mockImplementation(async (path, options) => {
+        if (String(path).startsWith(join(root, "attachment-image-"))) {
+          entered = true;
+          await pending;
+        }
+        return originalRm(path, options);
+      });
+      const f = fixture(
+          undefined,
+          20000,
+          mode === "NATIVE_DEADLINE" ? 500 : 30000,
+        ),
+        work = native(f),
+        outcome = work.then(
+          () => ({ failed: false, code: undefined as string | undefined }),
+          (error) => ({ failed: true, code: error.code as string | undefined }),
+        );
+      let closed = false;
+      try {
+        await wait(() => entered);
+        if (mode === "ABORT") f.controller.abort();
+        let probe: NodeJS.Timeout | undefined;
+        const prompt = await Promise.race([
+          outcome.then(() => true),
+          new Promise<boolean>((r) => {
+            probe = setTimeout(() => r(false), mode === "ABORT" ? 100 : 1500);
+          }),
+        ]).finally(() => {
+          if (probe) clearTimeout(probe);
+        });
+        expect(prompt).toBe(true);
+        expect((await outcome).failed).toBe(true);
+        expect((await outcome).code).toBe(
+          mode === "ABORT" ? "PROCESSING_CANCELLED" : "PROCESSING_TIMEOUT",
+        );
+        const quiet = f.scope
+          .seal(async () => {})
+          .then((p: any) => {
+            closed = true;
+            return p;
+          });
+
+        expect(closed).toBe(false);
+        expect(f.scope.hasUnsettled).toBe(true);
+        await expect(
+          f.processor.process(input, {
+            filename: "source.png",
+            mime: "image/png",
+          }),
+        ).rejects.toThrow();
+        release();
+        await wait(() => f.scope.retryNativeRetirement());
+        expect(verify(await quiet, f.scope, f.owner, "RETIREMENT")).toBe(true);
+        expect(verify(await quiet, f.scope, f.owner, "SUCCESS")).toBe(false);
+      } finally {
+        release();
+        await outcome;
+      }
+    },
+  );
 });

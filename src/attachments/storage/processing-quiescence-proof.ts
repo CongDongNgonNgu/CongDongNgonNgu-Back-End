@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   ImageProcessor,
+  ImageProcessingError,
   type ObservedImageInvocation,
   type ProcessedImage,
 } from "../processing/image-processor";
@@ -569,6 +570,7 @@ function createScope(
             forward(f);
             if (n.state !== "ISSUED") return fail();
             n.state = "STARTED";
+            let actual: Promise<ProcessedImage> | undefined;
             try {
               const get = f.reads.get("SOURCE_GET");
               if (
@@ -600,15 +602,69 @@ function createScope(
                   return Math.min(invocationDeadline, f.deadline, deadline);
                 },
               });
-              const result = await n.run(n.invocation);
-              n.result = result;
-              n.state = "SETTLED";
-              n.quiet = n.verify(n.invocation, f.owner, "SUCCESS", result);
-              if (!n.quiet) return fail();
-              forward(f);
-              return result;
+              // Only settlement of the captured original task can close native
+              // bookkeeping. Foreground cancellation must not impersonate it.
+              actual = n.run(n.invocation).then(
+                (result) => {
+                  n.result = result;
+                  n.state = "SETTLED";
+                  if (f.sealed || f.signal.aborted) {
+                    n.retire(n.invocation!);
+                    n.quiet = n.verify(n.invocation!, f.owner, "RETIREMENT");
+                  } else
+                    n.quiet = n.verify(
+                      n.invocation!,
+                      f.owner,
+                      "SUCCESS",
+                      result,
+                    );
+                  changed(f);
+                  if (!n.quiet) return fail();
+                  return result;
+                },
+                (error) => {
+                  n.state = "SETTLED";
+                  n.retire(n.invocation!);
+                  n.quiet = n.verify(n.invocation!, f.owner, "RETIREMENT");
+                  changed(f);
+                  throw error;
+                },
+              );
+              let timer: NodeJS.Timeout | undefined;
+              let stop = () => {};
+              try {
+                const foreground = new Promise<never>((_resolve, reject) => {
+                  stop = () => {
+                    n.retire(n.invocation!);
+                    reject(
+                      new ImageProcessingError(
+                        f.signal.aborted
+                          ? "PROCESSING_CANCELLED"
+                          : "PROCESSING_TIMEOUT",
+                      ),
+                    );
+                  };
+                  f.signal.addEventListener("abort", stop, { once: true });
+                  timer = setTimeout(
+                    stop,
+                    Math.max(0, invocationDeadline - performance.now()),
+                  );
+                  timer.unref?.();
+                  if (
+                    f.signal.aborted ||
+                    performance.now() >= invocationDeadline
+                  )
+                    stop();
+                });
+                const result = await Promise.race([actual, foreground]);
+                forward(f);
+                return result;
+              } finally {
+                if (timer) clearTimeout(timer);
+                f.signal.removeEventListener("abort", stop);
+              }
             } catch (error) {
-              n.state = n.invocation ? "SETTLED" : "UNSENT";
+              if (!actual) n.state = n.invocation ? "SETTLED" : "UNSENT";
               if (n.invocation) {
                 n.retire(n.invocation);
                 n.quiet = n.verify(n.invocation, f.owner, "RETIREMENT");
