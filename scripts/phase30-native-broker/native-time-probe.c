@@ -14,6 +14,7 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -264,6 +265,24 @@ int main(int argc, char **argv) {
   if (pipe2(output, O_NONBLOCK | O_CLOEXEC) != 0 || pipe2(error, O_NONBLOCK | O_CLOEXEC) != 0) unknown("NATIVE_OUTPUT_PIPE");
   nonblocking(5);
   nonblocking(6);
+#ifdef NATIVE_TIME_TEST_PREFORK_EOF_READY
+  /* Test-only barrier: local writer.end is NOT evidence of received EOF.
+   * Node's original control descriptor is a socket. Peek waits for actual EOF
+   * without consuming it, so the production pre-fork check remains the subject. */
+  for (;;) {
+    fresh();
+    struct pollfd ready = {0, POLLIN | POLLHUP, 0};
+    int observed = poll(&ready, 1, 2);
+    if (observed < 0 && errno == EINTR) continue;
+    if (observed < 0) unknown("TEST_EOF_POLL");
+    if (!observed) continue;
+    char byte;
+    ssize_t n = recv(0, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) break;
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    unknown("TEST_EOF_NOT_READY");
+  }
+#endif
   /* A permit never overrides an already-observed original channel seal. */
   struct pollfd before_fork = {0, POLLIN | POLLHUP, 0};
   int pending = poll(&before_fork, 1, 0);

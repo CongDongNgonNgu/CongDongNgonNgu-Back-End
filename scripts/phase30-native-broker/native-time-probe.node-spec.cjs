@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),cryp
 const {spawn,spawnSync}=require('node:child_process');
 const PIN=Object.freeze({bytes:27384,sha256:'efc0d1112e36ec76c14bf7508e287935cf1631d9d0d91fb532802d07aef51cea'});
 const modes=Object.freeze(['version','gate-denied','mutated-input','short-input','extra-input','input-no-eof','abort-audit','audit-no-eof','missing-seal','fork-ack-unknown','expired-permit','late-permit','wrong-nonce','abort-after-fork','late-completion','seal-before-fork','unprivileged-version']);
-const flags=Object.freeze({'audit-no-eof':'NATIVE_TIME_TEST_AUDIT_NO_EOF','missing-seal':'NATIVE_TIME_TEST_MISSING_SEAL','fork-ack-unknown':'NATIVE_TIME_TEST_FORK_ACK_UNKNOWN','abort-after-fork':'NATIVE_TIME_TEST_HOLD_EXEC','late-completion':'NATIVE_TIME_TEST_LATE_COMPLETION'});
+const flags=Object.freeze({'audit-no-eof':'NATIVE_TIME_TEST_AUDIT_NO_EOF','missing-seal':'NATIVE_TIME_TEST_MISSING_SEAL','fork-ack-unknown':'NATIVE_TIME_TEST_FORK_ACK_UNKNOWN','abort-after-fork':'NATIVE_TIME_TEST_HOLD_EXEC','late-completion':'NATIVE_TIME_TEST_LATE_COMPLETION','seal-before-fork':'NATIVE_TIME_TEST_PREFORK_EOF_READY'});
 const env=Object.freeze({PATH:'/usr/sbin:/usr/bin:/sbin:/bin',LANG:'C',LC_ALL:'C'});
 const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
 function challenge(value){
