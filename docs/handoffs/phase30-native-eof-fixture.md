@@ -1,0 +1,7 @@
+# Synchronize the original EOF regression
+
+Phase30-002 remains IN_PROGRESS; source/owned Linux tests only. Postmerge123 CI46606609613/job142500884921 FAILED the seal-before-fork case (COMMAND_CLOSED versus NO_COMMAND_FORK; total native step5754.528783ms). Original PR123 CI46603049464 had passed17/17 actual cases; no blind rerun hides the new failure. The production pre-fork poll/read check remains required and unchanged.
+
+Diagnosis: parent Socket.end(frame) only schedules the frame and FIN. The old fixture did not independently prove EOF had reached the broker before its final check, so a concurrent fork could legitimately win. Earlier RED claims of already-queued/received EOF were stronger than the observed fixture evidence. The missing pre-fork control check was separately present in the old source and was corrected; the new receipt does not retroactively prove that earlier transport timing.
+
+Add a compile-time-only barrier for this one fixture: poll the ORIGINAL Node control socket and MSG_PEEK until actual EOF is visible, without consuming EOF. Then execute the unchanged production pre-fork poll/read/clock/fork path. Keep the assertion NO_COMMAND_FORK and all existing gates. Unsupported socket/unknown framing fails; no sleep-based ordering or green skip. A broken production check would still fork and fail this deterministic regression. Actual updated Linux and complete CI remain pending. No runtime/provider/Production change, new privilege or software export. STOP before31.
