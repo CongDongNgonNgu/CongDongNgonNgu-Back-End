@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort"]);
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending"]);
 const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -21,11 +21,12 @@ async function namespaceInit(args, supervisor = false) {
         !/^pid:\[\d+\]$/.test(hostNs) || fs.readlinkSync("/proc/self/ns/pid") === hostNs ||
         !/^[a-f0-9]{64}$/.test(brokerHash)) throw Error("NAMESPACE");
     if (fs.realpathSync(root) !== root || path.dirname(root) !== fs.realpathSync(os.tmpdir()) || !path.basename(root).startsWith("phase30-time-parent-")) throw Error("ROOT");
-    const brokerDirectory = path.join(root, compileFlags[mode] ? mode : "base");
-    const executable = path.join(brokerDirectory, "native-time-broker");
+    const tool = mode.startsWith("ffmpeg-") ? "ffmpeg" : mode.startsWith("ffprobe-") ? "ffprobe" : "time";
+    const brokerDirectory = path.join(root, tool !== "time" ? mode.endsWith("cross-kind") ? mode : tool : compileFlags[mode] ? mode : "base");
+    const executable = path.join(brokerDirectory, tool === "time" ? "native-time-broker" : "native-" + tool + "-version-broker");
     if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
     const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
-    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js"];
+    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js", "source/native-identity.js", "source/native-distribution.js"];
     if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
     for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
     if (mode === "unprivileged" && !supervisor) {
@@ -37,7 +38,7 @@ async function namespaceInit(args, supervisor = false) {
       child.on("close", (code, signal) => { try { if (code !== 0 || signal !== null || diagnostic || output.trim().split("\n").length !== 1) throw Error("SUPERVISOR"); finish(true, JSON.parse(output)); } catch { let cause = diagnostic.match(/\b(?:MODULE_NOT_FOUND|EACCES|ENOENT|ERR_[A-Z_]+)\b/)?.[0]; try { const inner = JSON.parse(output); if (typeof inner.harnessError === "string" && /^[A-Z_]{1,80}$/.test(inner.harnessError)) cause = inner.harnessError; } catch {} finish(false, { harnessError: "SUPERVISOR_RESULT", childCode: code, childSignal: signal, cause: cause || "UNCLASSIFIED" }); } });
       return;
     }
-    const { createNativeTimeObserver } = require(path.join(root, "source", "native-time-observer.js"));
+    const { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver } = require(path.join(root, "source", "native-time-observer.js"));
     // Legacy synchronous native verification may not be called by this source port.
     childProcess.spawnSync = () => { throw Error("FORBIDDEN_SYNC_NATIVE"); };
     if (mode.startsWith("binding-")) {
@@ -77,14 +78,33 @@ async function namespaceInit(args, supervisor = false) {
       let foreignRejected = false; try { manager.inspectClosure(offer.ticket, { ...receipt }); } catch { foreignRejected = true; }
       return finish(true, { result, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, foreignRejected, unsettled: manager.hasUnsettled(offer.ticket) });
     }
-    const observer = createNativeTimeObserver({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
+    let releaseBrokerClose, brokerCloseReached = false, brokerHasClosed = false;
+    if (mode === "broker-close-pending") {
+      const promises = require("node:fs/promises"), originalOpen = promises.open, originalSpawn = childProcess.spawn;
+      const heldClose = new Promise(resolve => { releaseBrokerClose = resolve; });
+      promises.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] === executable) {
+          const originalClose = handle.close.bind(handle);
+          handle.close = () => { brokerCloseReached = true; return heldClose.then(() => originalClose()); };
+        }
+        return handle;
+      };
+      childProcess.spawn = (...args) => {
+        const child = originalSpawn(...args);
+        if (args[0] === "/proc/self/fd/7") child.once("close", () => { brokerHasClosed = true; });
+        return child;
+      };
+    }
+    const factory = tool === "time" ? createNativeTimeObserver : tool === "ffmpeg" ? createFfmpegVersionObserver : createFfprobeVersionObserver;
+    const observer = factory({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
     const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : 800);
     let brokerCalls = 0, commandCalls = 0, releaseGate;
     const pending = new Promise(resolve => { releaseGate = resolve; });
     const invocation = observer.prepare({
       signal: abort.signal, deadline,
       admitBroker: async () => { brokerCalls++; if (mode === "broker-denied") throw Error("DENIED"); return deadline; },
-      admitCommand: async () => { commandCalls++; if (mode === "command-denied") throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
+      admitCommand: async () => { commandCalls++; if (mode === "command-denied" || mode === "broker-close-pending" || mode.endsWith("-denied")) throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
     });
     const original = observer.observeOriginal(invocation);
     let originalSettled = false;
@@ -103,7 +123,16 @@ async function namespaceInit(args, supervisor = false) {
     }
     if (mode === "native-abort") { await until("COMMAND_STARTED"); abort.abort(); }
     const result = await foreground;
-    if (mode === "unknown-original") {
+    if (mode === "broker-close-pending") {
+      const bound = performance.now() + 500;
+      while (!brokerHasClosed) { if (performance.now() >= bound) throw Error("BROKER_CLOSE_TIMEOUT"); await new Promise(resolve => setTimeout(resolve, 1)); }
+      await new Promise(resolve => setTimeout(resolve, 30));
+      const retainedOriginalClose = brokerCloseReached && !originalSettled && observer.hasUnsettled(invocation);
+      releaseBrokerClose();
+      const closure = await original;
+      return finish(true, { result, brokerHasClosed, retainedOriginalClose, kind: observer.inspectClosure(invocation, closure), unsettled: observer.hasUnsettled(invocation) });
+    }
+    if (mode === "unknown-original" || mode.endsWith("cross-kind")) {
       await new Promise(resolve => setTimeout(resolve, 30));
       if (originalSettled || !observer.hasUnsettled(invocation) || observer.state(invocation) !== "UNKNOWN") throw Error("UNKNOWN_RELEASED");
       return finish(true, { result, retainedOriginal: true, namespaceTeardown: true, brokerCalls, commandCalls });
@@ -131,7 +160,7 @@ else {
     hostNs = fs.readlinkSync("/proc/self/ns/pid");
     root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
     fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
-    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js"), "source/time-version-admission.js": path.join(path.dirname(timeFile), "time-version-admission.js"), "source/video-command-admission.js": path.join(path.dirname(timeFile), "video-command-admission.js") };
+    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js"), "source/time-version-admission.js": path.join(path.dirname(timeFile), "time-version-admission.js"), "source/video-command-admission.js": path.join(path.dirname(timeFile), "video-command-admission.js"), "source/native-identity.js": path.join(path.dirname(timeFile), "native-identity.js"), "source/native-distribution.js": path.join(path.dirname(timeFile), "native-distribution.js") };
     const receipt = {};
     for (const [relative, original] of Object.entries(staged)) {
       const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
@@ -146,7 +175,32 @@ else {
       fs.copyFileSync(path.join(source, relative), destination);
       fs.chmodSync(destination, relative === "bin/time" ? 0o555 : 0o444);
     }
+    const distribution = require(path.join(path.dirname(timeFile), "native-distribution.js"));
+    for (const relative of ["manifest.json", "bin/ffmpeg", "bin/ffprobe", ...distribution.MINIMAL_NATIVE_DISTRIBUTION.map(p => p.file)]) {
+      const destination = path.join(processors, relative);
+      assert.ok(path.resolve(destination).startsWith(processors + path.sep));
+      fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o755 });
+      fs.copyFileSync(path.join(source, relative), destination);
+      fs.chmodSync(destination, relative.startsWith("bin/") ? 0o555 : 0o444);
+    }
     binaries = {};
+    const packagedTools = {};
+    for (const tool of ["ffmpeg", "ffprobe"]) {
+      const kind = tool === "ffmpeg" ? "FFMPEG_VERSION" : "FFPROBE_VERSION";
+      const pin = process.env["PHASE30_" + kind + "_BROKER_SHA256"];
+      assert.match(pin || "", /^[a-f0-9]{64}$/);
+      const artifact = await require("../package-phase30-native-broker.cjs").verifyPackage(source, pin, kind);
+      packagedTools[tool] = artifact;
+      const directory = path.join(root, tool); fs.mkdirSync(directory, { mode: 0o755 });
+      const executable = path.join(directory, "native-" + tool + "-version-broker");
+      fs.copyFileSync(artifact.binaryPath, executable); fs.chmodSync(executable, 0o555); binaries[tool] = hash(fs.readFileSync(executable)); assert.equal(binaries[tool], pin);
+    }
+    await assert.rejects(require("../package-phase30-native-broker.cjs").verifyPackage(source, binaries.ffmpeg, "FFPROBE_VERSION"), /BROKER_PACKAGE_MANIFEST/);
+    for (const tool of ["ffmpeg", "ffprobe"]) {
+      const other = tool === "ffmpeg" ? "ffprobe" : "ffmpeg", directory = path.join(root, tool + "-cross-kind"); fs.mkdirSync(directory, { mode: 0o755 });
+      const executable = path.join(directory, "native-" + tool + "-version-broker"); fs.copyFileSync(packagedTools[other].binaryPath, executable); fs.chmodSync(executable, 0o555);
+      binaries[tool + "-cross-kind"] = hash(fs.readFileSync(executable));
+    }
     for (const mode of ["base", ...Object.keys(compileFlags)]) {
       const directory = path.join(root, mode); fs.mkdirSync(directory, { mode: 0o755 });
       const executable = path.join(directory, "native-time-broker");
@@ -173,13 +227,31 @@ else {
     const r = run("binding-denied"); assert.equal(r.result.ok, false); assert.equal(r.kind, "NO_COMMAND_FORK");
     assert.equal(r.state, "SEALED_CLOSED"); assert.deepEqual(r.calls, ["BROKER", "COMMAND"]); assert.equal(r.unsettled, false);
   });
+  for (const tool of ["ffmpeg", "ffprobe"]) {
+    test("actual sealed pinned fixed version with owned original child: " + tool, () => {
+      const r = run(tool + "-version"); assert.equal(r.result.ok, true); assert.match(r.result.version, new RegExp("^" + tool + " version 9\\.0\\.2 "));
+      assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.brokerCalls, 1); assert.equal(r.commandCalls, 1); assert.equal(r.unsettled, false);
+    });
+    test("actual fixed version rejects a fresh command gate: " + tool, () => {
+      const r = run(tool + "-denied"); assert.equal(r.result.ok, false); assert.equal(r.kind, "NO_COMMAND_FORK");
+      assert.equal(r.brokerCalls, 1); assert.equal(r.commandCalls, 1); assert.equal(r.unsettled, false);
+    });
+    test("a cross-kind executable cannot substitute an original version observer: " + tool, () => {
+      const r = run(tool + "-cross-kind"); assert.equal(r.result.ok, false); assert.equal(r.retainedOriginal, true); assert.equal(r.namespaceTeardown, true); assert.equal(r.commandCalls, 0);
+    });
+  }
+  test("actual broker exit cannot retire its still-pending original file close", () => {
+    const r = run("broker-close-pending"); assert.equal(r.result.ok, false); assert.equal(r.brokerHasClosed, true); assert.equal(r.retainedOriginalClose, true);
+    assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.unsettled, false);
+  });
   after(() => {
     if (!root) return;
     assert.equal(path.dirname(root), fs.realpathSync(os.tmpdir())); assert.ok(path.basename(root).startsWith("phase30-time-parent-"));
     fs.rmSync(root, { recursive: true, force: true });
   });
   function run(mode) {
-    const digest = binaries[compileFlags[mode] ? mode : "base"];
+    const key = mode.startsWith("ffmpeg-") ? "ffmpeg" : mode.startsWith("ffprobe-") ? "ffprobe" : compileFlags[mode] ? mode : "base";
+    const digest = binaries[mode.endsWith("cross-kind") ? mode : key];
     const result = spawnSync("unshare", ["--pid", "--fork", "--mount-proc", "--kill-child=SIGKILL", "--", process.execPath, __filename, "--namespace-init", root, hostNs, mode, digest], { env: environment, shell: false, encoding: "utf8", timeout: 9000, maxBuffer: 32768, killSignal: "SIGKILL" });
     assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stdout + " " + result.stderr); assert.equal(result.stderr, "");
     assert.equal(result.stdout.trim().split("\n").length, 1); return JSON.parse(result.stdout);

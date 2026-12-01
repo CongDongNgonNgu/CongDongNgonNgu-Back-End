@@ -3,6 +3,9 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { MINIMAL_NATIVE, assertMinimalNativeHost, assertMinimalNativeManifest, assertMinimalNativeVersion } from "./native-identity";
+import { MINIMAL_NATIVE_DISTRIBUTION } from "./native-distribution";
+import { open as openOriginalFile, type FileHandle } from "node:fs/promises";
 import { NATIVE_TIME, assertNativeTimeHost, verifyNativeTimeFiles } from "./native-time";
 
 declare const invocationBrand: unique symbol;
@@ -68,8 +71,12 @@ interface Facts {
   sealed: boolean;
   rejected: boolean;
   gatePending: boolean;
+  preflightPending: boolean;
+  sourceFiles: Set<FileHandle>;
   spawnIntent: boolean;
-  brokerFd?: number;
+  brokerHandle?: FileHandle;
+  brokerClose?: Promise<void>;
+  brokerClosing: boolean;
   child?: ChildProcess;
   control?: Writable;
   challenge?: Challenge;
@@ -99,13 +106,23 @@ const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const environment = Object.freeze({ LANG: "C", LC_ALL: "C" });
 
 /** Trusted internal source port. No constructor I/O or ordinary-runtime activation. */
-export function createNativeTimeObserver(configuration: NativeTimeObserverConfiguration): NativeTimeObserver {
+export function createNativeTimeObserver(configuration: NativeTimeObserverConfiguration): NativeTimeObserver { return createFixedVersionObserver(configuration, "time"); }
+export function createFfmpegVersionObserver(configuration: NativeTimeObserverConfiguration): NativeTimeObserver { return createFixedVersionObserver(configuration, "ffmpeg"); }
+export function createFfprobeVersionObserver(configuration: NativeTimeObserverConfiguration): NativeTimeObserver { return createFixedVersionObserver(configuration, "ffprobe"); }
+function createFixedVersionObserver(configuration: NativeTimeObserverConfiguration, tool: "time" | "ffmpeg" | "ffprobe"): NativeTimeObserver {
+  const nativePin = tool === "time" ? NATIVE_TIME : MINIMAL_NATIVE[tool];
+  const kind = tool === "time" ? "TIME_VERSION" : tool === "ffmpeg" ? "FFMPEG_VERSION" : "FFPROBE_VERSION";
+  const brokerName = tool === "time" ? "native-time-broker" : "native-" + tool + "-version-broker";
+  const validVersion = (text: string): boolean => {
+    if (tool === "time") return text.startsWith("time (GNU Time)");
+    try { assertMinimalNativeVersion(tool, text); return true; } catch { return false; }
+  };
   const config = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256"]);
   if (typeof config.processorsDirectory !== "string" || typeof config.brokerDirectory !== "string" ||
       !isAbsolute(config.processorsDirectory) || !isAbsolute(config.brokerDirectory) ||
       resolve(config.processorsDirectory) !== config.processorsDirectory || resolve(config.brokerDirectory) !== config.brokerDirectory ||
       typeof config.brokerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.brokerSha256)) return unavailable();
-  const processors = config.processorsDirectory, broker = join(config.brokerDirectory, "native-time-broker"), brokerHash = config.brokerSha256;
+  const processors = config.processorsDirectory, broker = join(config.brokerDirectory, brokerName), brokerHash = config.brokerSha256;
   const invocations = new WeakMap<object, Facts>();
   const receipts = new WeakMap<object, { facts: Facts; kind: NativeTimeClosureKind }>();
   const facts = (invocation: NativeTimeInvocation) => {
@@ -115,16 +132,21 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
   function reject(f: Facts, code: Failure) {
     if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
   }
-  function closeFd(f: Facts): boolean {
-    if (f.brokerFd === undefined) return true;
-    const fd = f.brokerFd;
-    f.brokerFd = undefined;
-    try { closeSync(fd); return true; } catch { return false; }
+  function closeBroker(f: Facts): Promise<void> {
+    if (f.brokerClose) return f.brokerClose;
+    const handle = f.brokerHandle;
+    if (!handle) return Promise.resolve();
+    f.brokerClosing = true;
+    f.brokerClose = handle.close().then(() => {
+      f.brokerHandle = undefined; f.brokerClosing = false;
+      finalize(f);
+    }, () => { f.brokerClosing = false; uncertain(f); throw error(); });
+    return f.brokerClose;
   }
   function known(f: Facts, kind: NativeTimeClosureKind) {
     if (f.state === "CLOSED") return true;
     if (f.state === "UNKNOWN") return false;
-    if (!closeFd(f)) { uncertain(f); return false; }
+    if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
     const receipt = Object.freeze({}) as NativeTimeClosure;
     receipts.set(receipt, { facts: f, kind });
     f.state = "CLOSED";
@@ -151,7 +173,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
     f.sealed = true;
     reject(f, code);
     endControl(f);
-    if (!f.spawnIntent && !f.child && !f.gatePending) known(f, "NO_BROKER_DISPATCH");
+    if (!f.spawnIntent && !f.child && !f.gatePending && !f.preflightPending && f.sourceFiles.size === 0 && !f.brokerHandle && !f.brokerClosing) known(f, "NO_BROKER_DISPATCH");
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
@@ -164,12 +186,12 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
   }
   function finalize(f: Facts) {
     if (f.state === "UNKNOWN" || f.state === "CLOSED" || !f.childClosed || !f.terminal ||
-        f.gatePending || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
+        f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || f.brokerHandle || f.brokerClosing || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
     if (f.partial || f.diagnosticBytes || (!f.auditValid && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
       performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
-      f.stdout.toString("utf8").startsWith("time (GNU Time)") && f.stderr.length === 0;
+      validVersion(f.stdout.toString("utf8")) && f.stderr.length === 0;
     if (!known(f, terminal.kind)) return;
     if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version: f.stdout.toString("utf8") }));
     else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
@@ -194,7 +216,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
       if (performance.now() >= limit || !f.control || f.control.destroyed || f.control.writableEnded) return unavailable();
       f.nativeLimit = limit;
       f.permitIntent = true; // Submission uncertainty precedes the actual original write.
-      f.control.write("PERMIT TIME_VERSION 0 " + c.nonce + " " + mapped + "\n");
+      f.control.write("PERMIT " + kind + " 0 " + c.nonce + " " + mapped + "\n");
       live(f);
       if (performance.now() >= limit) throw error("PROCESSING_TIMEOUT");
     } catch (e) {
@@ -211,7 +233,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
       type === "UNKNOWN" ? ["reason", "forked"] : undefined;
     if (!keys) return unavailable();
     const raw = own(value, ["kind", "sequence", "nonce", "status", ...keys]);
-    if (raw.kind !== "TIME_VERSION" || raw.sequence !== 0 || typeof raw.nonce !== "string" || !/^[a-f0-9]{64}$/.test(raw.nonce) || f.terminal) return unavailable();
+    if (raw.kind !== kind || raw.sequence !== 0 || typeof raw.nonce !== "string" || !/^[a-f0-9]{64}$/.test(raw.nonce) || f.terminal) return unavailable();
     if (type === "CHALLENGE") {
       if (f.challenge || !Number.isSafeInteger(raw.clockUs) || !Number.isSafeInteger(raw.guardUs) ||
           (raw.clockUs as number) <= 0 || (raw.guardUs as number) <= (raw.clockUs as number) ||
@@ -266,7 +288,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
       port.once("end", () => {
         f[end] = true;
         if (end === "auditEnd") {
-          f.auditValid = f.auditBytes === NATIVE_TIME.bytes && f.auditHash.digest("hex") === NATIVE_TIME.sha256;
+          f.auditValid = f.auditBytes === nativePin.bytes && f.auditHash.digest("hex") === nativePin.sha256;
           void commandGate(f);
         }
         finalize(f);
@@ -285,7 +307,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
       if (f.partial.length > 511) return unavailable();
     });
     observe(2, "diagnosticEnd", chunk => { f.diagnosticBytes += chunk.length; if (f.diagnosticBytes > 1024) return unavailable(); });
-    observe(4, "auditEnd", chunk => { f.auditBytes += chunk.length; if (f.auditBytes > NATIVE_TIME.bytes) return unavailable(); f.auditHash.update(chunk); });
+    observe(4, "auditEnd", chunk => { f.auditBytes += chunk.length; if (f.auditBytes > nativePin.bytes) return unavailable(); f.auditHash.update(chunk); });
     observe(5, "outEnd", chunk => { if (f.stdout.length + chunk.length > 8192) return unavailable(); f.stdout = Buffer.concat([f.stdout, chunk]); });
     observe(6, "errEnd", chunk => { if (f.stderr.length + chunk.length > 8192) return unavailable(); f.stderr = Buffer.concat([f.stderr, chunk]); });
     child.once("error", () => uncertain(f));
@@ -301,21 +323,70 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
     if (size !== bytes) return unavailable();
     return buffer.subarray(0, bytes);
   }
+  async function ownedSource(f: Facts, file: string, maximum: number, expected?: { bytes: number; sha256: string }, retainBytes = false): Promise<Buffer> {
+    live(f);
+    const handle = await openOriginalFile(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    f.sourceFiles.add(handle);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
+      const hash = createHash("sha256"), buffer = Buffer.alloc(65536), chunks: Buffer[] = [];
+      let size = 0;
+      for (;;) {
+        live(f);
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
+        if (!bytesRead) break;
+        size += bytesRead;
+        if (size > maximum) return unavailable();
+        hash.update(buffer.subarray(0, bytesRead));
+        if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+      }
+      if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
+      return expected && !retainBytes ? Buffer.alloc(0) : Buffer.concat(chunks);
+    } finally {
+      try { await handle.close(); f.sourceFiles.delete(handle); }
+      catch { uncertain(f); throw error(); } // Retain the exact uncertain handle and original promise.
+    }
+  }
   async function execute(f: Facts) {
     try {
       live(f);
       const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
-      assertNativeTimeHost(process.platform, process.arch, glibc);
-      const time = verifyNativeTimeFiles(processors);
-      const sourceFd = openSync(time, constants.O_RDONLY | constants.O_NOFOLLOW);
       let bytes: Buffer;
-      try { bytes = boundedFile(sourceFd, NATIVE_TIME.bytes); } finally { closeSync(sourceFd); }
-      if (sha(bytes) !== NATIVE_TIME.sha256) return unavailable();
-      f.brokerFd = openSync(broker, constants.O_RDONLY | constants.O_NOFOLLOW);
-      const info = fstatSync(f.brokerFd);
-      if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || (info.mode & 0o222)) return unavailable();
-      const code = boundedFile(f.brokerFd, info.size);
-      if (sha(code) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      if (tool === "time") {
+        assertNativeTimeHost(process.platform, process.arch, glibc); const time = verifyNativeTimeFiles(processors);
+        const sourceFd = openSync(time, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try { const info = fstatSync(sourceFd); if (!info.isFile() || info.size !== nativePin.bytes) return unavailable(); bytes = boundedFile(sourceFd, nativePin.bytes); }
+        finally { try { closeSync(sourceFd); } catch { uncertain(f); throw error(); } }
+      }
+      else {
+        assertMinimalNativeHost(process.platform, process.arch, glibc);
+        f.preflightPending = true;
+        try {
+          const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
+          assertMinimalNativeManifest(manifest, process.platform, process.arch);
+          for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+          bytes = await ownedSource(f, join(processors, "bin", tool), nativePin.bytes, nativePin, true);
+        } finally { f.preflightPending = false; }
+        live(f);
+
+      }
+      if (sha(bytes) !== nativePin.sha256) return unavailable();
+      f.preflightPending = true;
+      try {
+        f.brokerHandle = await openOriginalFile(broker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const info = await f.brokerHandle.stat();
+        if (!info.isFile() || info.size < 64 || info.size > 1024 * 1024 || !(info.mode & 0o111) || info.mode & 0o222) return unavailable();
+        const code = Buffer.alloc(info.size + 1); let size = 0;
+        for (;;) {
+          live(f);
+          const { bytesRead } = await f.brokerHandle.read(code, size, code.length - size, size);
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > info.size) return unavailable();
+        }
+        if (size !== info.size || sha(code.subarray(0, size)) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
+      } finally { f.preflightPending = false; }
       live(f);
       f.state = "BROKER_GATE"; f.gatePending = true;
       const pending = f.admitBroker();
@@ -326,17 +397,20 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
       live(f);
       if (performance.now() >= limit) return unavailable();
       f.spawnIntent = true;
-      const child = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", f.brokerFd] });
+      const child = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe", "pipe", "pipe", "pipe", "pipe", f.brokerHandle.fd] });
       f.child = child; f.state = "BROKER_STARTED";
       attach(f, child);
-      if (!closeFd(f)) uncertain(f);
+      const closing = closeBroker(f);
       live(f);
       (child.stdio[3] as Writable).end(bytes);
+      await closing;
+      finalize(f);
     } catch (e) {
       f.gatePending = false;
       reject(f, e instanceof Error && e.message === "PROCESSING_TIMEOUT" ? "PROCESSING_TIMEOUT" : f.signal.aborted ? "PROCESSING_CANCELLED" : "PROCESSING_UNAVAILABLE");
       f.sealed = true;
       endControl(f);
+      try { await closeBroker(f); } catch { uncertain(f); return; }
       if (!f.spawnIntent && !f.child) known(f, "NO_BROKER_DISPATCH");
       else if (!f.child) uncertain(f);
     }
@@ -351,7 +425,7 @@ export function createNativeTimeObserver(configuration: NativeTimeObserverConfig
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
-        used: false, sealed: false, rejected: false, gatePending: false, spawnIntent: false, commandGateStarted: false,
+        used: false, sealed: false, rejected: false, gatePending: false, preflightPending: false, sourceFiles: new Set(), brokerClosing: false, spawnIntent: false, commandGateStarted: false,
         permitIntent: false, nativeStarted: false, childClosed: false, inputClosed: false, controlClosed: false,
         statusEnd: false, diagnosticEnd: false, auditEnd: false, outEnd: false, errEnd: false,
         partial: "", statusBytes: 0, diagnosticBytes: 0, auditBytes: 0, auditHash: createHash("sha256"), auditValid: false,
