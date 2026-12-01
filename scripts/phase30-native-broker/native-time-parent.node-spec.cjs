@@ -3,8 +3,8 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending"]);
-const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending", "sequence-success", "sequence-denied-ffmpeg", "sequence-denied-ffprobe", "sequence-time-late"]);
+const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN", "sequence-time-late": "NATIVE_TIME_TEST_LATE_COMPLETION" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const moduleFile = path.resolve(__dirname, "../../dist/attachments/video-processing/native-time-observer.js");
@@ -26,7 +26,7 @@ async function namespaceInit(args, supervisor = false) {
     const executable = path.join(brokerDirectory, tool === "time" ? "native-time-broker" : "native-" + tool + "-version-broker");
     if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
     const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
-    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js", "source/native-identity.js", "source/native-distribution.js"];
+    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js", "source/native-identity.js", "source/native-distribution.js", "version-broker-pins.json"];
     if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
     for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
     if (mode === "unprivileged" && !supervisor) {
@@ -77,6 +77,38 @@ async function namespaceInit(args, supervisor = false) {
       await Promise.resolve(); await Promise.resolve();
       let foreignRejected = false; try { manager.inspectClosure(offer.ticket, { ...receipt }); } catch { foreignRejected = true; }
       return finish(true, { result, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, foreignRejected, unsettled: manager.hasUnsettled(offer.ticket) });
+    }
+    if (mode.startsWith("sequence-")) {
+      const { createVideoVersionAdmission } = require(path.join(root, "source", "time-version-admission.js"));
+      const pins = JSON.parse(fs.readFileSync(path.join(root, "version-broker-pins.json"), "utf8"));
+      if (Object.keys(pins).length !== 4 || !["time", "ffmpeg", "ffprobe", "lateTime"].every(key => /^[a-f0-9]{64}$/.test(pins[key]))) throw Error("VERSION_PINS");
+      const channel = {}, signal = new AbortController().signal, deadline = performance.now() + 5000, calls = [], results = [], originals = [];
+      let current;
+      const fresh = (phase, ticket, request, limit) => {
+        if (!current || ticket !== current.ticket || request !== current.request || !["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION"].includes(request.kind) || request.sequence !== results.length || !Number.isFinite(limit) || limit > deadline || limit <= performance.now()) throw Error("SEQUENCE_GATE");
+        const previous = calls.find(value => value.sequence === request.sequence); if (previous && previous.limit !== limit) throw Error("SEQUENCE_GATE_RENEWAL");
+        calls.push({ phase, kind: request.kind, sequence: request.sequence, nonce: request.nonce, limit });
+        if (phase === "COMMAND" && (mode === "sequence-denied-ffmpeg" && request.sequence === 1 || mode === "sequence-denied-ffprobe" && request.sequence === 2)) throw Error("DENIED");
+        return Promise.resolve(limit);
+      };
+      const manager = createVideoVersionAdmission({ owner: {}, channel, signal, deadline,
+        configuration: { processorsDirectory: path.join(root, "processors"), brokerDirectory: path.join(root, mode === "sequence-time-late" ? mode : "version-sequence"), timeBrokerSha256: mode === "sequence-time-late" ? pins.lateTime : pins.time, ffmpegVersionBrokerSha256: pins.ffmpeg, ffprobeVersionBrokerSha256: pins.ffprobe },
+        admitBroker: (ticket, request, limit) => fresh("BROKER", ticket, request, limit),
+        admitCommand: (ticket, request, limit) => fresh("COMMAND", ticket, request, limit) });
+      let retainedAfterForeground = false, successorDeniedBeforeOriginal = false;
+      for (let sequence = 0; sequence < 3; sequence++) {
+        const offer = manager.offerNextVersion(); current = offer;
+        if (offer.request.kind !== ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION"][sequence] || offer.request.sequence !== sequence) throw Error("SEQUENCE_OFFER");
+        const original = manager.observeOriginal(offer.ticket); await manager.request(channel, offer.request);
+        const result = await manager.result(offer.ticket).then(value => ({ ok: true, version: value.version }), e => ({ ok: false, code: e.message }));
+        if (!result.ok) { retainedAfterForeground = manager.hasUnsettled(offer.ticket); try { manager.offerNextVersion(); } catch { successorDeniedBeforeOriginal = true; } }
+        const receipt = await original; originals.push({ ticket: offer.ticket, receipt });
+        results.push({ result, kind: manager.inspectClosure(offer.ticket, receipt), unsettled: manager.hasUnsettled(offer.ticket) });
+        if (!result.ok) break;
+      }
+      let unsupportedDenied = false, foreignReceiptDenied = false; try { manager.offerNextVersion(); } catch { unsupportedDenied = true; }
+      if (originals.length > 1) try { manager.inspectClosure(originals[0].ticket, originals[1].receipt); } catch { foreignReceiptDenied = true; }
+      return finish(true, { results, calls, foreignReceiptDenied, versionsComplete: manager.versionsComplete, state: manager.state, unsupportedDenied, retainedAfterForeground, successorDeniedBeforeOriginal });
     }
     let releaseBrokerClose, brokerCloseReached = false, brokerHasClosed = false;
     if (mode === "broker-close-pending") {
@@ -166,7 +198,6 @@ else {
       const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
       fs.writeFileSync(path.join(root, relative), bytes, { flag: "wx", mode: 0o444 });
     }
-    fs.writeFileSync(path.join(root, "source-receipt.json"), JSON.stringify(receipt), { flag: "wx", mode: 0o444 });
     const processors = path.join(root, "processors");
     fs.mkdirSync(path.join(processors, "bin"), { recursive: true, mode: 0o755 });
     fs.mkdirSync(path.join(processors, "source", "time"), { recursive: true, mode: 0o755 });
@@ -213,6 +244,14 @@ else {
       fs.chmodSync(executable, 0o555);
       binaries[mode] = hash(fs.readFileSync(executable));
     }
+    const common = path.join(root, "version-sequence"); fs.mkdirSync(common, { mode: 0o755 });
+    fs.copyFileSync(packaged.binaryPath, path.join(common, "native-time-broker")); fs.chmodSync(path.join(common, "native-time-broker"), 0o555);
+    for (const directory of [common, path.join(root, "sequence-time-late")]) for (const tool of ["ffmpeg", "ffprobe"]) {
+      const destination = path.join(directory, "native-" + tool + "-version-broker"); fs.copyFileSync(packagedTools[tool].binaryPath, destination); fs.chmodSync(destination, 0o555);
+    }
+    const pins = Buffer.from(JSON.stringify({ time: binaries.base, ffmpeg: binaries.ffmpeg, ffprobe: binaries.ffprobe, lateTime: binaries["sequence-time-late"] }));
+    fs.writeFileSync(path.join(root, "version-broker-pins.json"), pins, { flag: "wx", mode: 0o444 }); receipt["version-broker-pins.json"] = hash(pins);
+    fs.writeFileSync(path.join(root, "source-receipt.json"), JSON.stringify(receipt), { flag: "wx", mode: 0o444 });
   });
   test("actual first command binds both original fresh gates and opaque retirement to its parent ticket", () => {
     const r = run("binding-success"); assert.equal(r.result.ok, true); assert.match(r.result.version, /^time \(GNU Time\)/);
@@ -243,6 +282,23 @@ else {
   test("actual broker exit cannot retire its still-pending original file close", () => {
     const r = run("broker-close-pending"); assert.equal(r.result.ok, false); assert.equal(r.brokerHasClosed, true); assert.equal(r.retainedOriginalClose, true);
     assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.unsettled, false);
+  });
+  test("actual parent completes the three fixed versions in order without granting remaining commands", () => {
+    const r = run("sequence-success"); assert.equal(r.results.length, 3); assert.equal(r.versionsComplete, true); assert.equal(r.state, "PROTOCOL_OPEN"); assert.equal(r.unsupportedDenied, true); assert.equal(r.foreignReceiptDenied, true);
+    for (const [sequence, kind] of ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION"].entries()) {
+      assert.equal(r.results[sequence].result.ok, true); assert.equal(r.results[sequence].kind, "COMMAND_CLOSED"); assert.equal(r.results[sequence].unsettled, false);
+      assert.deepEqual(r.calls.slice(sequence * 2, sequence * 2 + 2).map(value => [value.phase, value.kind, value.sequence]), [["BROKER", kind, sequence], ["COMMAND", kind, sequence]]);
+    }
+    assert.equal(new Set(r.calls.map(value => value.nonce)).size, 3);
+  });
+  for (const [tool, count] of [["ffmpeg", 2], ["ffprobe", 3]]) test("actual denial seals the version sequence at " + tool, () => {
+    const r = run("sequence-denied-" + tool); assert.equal(r.results.length, count); assert.equal(r.results[count - 1].result.ok, false); assert.equal(r.results[count - 1].kind, "NO_COMMAND_FORK");
+    assert.equal(r.calls.length, count * 2); assert.equal(r.versionsComplete, false); assert.equal(r.state, "SEALED_CLOSED"); assert.equal(r.unsupportedDenied, true); assert.equal(r.successorDeniedBeforeOriginal, true);
+  });
+  test("a late actual Time closure cannot advance the next version after foreground timeout", () => {
+    const r = run("sequence-time-late"); assert.equal(r.results.length, 1); assert.equal(r.results[0].result.ok, false); assert.equal(r.results[0].result.code, "PROCESSING_TIMEOUT");
+    assert.equal(r.results[0].kind, "COMMAND_CLOSED"); assert.equal(r.results[0].unsettled, false); assert.equal(r.calls.length, 2);
+    assert.equal(r.retainedAfterForeground, true); assert.equal(r.successorDeniedBeforeOriginal, true); assert.equal(r.versionsComplete, false); assert.equal(r.state, "SEALED_CLOSED");
   });
   after(() => {
     if (!root) return;
