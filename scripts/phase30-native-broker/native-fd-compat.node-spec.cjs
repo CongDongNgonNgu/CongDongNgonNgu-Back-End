@@ -33,9 +33,14 @@ function namespaceInit(args){
   const {measuredNativeInvocation,parseCompletedNativePeak}=require(path.join(compiled,'video-processing','native-memory.js'));
   const {NATIVE_TIME}=require(path.join(compiled,'video-processing','native-time.js')),{MINIMAL_NATIVE}=require(path.join(compiled,'video-processing','native-identity.js'));
   const open=[];const own=(file,flags,mode=0o600)=>{const fd=fs.openSync(file,flags,mode);open.push(fd);return fd;},close=fd=>{fs.closeSync(fd);open.splice(open.indexOf(fd),1);};
-  const time=own(path.join(processors,'bin','time'),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),native={};
-  if(hash(heldBytes(time,NATIVE_TIME.bytes))!==NATIVE_TIME.sha256)throw Error('TIME_PIN');
-  for(const name of ['ffmpeg','ffprobe']){const fd=own(path.join(processors,'bin',name),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),pin=MINIMAL_NATIVE[name];if(hash(heldBytes(fd,pin.bytes))!==pin.sha256)throw Error('NATIVE_PIN');native[name]={fd,identity:fs.fstatSync(fd)};}
+  function stagedExecutable(name,pin){
+   const original=own(path.join(processors,'bin',name),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),bytes=heldBytes(original,pin.bytes);
+   if(bytes.length!==pin.bytes||hash(bytes)!==pin.sha256)throw Error('ORIGINAL_EXECUTABLE_PIN');
+   const staged=path.join(root,'pinned-'+name);fs.writeFileSync(staged,bytes,{flag:'wx',mode:0o555});fs.chmodSync(staged,0o555);close(original);
+   const fd=own(staged,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);if(hash(heldBytes(fd,pin.bytes))!==pin.sha256||(fs.fstatSync(fd).mode&0o777)!==0o555)throw Error('STAGED_EXECUTABLE_PIN_MODE');return fd;
+  }
+  const time=stagedExecutable('time',NATIVE_TIME),native={};
+  for(const name of ['ffmpeg','ffprobe']){const fd=stagedExecutable(name,MINIMAL_NATIVE[name]);native[name]={fd,identity:fs.fstatSync(fd)};}
   const sourcePath=path.join(root,'source'),sourceHeld=path.join(root,'held-source'),normalPath=path.join(root,'normal'),normalHeld=path.join(root,'held-normal'),thumbPath=path.join(root,'thumb');
   const source=fixture(mode==='audio-pipeline'),structure=validateMp4Structure(source,declaration);fs.writeFileSync(sourcePath,source,{flag:'wx',mode:0o644});fs.chmodSync(sourcePath,0o644);
   const input=own(sourcePath,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),inputIdentity=fs.fstatSync(input);
@@ -49,7 +54,7 @@ function namespaceInit(args){
    sameInode(native[name].fd,native[name].identity);if(inputFd!==undefined)offsetZero(inputFd);
    const invocation=measuredNativeInvocation('/proc/self/fd/7',args,'/proc/self/fd/5','linux','/proc/self/fd/6');
    const result=spawnSync(invocation.executable,invocation.args,{cwd:root,env:{...environment,TMPDIR:root},shell:false,encoding:'utf8',timeout:1500,maxBuffer:131072,killSignal:'SIGKILL',...(unprivileged?{uid:65534,gid:65534}:{}),stdio:['ignore','pipe','pipe',inputFd??'ignore',outputFd??'ignore',metric,time,native[name].fd]});
-   if(result.error||result.signal!==null)throw Error('COMPAT_COMMAND_UNCERTAIN_'+stage);
+   if(result.error||result.signal!==null)throw Error('COMPAT_COMMAND_UNCERTAIN_'+stage+':'+(typeof result.error?.code==='string'&&/^[A-Z0-9_]+$/.test(result.error.code)?result.error.code:'NO_ERROR_CODE')+':'+(result.signal||'NO_SIGNAL'));
    if(inputFd!==undefined){sameInode(inputFd,inputIdentity);offsetZero(inputFd);}if(outputFd!==undefined){sameInode(outputFd,outIdentity);offsetZero(outputFd);}
    const peak=parseCompletedNativePeak(heldBytes(metric,128));peaks.push(peak);stages.push(stage);close(metric);return result;
   }
