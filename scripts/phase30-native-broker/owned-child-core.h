@@ -47,12 +47,16 @@ static void discover(void) {
   while (*cursor) {
     while (*cursor == ' ' || *cursor == '\n' || *cursor == '\t') cursor++;
     if (!*cursor) break;
-    char *end;
-    errno = 0;
-    long pid = strtol(cursor, &end, 10);
-    if (end == cursor || errno || pid < 1 || pid > 2147483647L || (*end && *end != ' ' && *end != '\n' && *end != '\t')) unknown("HINT_FORMAT");
+    unsigned pid = 0;
+    if (*cursor < '0' || *cursor > '9') unknown("HINT_FORMAT");
+    do {
+      unsigned digit = (unsigned)(*cursor - '0');
+      if (pid > (2147483647u - digit) / 10u) unknown("HINT_FORMAT");
+      pid = pid * 10u + digit;
+      cursor++;
+    } while (*cursor >= '0' && *cursor <= '9');
+    if (!pid || (*cursor && *cursor != ' ' && *cursor != '\n' && *cursor != '\t')) unknown("HINT_FORMAT");
     add((pid_t)pid);
-    cursor = end;
   }
 }
 
