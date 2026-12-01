@@ -352,7 +352,7 @@ int main(int argc, char **argv) {
     if (!now) unknown("CLOCK_FAILURE");
     if (now >= guard) stopped = true;
     if (no_children() && root_reaped && stdout_eof && stderr_eof) {
-      const char prefix[] = "time (GNU Time)";
+      const char prefix[] = BROKER_VERSION_PREFIX;
       bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
       printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
       fflush(stdout);
