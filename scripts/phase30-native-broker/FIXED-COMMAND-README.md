@@ -1,6 +1,6 @@
 # Fixed self-command observation experiment
 
-This is an isolated Linux feasibility experiment, not a production broker, selected OS design, VIDEO worker adapter, finalizer grant, provider proof or deployment acceptance. It does not modify the PR119 self-tree probe, the finite VIDEO protocol or runtime/CI files.
+This is an isolated Linux feasibility experiment, not a production broker, selected OS design, VIDEO worker adapter, finalizer grant, provider proof or deployment acceptance. It leaves the PR119 self-tree probe, finite VIDEO protocol and runtime paths unchanged. An explicit reviewed owned-Linux CI step runs this standalone experiment.
 
 ## Run and containment
 
@@ -12,7 +12,7 @@ sudo -n env -u NODE_OPTIONS -u NODE_PATH /absolute/node --test /absolute/reposit
 
 The whole host Node harness must be root. It compiles ONLY the adjacent fixed C source with strict C11 warnings into a fresh owned temporary directory, then directly owns each `unshare --pid --fork --mount-proc --kill-child=SIGKILL` process. Host timeout SIGKILL targets that original namespace holder; no nested sudo or host numeric PID/PGID signalling is used. Namespace PID 1 checks Linux/uid0/PID1, a PID namespace different from the captured host namespace, and the exact owned binary realpath/hash. Child environments contain only fixed PATH and C locale. Its five-second watchdog exits only that namespace. UNKNOWN brokers remain alive until that namespace owner exits. Namespace teardown is containment, never a successful observation result.
 
-Local Windows verification is `node --check` only. Linux compilation and all actual kernel test results are **NOT_RUN_LINUX** until a real reviewed run. Unsupported hosts fail explicitly, never skip green. No executable RED/GREEN was fabricated on Windows.
+Local Windows verification is `node --check` only. Local Linux compilation/kernel results remain **NOT_RUN_LINUX**. Separately, actual CI46594221917 job142459224227 compiled the strict C11 source and passed all14 kernel cases with0skipped in1542.179067ms. That full CI was later superseded/cancelled when the reviewed dependency-audit repair was incorporated; it is not a whole-job green receipt. Exact final-head CI remains required. Unsupported hosts fail explicitly, never skip green. No executable RED/GREEN was fabricated on Windows.
 
 ## Closed topology and truth
 
