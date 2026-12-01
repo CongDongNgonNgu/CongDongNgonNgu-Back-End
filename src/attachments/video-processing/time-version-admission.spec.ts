@@ -38,3 +38,14 @@ it("seals and retires the original unused invocation on a wrong request channel"
   expect(manager.state).toBe("SEALED_CLOSED");
   expect(input.admitBroker).not.toHaveBeenCalled();
 });
+
+it("closes a real pre-dispatch host/artifact failure without invoking either fresh gate", async () => {
+  const input = options(), manager = createTimeVersionAdmission(input), offer = manager.offerTime();
+  await manager.request(input.channel, offer.request);
+  await expect(manager.result(offer.ticket)).rejects.toThrow("PROCESSING_UNAVAILABLE");
+  const receipt = await manager.observeOriginal(offer.ticket); await tick();
+  expect(manager.inspectClosure(offer.ticket, receipt)).toBe("NO_BROKER_DISPATCH");
+  expect(manager.state).toBe("SEALED_CLOSED");
+  expect(input.admitBroker).not.toHaveBeenCalled();
+  expect(input.admitCommand).not.toHaveBeenCalled();
+});
