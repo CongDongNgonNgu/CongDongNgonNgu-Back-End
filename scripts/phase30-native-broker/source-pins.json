@@ -4,8 +4,23 @@
   "members": [
     {
       "file": "native-time-probe.c",
-      "bytes": 14350,
-      "sha256": "4bc500822b5d78f86a515a2620c5a8060678eaa8bd163e585584c07513e34d37"
+      "bytes": 236,
+      "sha256": "4952631cba9482b386e0a15ff4f645a90620a8767c94858f9bcf9bd3e7d9f6b0"
+    },
+    {
+      "file": "native-ffmpeg-version-probe.c",
+      "bytes": 241,
+      "sha256": "f5b94585f0cfdd539171e6b587fa1e7c6dfdb2babea2e9ed05c42ea3c7d69d20"
+    },
+    {
+      "file": "native-ffprobe-version-probe.c",
+      "bytes": 243,
+      "sha256": "0fc3c034990376d7012a311f270dad20c9d1f10c2f0b5aad03c7e0344c339b98"
+    },
+    {
+      "file": "native-version-core.h",
+      "bytes": 14381,
+      "sha256": "fa9c02697983a16cae35599092f4f577cec11fe6f2d7357c6bac8d26b35815bf"
     },
     {
       "file": "owned-child-core.h",

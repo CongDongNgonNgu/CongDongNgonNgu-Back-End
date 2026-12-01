@@ -4,6 +4,12 @@ const fs = require("node:fs/promises"), path = require("node:path"), os = requir
 const { spawn } = require("node:child_process");
 const sourcePins = require("./phase30-native-broker/source-pins.json");
 const PINS = Object.freeze(sourcePins.members.map(x => Object.freeze({ ...x })));
+const BROKERS = Object.freeze({
+  TIME_VERSION: Object.freeze({ name: "native-time-broker", entry: "native-time-probe.c" }),
+  FFMPEG_VERSION: Object.freeze({ name: "native-ffmpeg-version-broker", entry: "native-ffmpeg-version-probe.c" }),
+  FFPROBE_VERSION: Object.freeze({ name: "native-ffprobe-version-broker", entry: "native-ffprobe-version-probe.c" }),
+});
+function brokerSpec(kind) { if (typeof kind !== "string" || !Object.hasOwn(BROKERS, kind)) throw Error("BROKER_KIND"); return BROKERS[kind]; }
 const FLAGS = Object.freeze(["-std=c11", "-D_FORTIFY_SOURCE=2", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-march=x86-64", "-mtune=generic", "-fPIE", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack"]);
 const sha = b => crypto.createHash("sha256").update(b).digest("hex");
 const fail = code => { throw Error(code); };
@@ -44,24 +50,25 @@ async function boundedFile(file, limit) {
     return bytes.subarray(0, bytesRead);
   } finally { await handle.close(); }
 }
-async function verifyPackage(directory, approvedHash) {
+async function verifyPackage(directory, approvedHash, kind = "TIME_VERSION") {
+  const spec = brokerSpec(kind);
   if (typeof approvedHash !== "string" || !/^[a-f0-9]{64}$/.test(approvedHash)) fail("BROKER_APPROVED_PIN_REQUIRED");
   const root = await fs.realpath(directory);
   if (root !== directory) fail("BROKER_PACKAGE_PATH");
-  const manifest = JSON.parse((await boundedFile(path.join(root, "native-time-broker-manifest.json"), 16384)).toString("utf8"));
+  const manifest = JSON.parse((await boundedFile(path.join(root, spec.name + "-manifest.json"), 16384)).toString("utf8"));
   if (!closedRecord(manifest, ["format", "role", "platform", "arch", "minimumKernel", "minimumGlibc", "binary", "sources", "abi", "compiler"]) || !closedRecord(manifest.binary, ["path", "bytes", "sha256"]) || !closedRecord(manifest.abi, ["needed", "interpreter", "maximumGlibc", "observedVersions"]) || !closedRecord(manifest.compiler, ["path", "sha256", "version", "flags"])) fail("BROKER_PACKAGE_MANIFEST");
-  if (manifest.format !== 1 || manifest.role !== "TIME_VERSION_BROKER" || manifest.platform !== "linux" || manifest.arch !== "x64" ||
-      manifest.minimumKernel !== "6.3" || manifest.minimumGlibc !== "2.34" || manifest.binary?.path !== "bin/native-time-broker" ||
+  if (manifest.format !== 1 || manifest.role !== kind + "_BROKER" || manifest.platform !== "linux" || manifest.arch !== "x64" ||
+      manifest.minimumKernel !== "6.3" || manifest.minimumGlibc !== "2.34" || manifest.binary?.path !== "bin/" + spec.name ||
       manifest.binary.sha256 !== approvedHash || !Number.isSafeInteger(manifest.binary.bytes) || manifest.binary.bytes < 64 || manifest.binary.bytes > 1024 * 1024 ||
       manifest.abi?.maximumGlibc !== "2.34" || !Array.isArray(manifest.abi.observedVersions) || !manifest.abi.observedVersions.length || !manifest.abi.observedVersions.every(supportedGlibc) || manifest.abi?.interpreter !== "/lib64/ld-linux-x86-64.so.2" || JSON.stringify(manifest.abi.needed) !== '["libc.so.6"]' ||
       manifest.compiler.path !== "/usr/bin/cc" || JSON.stringify(manifest.compiler?.flags) !== JSON.stringify(FLAGS) || !/^[a-f0-9]{64}$/.test(manifest.compiler?.sha256 || "") ||
       !/^[0-9]+(?:\.[0-9]+){0,3}$/.test(manifest.compiler?.version || "")) fail("BROKER_PACKAGE_MANIFEST");
   if (JSON.stringify(manifest.sources) !== JSON.stringify(PINS)) fail("BROKER_PACKAGE_SOURCE_MANIFEST");
   for (const pin of PINS) {
-    const bytes = await boundedFile(path.join(root, "source", "native-time-broker", pin.file), pin.bytes);
+    const bytes = await boundedFile(path.join(root, "source", spec.name, pin.file), pin.bytes);
     if (bytes.length !== pin.bytes || sha(bytes) !== pin.sha256 || !bytes.equals(canonicalSource(bytes, pin))) fail("BROKER_PACKAGE_SOURCE");
   }
-  const binaryPath = path.join(root, "bin", "native-time-broker"), info = await fs.lstat(binaryPath);
+  const binaryPath = path.join(root, "bin", spec.name), info = await fs.lstat(binaryPath);
   const bytes = await boundedFile(binaryPath, 1024 * 1024);
   if (!info.isFile() || info.isSymbolicLink() || !(info.mode & 0o111) || info.mode & 0o222 || bytes.length !== manifest.binary.bytes ||
       sha(bytes) !== approvedHash || bytes.subarray(0, 6).toString("hex") !== "7f454c460201" || bytes.readUInt16LE(16) !== 3 || bytes.readUInt16LE(18) !== 62) fail("BROKER_PACKAGE_BINARY");
@@ -90,6 +97,7 @@ function runTool(executable, args, cwd) {
   });
 }
 async function packageBroker(options = {}) {
+  const kind = options.kind === undefined ? "TIME_VERSION" : options.kind, spec = brokerSpec(kind);
   if ((options.platform || process.platform) !== "linux" || (options.arch || process.arch) !== "x64") fail("BROKER_BUILD_PLATFORM");
   const root = options.root || path.resolve(__dirname, ".."), destination = path.join(root, "dist", "attachments", "processors");
   if (!path.isAbsolute(root) || await fs.realpath(destination) !== destination) fail("BROKER_BUILD_PATH");
@@ -97,7 +105,7 @@ async function packageBroker(options = {}) {
     const dir = path.join(destination, relative), info = await fs.lstat(dir);
     if (!info.isDirectory() || info.isSymbolicLink() || await fs.realpath(dir) !== dir) fail("BROKER_BUILD_PATH");
   }
-  for (const relative of ["bin/native-time-broker", "native-time-broker-manifest.json", "source/native-time-broker"]) {
+  for (const relative of ["bin/" + spec.name, spec.name + "-manifest.json", "source/" + spec.name]) {
     try { await fs.lstat(path.join(destination, relative)); fail("BROKER_PACKAGE_EXISTS"); } catch (e) { if (e.code !== "ENOENT") throw e; }
   }
   const sources = await Promise.all(PINS.map(async pin => canonicalSource(await boundedFile(path.join(root, "scripts", "phase30-native-broker", pin.file), 128 * 1024), pin)));
@@ -110,21 +118,21 @@ async function packageBroker(options = {}) {
     const compilerBytes = await boundedFile(compiler, 32 * 1024 * 1024);
     const version = (await runTool("/usr/bin/cc", ["-dumpfullversion", "-dumpversion"], temporary)).trim();
     if (!/^[0-9]+(?:\.[0-9]+){0,3}$/.test(version)) fail("BROKER_COMPILER_IDENTITY");
-    await runTool("/usr/bin/cc", [...FLAGS, "native-time-probe.c", "-o", "native-time-broker"], temporary);
+    await runTool("/usr/bin/cc", [...FLAGS, spec.entry, "-o", "native-time-broker"], temporary);
     const candidate = path.join(temporary, "native-time-broker"), bytes = await boundedFile(candidate, 1024 * 1024);
     if (bytes.subarray(0, 6).toString("hex") !== "7f454c460201" || bytes.readUInt16LE(16) !== 3 || bytes.readUInt16LE(18) !== 62) fail("BROKER_ABI_HEADER");
     const report = {};
     for (const [key, flag] of [["header", "--file-header"], ["program", "--program-headers"], ["dynamic", "--dynamic"], ["versions", "--version-info"]]) report[key] = await runTool("/usr/bin/readelf", ["--wide", flag, candidate], temporary);
     const abi = inspectAbi(report), binaryHash = sha(bytes);
-    const manifest = { format: 1, role: "TIME_VERSION_BROKER", platform: "linux", arch: "x64", minimumKernel: "6.3", minimumGlibc: "2.34",
-      binary: { path: "bin/native-time-broker", bytes: bytes.length, sha256: binaryHash }, sources: PINS,
+    const manifest = { format: 1, role: kind + "_BROKER", platform: "linux", arch: "x64", minimumKernel: "6.3", minimumGlibc: "2.34",
+      binary: { path: "bin/" + spec.name, bytes: bytes.length, sha256: binaryHash }, sources: PINS,
       abi, compiler: { path: "/usr/bin/cc", sha256: sha(compilerBytes), version, flags: FLAGS } };
     // All writes are exclusive; failures preserve partial ownership rather than deleting foreign paths.
-    await fs.mkdir(path.join(destination, "source", "native-time-broker"), { mode: 0o755 });
-    for (let i = 0; i < PINS.length; i++) await fs.writeFile(path.join(destination, "source", "native-time-broker", PINS[i].file), sources[i], { flag: "wx", mode: 0o444 });
-    await fs.writeFile(path.join(destination, "bin", "native-time-broker"), bytes, { flag: "wx", mode: 0o555 });
-    await fs.writeFile(path.join(destination, "native-time-broker-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o444 });
-    result = await verifyPackage(destination, binaryHash); // Consistency only, not external runtime approval.
+    await fs.mkdir(path.join(destination, "source", spec.name), { mode: 0o755 });
+    for (let i = 0; i < PINS.length; i++) await fs.writeFile(path.join(destination, "source", spec.name, PINS[i].file), sources[i], { flag: "wx", mode: 0o444 });
+    await fs.writeFile(path.join(destination, "bin", spec.name), bytes, { flag: "wx", mode: 0o555 });
+    await fs.writeFile(path.join(destination, spec.name + "-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o444 });
+    result = await verifyPackage(destination, binaryHash, kind); // Consistency only, not external runtime approval.
   } catch (e) { primary = e; retain = e.toolUncertain === true; }
   if (!retain) {
     try {
