@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin"]);
+const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort"]);
 const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -25,7 +25,7 @@ async function namespaceInit(args, supervisor = false) {
     const executable = path.join(brokerDirectory, "native-time-broker");
     if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
     const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
-    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js"];
+    const sourceNames = ["observer-harness.cjs", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js"];
     if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
     for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
     if (mode === "unprivileged" && !supervisor) {
@@ -40,6 +40,43 @@ async function namespaceInit(args, supervisor = false) {
     const { createNativeTimeObserver } = require(path.join(root, "source", "native-time-observer.js"));
     // Legacy synchronous native verification may not be called by this source port.
     childProcess.spawnSync = () => { throw Error("FORBIDDEN_SYNC_NATIVE"); };
+    if (mode.startsWith("binding-")) {
+      const { createTimeVersionAdmission } = require(path.join(root, "source", "time-version-admission.js"));
+      const channel = {}, calls = [], abort = new AbortController(), deadline = performance.now() + 800;
+      let originalTicket, originalRequest, releaseGate;
+      const pending = new Promise(resolve => { releaseGate = resolve; });
+      const fresh = (phase, ticket, request) => {
+        if (ticket !== originalTicket || request.kind !== "TIME_VERSION" || request.sequence !== 0 || request.nonce !== originalRequest.nonce) throw Error("BOUND_TICKET_REQUEST");
+        calls.push(phase);
+        if (mode === "binding-denied" && phase === "COMMAND") throw Error("DENIED");
+        if (mode === "binding-pending-gate-abort" && phase === "COMMAND") return pending;
+        return Promise.resolve(deadline);
+      };
+      const manager = createTimeVersionAdmission({ owner: {}, channel, signal: abort.signal, deadline,
+        configuration: { processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: brokerHash },
+        admitBroker: (ticket, request) => fresh("BROKER", ticket, request),
+        admitCommand: (ticket, request) => fresh("COMMAND", ticket, request) });
+      const offer = manager.offerTime(); originalTicket = offer.ticket; originalRequest = offer.request;
+      const original = manager.observeOriginal(offer.ticket);
+      let settled = false; void original.then(() => { settled = true; });
+      await manager.request(channel, offer.request);
+      if (mode === "binding-pending-gate-abort") {
+        const bound = performance.now() + 500;
+        while (!calls.includes("COMMAND")) { if (performance.now() >= bound) throw Error("BOUND_GATE_TIMEOUT"); await new Promise(resolve => setTimeout(resolve, 1)); }
+        abort.abort();
+        const result = await manager.result(offer.ticket).then(() => ({ ok: true }), e => ({ ok: false, code: e.message }));
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const retainedPendingGate = !settled && manager.hasUnsettled(offer.ticket);
+        releaseGate(deadline);
+        const receipt = await original; await Promise.resolve(); await Promise.resolve();
+        return finish(true, { result, retainedPendingGate, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, unsettled: manager.hasUnsettled(offer.ticket) });
+      }
+      const result = await manager.result(offer.ticket).then(value => ({ ok: true, version: value.version }), e => ({ ok: false, code: e.message }));
+      const receipt = await original;
+      await Promise.resolve(); await Promise.resolve();
+      let foreignRejected = false; try { manager.inspectClosure(offer.ticket, { ...receipt }); } catch { foreignRejected = true; }
+      return finish(true, { result, kind: manager.inspectClosure(offer.ticket, receipt), state: manager.state, calls, foreignRejected, unsettled: manager.hasUnsettled(offer.ticket) });
+    }
     const observer = createNativeTimeObserver({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
     const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : 800);
     let brokerCalls = 0, commandCalls = 0, releaseGate;
@@ -94,7 +131,7 @@ else {
     hostNs = fs.readlinkSync("/proc/self/ns/pid");
     root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
     fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
-    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js") };
+    const staged = { "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js"), "source/time-version-admission.js": path.join(path.dirname(timeFile), "time-version-admission.js"), "source/video-command-admission.js": path.join(path.dirname(timeFile), "video-command-admission.js") };
     const receipt = {};
     for (const [relative, original] of Object.entries(staged)) {
       const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
@@ -122,6 +159,19 @@ else {
       fs.chmodSync(executable, 0o555);
       binaries[mode] = hash(fs.readFileSync(executable));
     }
+  });
+  test("actual first command binds both original fresh gates and opaque retirement to its parent ticket", () => {
+    const r = run("binding-success"); assert.equal(r.result.ok, true); assert.match(r.result.version, /^time \(GNU Time\)/);
+    assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.state, "PROTOCOL_OPEN"); assert.deepEqual(r.calls, ["BROKER", "COMMAND"]);
+    assert.equal(r.unsettled, false); assert.equal(r.foreignRejected, true);
+  });
+  test("the actual bound original gate remains owned after cancellation and broker exit", () => {
+    const r = run("binding-pending-gate-abort"); assert.equal(r.result.ok, false); assert.equal(r.retainedPendingGate, true);
+    assert.equal(r.kind, "NO_COMMAND_FORK"); assert.equal(r.state, "SEALED_CLOSED"); assert.equal(r.unsettled, false);
+  });
+  test("a denied bound command retires without a successor or success", () => {
+    const r = run("binding-denied"); assert.equal(r.result.ok, false); assert.equal(r.kind, "NO_COMMAND_FORK");
+    assert.equal(r.state, "SEALED_CLOSED"); assert.deepEqual(r.calls, ["BROKER", "COMMAND"]); assert.equal(r.unsettled, false);
   });
   after(() => {
     if (!root) return;

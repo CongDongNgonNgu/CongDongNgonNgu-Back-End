@@ -30,6 +30,7 @@ export interface VideoCommandOffer {
 export interface VideoCommandPermit extends VideoCommandRequest {
   readonly deadline: number;
 }
+export type VideoCommandOriginalKind = "COMMAND_CLOSED" | "NO_COMMAND_FORK" | "NO_BROKER_DISPATCH";
 export interface VideoCommandAdmissionOptions {
   readonly owner: object;
   readonly channel: object;
@@ -46,7 +47,9 @@ export interface VideoCommandAdmissionOptions {
     permit: Readonly<VideoCommandPermit>,
   ) => void;
   /** Future trusted ORIGINAL observer, not an IPC completion message or OS attestation here. */
-  readonly observeOriginalClose: (ticket: VideoCommandTicket) => Promise<void>;
+  readonly observeOriginalClose: (ticket: VideoCommandTicket) => Promise<unknown>;
+  /** Trusted owner-bound inspection of the actual original receipt, never worker IPC. */
+  readonly inspectOriginalClose: (ticket: VideoCommandTicket, receipt: unknown) => VideoCommandOriginalKind;
 }
 export interface VideoCommandAdmission {
   readonly state: VideoCommandProtocolState;
@@ -83,6 +86,7 @@ interface Current {
   gatePending: boolean;
   observerPending: boolean;
   closeKnown: boolean;
+  commandClosed: boolean;
   observerUncertain: boolean;
   sendUncertain: boolean;
   sendIntent: boolean;
@@ -103,6 +107,7 @@ export function createVideoCommandAdmission(
     "admit",
     "sendPermit",
     "observeOriginalClose",
+    "inspectOriginalClose",
   ]);
   const {
     owner,
@@ -112,6 +117,7 @@ export function createVideoCommandAdmission(
     admit,
     sendPermit,
     observeOriginalClose,
+    inspectOriginalClose,
   } = own;
   if (
     !owner ||
@@ -126,6 +132,7 @@ export function createVideoCommandAdmission(
     typeof admit !== "function" ||
     typeof sendPermit !== "function" ||
     typeof observeOriginalClose !== "function" ||
+    typeof inspectOriginalClose !== "function" ||
     owners.has(owner)
   )
     return unavailable();
@@ -168,7 +175,8 @@ export function createVideoCommandAdmission(
       current === entry &&
       !entry.gatePending &&
       entry.sendReturned &&
-      entry.closeKnown
+      entry.closeKnown &&
+      entry.commandClosed
     ) {
       current = undefined;
       index++;
@@ -202,6 +210,7 @@ export function createVideoCommandAdmission(
         gatePending: false,
         observerPending: true,
         closeKnown: false,
+        commandClosed: false,
         observerUncertain: false,
         sendUncertain: false,
         sendIntent: false,
@@ -213,9 +222,19 @@ export function createVideoCommandAdmission(
         const observed: unknown = observeOriginalClose(ticket);
         if (!(observed instanceof Promise)) return unavailable();
         void observed.then(
-          () => {
+          (receipt: unknown) => {
             entry.observerPending = false;
+            let kind: unknown;
+            try { kind = inspectOriginalClose(ticket, receipt); } catch { /* Invalid capability stays uncertain. */ }
+            if (!["COMMAND_CLOSED", "NO_COMMAND_FORK", "NO_BROKER_DISPATCH"].includes(kind as string)) {
+              entry.observerUncertain = true;
+              seal();
+              return;
+            }
             entry.closeKnown = true;
+            entry.sendUncertain = false;
+            entry.commandClosed = kind === "COMMAND_CLOSED";
+            if (!entry.commandClosed) { seal(); return; }
             if (!entry.sendIntent) {
               entry.observerUncertain = true;
               seal();
