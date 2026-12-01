@@ -82,13 +82,15 @@ if (process.argv[2] === "--namespace-init" || process.argv[2] === "--observer-in
 else {
   const { test, before, after } = require("node:test"), assert = require("node:assert/strict");
   let root, hostNs, binaries;
-  before(() => {
+  before(async () => {
     assert.equal(process.platform, "linux", "NOT_RUN_LINUX: actual original observer tests require Linux");
     assert.equal(process.getuid(), 0, "Whole owned namespace harness must be root");
     assert.ok(process.env.PHASE30_PROCESSOR_DIR, "Authenticated processor directory required");
     assert.ok(fs.existsSync(moduleFile), "Build actual source port before kernel tests");
     const policy = require(timeFile), source = fs.realpathSync(process.env.PHASE30_PROCESSOR_DIR);
     policy.verifyNativeTimeFiles(source);
+    assert.match(process.env.PHASE30_BROKER_SHA256 || "", /^[a-f0-9]{64}$/, "Explicit build-observed broker pin required");
+    const packaged = await require("../package-phase30-native-broker.cjs").verifyPackage(source, process.env.PHASE30_BROKER_SHA256);
     hostNs = fs.readlinkSync("/proc/self/ns/pid");
     root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
     fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
@@ -111,6 +113,7 @@ else {
     for (const mode of ["base", ...Object.keys(compileFlags)]) {
       const directory = path.join(root, mode); fs.mkdirSync(directory, { mode: 0o755 });
       const executable = path.join(directory, "native-time-broker");
+      if (mode === "base") { fs.copyFileSync(packaged.binaryPath, executable); fs.chmodSync(executable, 0o555); binaries[mode] = hash(fs.readFileSync(executable)); assert.equal(binaries[mode], process.env.PHASE30_BROKER_SHA256); continue; }
       const flags = ["-std=c11", "-D_FORTIFY_SOURCE=2", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic"];
       if (compileFlags[mode]) flags.push("-D" + compileFlags[mode]);
       flags.push(path.join(__dirname, "native-time-probe.c"), "-o", executable);

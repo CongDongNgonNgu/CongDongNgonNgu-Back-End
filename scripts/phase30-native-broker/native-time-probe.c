@@ -78,10 +78,29 @@ static void write_all(int fd, const unsigned char *data, size_t size, bool outpu
     at += (size_t)n;
   }
 }
+/* Parse decimal components without libc C23 conversion symbol dependencies. */
+static bool kernel_component(const char **cursor, unsigned *value) {
+  const char *p = *cursor;
+  unsigned n = 0;
+  if (*p < '0' || *p > '9') return false;
+  do {
+    unsigned digit = (unsigned)(*p - '0');
+    if (n > (UINT_MAX - digit) / 10u) return false;
+    n = n * 10u + digit;
+    p++;
+  } while (*p >= '0' && *p <= '9');
+  *cursor = p;
+  *value = n;
+  return true;
+}
 static void preflight(void) {
   struct utsname u;
   unsigned major = 0, minor = 0;
-  if (uname(&u) != 0 || sscanf(u.release, "%u.%u", &major, &minor) != 2 || major < 6 || (major == 6 && minor < 3)) unknown("KERNEL_MINIMUM_6_3");
+  if (uname(&u) != 0) unknown("KERNEL_MINIMUM_6_3");
+  const char *release = u.release;
+  if (!kernel_component(&release, &major) || *release != '.') unknown("KERNEL_MINIMUM_6_3");
+  release++;
+  if (!kernel_component(&release, &minor) || major < 6 || (major == 6 && minor < 3)) unknown("KERNEL_MINIMUM_6_3");
   sigset_t mask;
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
@@ -192,12 +211,11 @@ static bool permit(void) {
     frame[size++] = c;
   }
   frame[size] = '\0';
-  char received[65], text[24], tail;
-  if (sscanf(frame, "PERMIT TIME_VERSION 0 %64s %23s%c", received, text, &tail) != 2 || strcmp(received, nonce) != 0) unknown("CONTROL_IDENTITY");
-  char canonical[256];
-  int n = snprintf(canonical, sizeof canonical, "PERMIT TIME_VERSION 0 %s %s", nonce, text);
+  char prefix[96];
+  int n = snprintf(prefix, sizeof prefix, "PERMIT TIME_VERSION 0 %s ", nonce);
+  if (n < 0 || (size_t)n >= sizeof prefix || size <= (size_t)n || memcmp(frame, prefix, (size_t)n) != 0) unknown("CONTROL_IDENTITY");
   uint64_t limit;
-  if (n < 0 || (size_t)n >= sizeof canonical || strcmp(canonical, frame) != 0 || !uint_us(text, &limit) || limit > guard) unknown("CONTROL_DEADLINE");
+  if (!uint_us(frame + n, &limit) || limit > guard) unknown("CONTROL_DEADLINE");
   guard = limit; /* Only shorten the ORIGINAL pre-copy guard. */
   uint64_t now = now_us();
   return now && now < guard;

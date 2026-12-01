@@ -84,6 +84,25 @@ jobs:
       - name: Package checksum-pinned TEST native processors
         run: npm run build:attachments -- --download
 
+      - name: Explicit source-pinned broker package and ABI inspection
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-phase30-native-broker.test.cjs
+          node <<'NODE'
+          const fs = require('node:fs');
+          require('./scripts/package-phase30-native-broker.cjs').packageBroker().then(result => {
+            console.log('BROKER_PACKAGE_OBSERVATION=' + JSON.stringify(result.manifest));
+            fs.appendFileSync(process.env.GITHUB_ENV, 'PHASE30_BROKER_SHA256=' + result.brokerSha256 + '\n');
+          }).catch(error => {
+            console.error('BROKER_PACKAGE=REJECTED REASON=' + error.message);
+            if (error.observedVersions) console.error('ACTUAL_GLIBC_REQUIREMENTS=' + error.observedVersions.join(','));
+            if (error.diagnostic) console.error(error.diagnostic);
+            process.exitCode = 1;
+          });
+          NODE
+
       - name: Isolated original pinned GNU Time observation
         timeout-minutes: 3
         shell: bash
@@ -96,7 +115,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-parent.node-spec.cjs
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-parent.node-spec.cjs
 
       - name: Unit tests
         run: npm test -- --runInBand
