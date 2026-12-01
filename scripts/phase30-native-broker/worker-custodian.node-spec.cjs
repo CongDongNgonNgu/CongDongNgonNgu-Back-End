@@ -101,14 +101,20 @@ async function init(args) {
     const workerRoot = path.join(root, "graphs", mode),
       config = {
         workerRoot,
-        brokerDirectory: root,
+        brokerDirectory:
+          mode === "setid-broker" ? path.join(root, "setid-broker") : root,
         temporaryRoot: root,
         nodeSha256: manifest.nodeSha256,
         workerSha256:
           manifest.members[
             "graphs/" + mode + "/video-processing/controlled-video-worker.js"
           ],
-        brokerSha256: manifest.members["phase30-worker-custodian"],
+        brokerSha256:
+          manifest.members[
+            mode === "setid-broker"
+              ? "setid-broker/phase30-worker-custodian"
+              : "phase30-worker-custodian"
+          ],
         graphSha256: Object.fromEntries(
           names.map((name) => [
             name,
@@ -187,8 +193,16 @@ async function init(args) {
       process.setuid(65534);
       assert.equal(process.getuid(), 65534);
     }
-    if (mode === "setid-broker")
-      fs.chmodSync(path.join(root, "phase30-worker-custodian"), 0o4555);
+
+    if (mode === "setid-broker") {
+      const fixture = fs.statSync(
+          path.join(config.brokerDirectory, "phase30-worker-custodian"),
+        ),
+        base = fs.statSync(path.join(root, "phase30-worker-custodian"));
+      assert.equal(fixture.mode & 0o6000, 0o4000);
+      assert.equal(base.mode & 0o6000, 0);
+      assert.notEqual(fixture.ino, base.ino);
+    }
     const originalOpen = fsp.open;
     let releaseClose,
       actualHandleClose = false,
@@ -307,12 +321,17 @@ async function init(args) {
     }
     if (mode === "pending-handle-close") assert.equal(actualHandleClose, true);
     assert.deepEqual(
-      fs.readdirSync(root).filter((n) => n.startsWith("phase30-worker-")),
+      fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter(
+          (entry) =>
+            entry.isDirectory() && entry.name.startsWith("phase30-worker-"),
+        )
+        .map((entry) => entry.name),
       [],
     );
     fsp.open = originalOpen;
-    if (mode === "setid-broker")
-      fs.chmodSync(path.join(root, "phase30-worker-custodian"), 0o555);
+
     finish(true, {
       mode,
       closure,
@@ -366,6 +385,16 @@ else {
         path.join(dist, "processors/worker/phase30-worker-custodian"),
       ),
       0o555,
+    );
+    // Exclusive setid fixture: failure cannot mutate the shared approved broker.
+    put(
+      "setid-broker/phase30-worker-custodian",
+      fs.readFileSync(path.join(root, "phase30-worker-custodian")),
+      0o4555,
+    );
+    fs.chmodSync(
+      path.join(root, "setid-broker/phase30-worker-custodian"),
+      0o4555,
     );
     const cc = spawnSync(
       "/usr/bin/cc",

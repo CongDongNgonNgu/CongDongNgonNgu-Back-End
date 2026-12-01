@@ -68,3 +68,15 @@ tuple failures ran zero tests. Linux/C compiler proof is NOT_RUN locally; Node
 syntax/type/boundary tests cannot substitute for the real kernel suite. The earlier
 quota auto-review rejection executed neither requested command; restored commands
 are recorded separately. No runtime flags, schema, providers or deployment changed.
+
+Actual initial Linux CI 46683764256 / job 142771950682 executed all 13 fixtures:
+1 passed (received-EOF barrier), 12 failed, 0 skipped / 13478.355355 ms.
+The positive source case reached its result/original-closure assertions, then
+cleanup verification incorrectly counted the packaged broker FILE as a private
+job directory. That same overbroad assertion prevented the setid fixture from
+restoring a shared broker mode and contaminated later cases (including pending
+gate/handle-close timeouts). The fixture now counts only actual generated job
+directories and uses an exclusive, separately pinned setid broker copy; no shared
+mode mutation/restore is needed. The final C completion clock also rejects an
+unknown zero clock rather than reporting command success. The initial failed CI
+receipt remains valid history; corrected 13-case Linux acceptance is pending.

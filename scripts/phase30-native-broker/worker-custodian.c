@@ -184,7 +184,9 @@ int main(int argc, char **argv) {
     pump(output[0], 5, &output_size, 4096, &out_eof);
     pump(error[0], 6, &error_size, 8192, &err_eof);
     if (root_reaped && no_children() && out_eof && err_eof) {
-      if (clock_us() >= guard) stopped = true;
+      uint64_t completion_now = clock_us();
+      if (!completion_now) unknown("FINAL_CLOCK");
+      if (completion_now >= guard) stopped = true;
       send_status(false);
       if (close(5) || close(6)) unknown("EXTERNAL_OUTPUT_CLOSE");
       return 0;
