@@ -1,3 +1,9 @@
+import { createHash } from "node:crypto";
+import {
+  ImageProcessor,
+  type ObservedImageInvocation,
+  type ProcessedImage,
+} from "../processing/image-processor";
 import { Readable } from "node:stream";
 import { AttachmentStorageError } from "./attachment-storage.port";
 import {
@@ -16,7 +22,8 @@ export type ProcessingReadSlot =
   | "SOURCE_PREFLIGHT_HEAD"
   | "SOURCE_GET"
   | "SOURCE_PUBLICATION_HEAD"
-  | "NORMALIZED_PUBLICATION_HEAD";
+  | "NORMALIZED_PUBLICATION_HEAD"
+  | "THUMBNAIL_PUBLICATION_HEAD";
 export type ProcessingObservationSlot = ProcessingReadSlot | "MODERATION";
 export type ProcessingModerationDecision = "ALLOW" | "REJECT" | "QUARANTINE";
 declare const ticketBrand: unique symbol;
@@ -48,6 +55,43 @@ export interface ProcessingObservationScope {
   seal(localClosed: () => Promise<void>): Promise<ProcessingQuiescence>;
   release(): void;
 }
+export interface ImageProcessingObservationScope extends ProcessingObservationScope {
+  runImage(
+    bytes: Buffer,
+    declaration: { filename: string; mime: string },
+  ): Promise<ProcessedImage>;
+  bindThumbnail(
+    claim: AttachmentPutClaim,
+    handle: AttachmentPutSupervision,
+    closure: PutLocalClosure,
+  ): void;
+  sealSuccess(localClosed: () => Promise<void>): Promise<ProcessingQuiescence>;
+  retryNativeRetirement(): boolean;
+}
+export interface ImageProcessingObservationOptions extends ProcessingObservationOptions {
+  processor: ImageProcessor;
+  admitNative: () => Promise<number>;
+}
+interface NativeFacts {
+  state: "ISSUED" | "STARTED" | "SETTLED" | "UNSENT";
+  deadline: ImageProcessor["observationDeadline"];
+  prepare: ImageProcessor["prepareObserved"];
+  run: ImageProcessor["runObserved"];
+  retire: ImageProcessor["retireObserved"];
+  verify: ImageProcessor["verifyObserved"];
+  admit: () => Promise<number>;
+  invocation?: ObservedImageInvocation;
+  result?: ProcessedImage;
+  quiet: boolean;
+}
+// Capture actual implementation methods, never caller-overridden promise adapters.
+const imageMethods = Object.freeze({
+  deadline: ImageProcessor.prototype.observationDeadline,
+  prepare: ImageProcessor.prototype.prepareObserved,
+  run: ImageProcessor.prototype.runObserved,
+  retire: ImageProcessor.prototype.retireObserved,
+  verify: ImageProcessor.prototype.verifyObserved,
+});
 export interface ProcessingObservationOptions {
   owner: object;
   source: AttachmentStoredObject;
@@ -61,6 +105,10 @@ const slots: readonly ProcessingReadSlot[] = [
   "SOURCE_GET",
   "SOURCE_PUBLICATION_HEAD",
   "NORMALIZED_PUBLICATION_HEAD",
+];
+const imageSlots: readonly ProcessingReadSlot[] = [
+  ...slots,
+  "THUMBNAIL_PUBLICATION_HEAD",
 ];
 const fail = (): never => {
   throw new AttachmentStorageError("CONFLICT");
@@ -79,6 +127,20 @@ interface Entry {
   expected: Readonly<AttachmentStoredObject>;
 }
 interface Facts {
+  profile: "TEXT" | "IMAGE";
+  requiredSlots: readonly ProcessingReadSlot[];
+  native?: NativeFacts;
+  thumbnail?: Readonly<AttachmentStoredObject>;
+  derivatives: Map<
+    string,
+    {
+      objectId: string;
+      attemptId: string;
+      claimId: string;
+      supervisionId: string;
+    }
+  >;
+  sealPurpose?: "SUCCESS" | "RETIREMENT";
   owner: object;
   source: Readonly<AttachmentStoredObject>;
   normalized?: Readonly<AttachmentStoredObject>;
@@ -117,7 +179,8 @@ const sameReceipt = (a: AttachmentStoredObject, b: AttachmentStoredObject) =>
   a.version === b.version;
 function receipt(
   value: AttachmentStoredObject,
-  kind: "source" | "normalized",
+  kind: "source" | "normalized" | "thumbnail",
+  profile: "TEXT" | "IMAGE" = "TEXT",
 ): Readonly<AttachmentStoredObject> {
   const id = (v: unknown) =>
     typeof v === "string" &&
@@ -135,7 +198,8 @@ function receipt(
     ].every(id) ||
     !Number.isSafeInteger(value.sizeBytes) ||
     value.sizeBytes < 1 ||
-    value.sizeBytes > 65536 ||
+    value.sizeBytes >
+      (profile === "TEXT" ? 65536 : kind === "thumbnail" ? 262144 : 4194304) ||
     !/^[a-f0-9]{64}$/.test(value.sha256) ||
     typeof value.version !== "string" ||
     !/^[\x21-\x7e]{1,256}$/.test(value.version)
@@ -148,6 +212,7 @@ function receipt(
 }
 function pending(f: Facts): boolean {
   return (
+    (!!f.native && !f.native.quiet) ||
     f.localPending ||
     f.moderation === "ADMITTING" ||
     f.moderation === "STARTED" ||
@@ -188,6 +253,17 @@ function original(o: ProcessingReadObservation): Entry {
 export function createProcessingObservationScope(
   options: ProcessingObservationOptions,
 ): ProcessingObservationScope {
+  return createScope(options, "TEXT");
+}
+export function createImageProcessingObservationScope(
+  options: ImageProcessingObservationOptions,
+): ImageProcessingObservationScope {
+  return createScope(options, "IMAGE") as ImageProcessingObservationScope;
+}
+function createScope(
+  options: ProcessingObservationOptions | ImageProcessingObservationOptions,
+  profile: "TEXT" | "IMAGE",
+): ProcessingObservationScope {
   if (
     !options ||
     typeof options !== "object" ||
@@ -195,7 +271,14 @@ export function createProcessingObservationScope(
     ![Object.prototype, null].includes(Object.getPrototypeOf(options))
   )
     return fail();
-  const names = ["owner", "source", "deadline", "signal", "admit"];
+  const names = [
+    "owner",
+    "source",
+    "deadline",
+    "signal",
+    "admit",
+    ...(profile === "IMAGE" ? ["processor", "admitNative"] : []),
+  ];
   if (
     Reflect.ownKeys(options).length !== names.length ||
     Reflect.ownKeys(options).some(
@@ -221,10 +304,19 @@ export function createProcessingObservationScope(
   )
     return fail();
   if (owners.has(own.owner as object)) return fail();
+  if (
+    profile === "IMAGE" &&
+    (!(own.processor instanceof ImageProcessor) ||
+      typeof own.admitNative !== "function")
+  )
+    return fail();
   const abort = new AbortController();
   const f = {
     owner: own.owner,
-    source: receipt(own.source as AttachmentStoredObject, "source"),
+    source: receipt(own.source as AttachmentStoredObject, "source", profile),
+    profile,
+    requiredSlots: profile === "IMAGE" ? imageSlots : slots,
+    derivatives: new Map(),
     deadline: own.deadline,
     signal: AbortSignal.any([own.signal, abort.signal]),
     abort,
@@ -237,6 +329,149 @@ export function createProcessingObservationScope(
     moderation: "UNUSED",
     reads: new Map(),
   } as Facts;
+  if (profile === "IMAGE") {
+    const processor = own.processor as ImageProcessor;
+    f.native = {
+      state: "ISSUED",
+      quiet: false,
+      deadline: imageMethods.deadline.bind(processor),
+      prepare: imageMethods.prepare.bind(processor),
+      run: imageMethods.run.bind(processor),
+      retire: imageMethods.retire.bind(processor),
+      verify: imageMethods.verify.bind(processor),
+      admit: own.admitNative as () => Promise<number>,
+    };
+  }
+  const retryNative = () => {
+    const n = f.native;
+    if (!n) return true;
+    if (!n.invocation) {
+      if (f.sealed && n.state !== "STARTED") {
+        n.state = "UNSENT";
+        n.quiet = true;
+      }
+      return n.quiet;
+    }
+    if (n.quiet) return true;
+    n.retire(n.invocation);
+    n.quiet = n.verify(n.invocation, f.owner, "RETIREMENT");
+    return n.quiet;
+  };
+  const nativeSuccess = () =>
+    !!f.native?.invocation &&
+    !!f.native.result &&
+    f.native.verify(f.native.invocation, f.owner, "SUCCESS", f.native.result);
+  const bindDerivative = (
+    kind: "normalized" | "thumbnail",
+    claim: AttachmentPutClaim,
+    handle: AttachmentPutSupervision,
+    closure: PutLocalClosure,
+  ) => {
+    forward(f);
+    if (
+      (kind === "normalized" ? f.normalized : f.thumbnail) ||
+      (kind === "thumbnail" && profile !== "IMAGE") ||
+      claim.manifest.locator.kind !== kind ||
+      claim.attachmentId !== f.source.locator.attachmentId ||
+      claim.manifest.locator.attachmentId !== claim.attachmentId ||
+      claim.objectId !== claim.manifest.locator.objectId ||
+      handle.id !== claim.supervisionId ||
+      originalPutState(handle) !== "SETTLED" ||
+      !verifyPutLocalClosure(claim, handle, closure)
+    )
+      return fail();
+    if (profile === "IMAGE") {
+      if (!nativeSuccess()) return fail();
+      const bytes = f.native!.result![kind];
+      if (
+        claim.manifest.sizeBytes !== bytes.length ||
+        claim.manifest.sha256 !==
+          createHash("sha256").update(bytes).digest("hex") ||
+        claim.objectId === f.source.locator.objectId ||
+        claim.manifest.locator.attemptId === f.source.locator.attemptId
+      )
+        return fail();
+      for (const other of f.derivatives.values())
+        if (
+          other.objectId === claim.objectId ||
+          other.claimId === claim.claimId ||
+          other.supervisionId === claim.supervisionId ||
+          other.attemptId !== claim.manifest.locator.attemptId
+        )
+          return fail();
+    }
+    const observed = originalPutReceipt(handle);
+    if (
+      !observed ||
+      !sameLocator(observed.locator, claim.manifest.locator) ||
+      observed.sha256 !== claim.manifest.sha256 ||
+      observed.sizeBytes !== claim.manifest.sizeBytes
+    )
+      return fail();
+    const actual = receipt(observed, kind, profile);
+    if (kind === "normalized") f.normalized = actual;
+    else f.thumbnail = actual;
+    f.derivatives.set(kind, {
+      objectId: claim.objectId,
+      attemptId: claim.manifest.locator.attemptId,
+      claimId: claim.claimId,
+      supervisionId: claim.supervisionId,
+    });
+  };
+  const imageSuccessReady = () =>
+    nativeSuccess() &&
+    !!f.normalized &&
+    !!f.thumbnail &&
+    f.moderation === "SETTLED" &&
+    f.decision === "ALLOW" &&
+    f.requiredSlots.every((slot) => {
+      const e = f.reads.get(slot);
+      return (
+        !!e &&
+        e.state === "SETTLED" &&
+        e.response &&
+        e.bodyClosed &&
+        e.successful &&
+        (slot !== "SOURCE_GET" || e.bodySeen)
+      );
+    });
+  const seal = (
+    localClosed: () => Promise<void>,
+    purpose: "SUCCESS" | "RETIREMENT",
+  ) => {
+    if (f.quiet) return f.quiet;
+    if (typeof localClosed !== "function")
+      return Promise.reject(new AttachmentStorageError("CONFLICT"));
+    if (profile === "IMAGE" && purpose === "SUCCESS" && !imageSuccessReady()) {
+      const quiet = seal(localClosed, "RETIREMENT");
+      void quiet.catch(() => undefined);
+      return Promise.reject(new AttachmentStorageError("CONFLICT"));
+    }
+    f.sealed = true;
+    f.sealPurpose = purpose;
+    if (profile === "IMAGE" && purpose === "RETIREMENT") retryNative();
+    f.localPending = true;
+    f.quiet = new Promise((resolve, reject) => {
+      f.resolve = resolve;
+      f.reject = reject;
+    });
+    void Promise.resolve()
+      .then(localClosed)
+      .then(
+        () => {
+          f.localPending = false;
+          f.localClosed = true;
+          changed(f);
+        },
+        (error) => {
+          f.localPending = false;
+          clearTimeout(f.timer);
+          f.reject!(error);
+        },
+      );
+    changed(f);
+    return f.quiet;
+  };
   f.timer = setTimeout(
     () => abort.abort(),
     Math.max(0, f.deadline - performance.now()),
@@ -264,10 +499,15 @@ export function createProcessingObservationScope(
       f.active = true;
     },
     readTicket: (slot: ProcessingReadSlot) => {
-      if (!slots.includes(slot) || f.sealed || f.released) return fail();
+      if (!f.requiredSlots.includes(slot) || f.sealed || f.released)
+        return fail();
       if (f.reads.has(slot)) return fail();
       const expected =
-        slot === "NORMALIZED_PUBLICATION_HEAD" ? f.normalized : f.source;
+        slot === "NORMALIZED_PUBLICATION_HEAD"
+          ? f.normalized
+          : slot === "THUMBNAIL_PUBLICATION_HEAD"
+            ? f.thumbnail
+            : f.source;
       if (!expected) return fail();
       const e: Entry = {
         slot,
@@ -290,29 +530,7 @@ export function createProcessingObservationScope(
       claim: AttachmentPutClaim,
       handle: AttachmentPutSupervision,
       closure: PutLocalClosure,
-    ) => {
-      forward(f);
-      if (
-        f.normalized ||
-        claim.manifest.locator.kind !== "normalized" ||
-        claim.attachmentId !== f.source.locator.attachmentId ||
-        claim.manifest.locator.attachmentId !== claim.attachmentId ||
-        claim.objectId !== claim.manifest.locator.objectId ||
-        handle.id !== claim.supervisionId ||
-        originalPutState(handle) !== "SETTLED" ||
-        !verifyPutLocalClosure(claim, handle, closure)
-      )
-        return fail();
-      const observed = originalPutReceipt(handle);
-      if (
-        !observed ||
-        !sameLocator(observed.locator, claim.manifest.locator) ||
-        observed.sha256 !== claim.manifest.sha256 ||
-        observed.sizeBytes !== claim.manifest.sizeBytes
-      )
-        return fail();
-      f.normalized = receipt(observed, "normalized");
-    },
+    ) => bindDerivative("normalized", claim, handle, closure),
     observeModeration: async (
       invoke: () => Promise<ProcessingModerationDecision>,
     ) => {
@@ -340,37 +558,86 @@ export function createProcessingObservationScope(
         changed(f);
       }
     },
-    seal: (localClosed: () => Promise<void>) => {
-      if (f.quiet) return f.quiet;
-      if (typeof localClosed !== "function")
-        return Promise.reject(new AttachmentStorageError("CONFLICT"));
-      f.sealed = true;
-      f.localPending = true;
-      f.quiet = new Promise((resolve, reject) => {
-        f.resolve = resolve;
-        f.reject = reject;
-      });
-      void Promise.resolve()
-        .then(localClosed)
-        .then(
-          () => {
-            f.localPending = false;
-            f.localClosed = true;
+    seal: (localClosed: () => Promise<void>) => seal(localClosed, "RETIREMENT"),
+    ...(profile === "IMAGE"
+      ? {
+          runImage: async (
+            bytes: Buffer,
+            declaration: { filename: string; mime: string },
+          ): Promise<ProcessedImage> => {
+            const n = f.native!;
+            forward(f);
+            if (n.state !== "ISSUED") return fail();
+            n.state = "STARTED";
+            try {
+              const get = f.reads.get("SOURCE_GET");
+              if (
+                !get ||
+                get.state !== "SETTLED" ||
+                !get.successful ||
+                !get.bodySeen ||
+                !get.bodyClosed ||
+                !Buffer.isBuffer(bytes) ||
+                bytes.length !== f.source.sizeBytes ||
+                createHash("sha256").update(bytes).digest("hex") !==
+                  f.source.sha256
+              )
+                return fail();
+              const invocationDeadline = n.deadline(f.deadline);
+              n.invocation = n.prepare(bytes, declaration, {
+                owner: f.owner,
+                signal: f.signal,
+                deadline: invocationDeadline,
+                admitSpawn: async () => {
+                  forward(f);
+                  const deadline = await n.admit();
+                  forward(f);
+                  if (
+                    typeof deadline !== "number" ||
+                    !Number.isFinite(deadline)
+                  )
+                    return fail();
+                  return Math.min(invocationDeadline, f.deadline, deadline);
+                },
+              });
+              const result = await n.run(n.invocation);
+              n.result = result;
+              n.state = "SETTLED";
+              n.quiet = n.verify(n.invocation, f.owner, "SUCCESS", result);
+              if (!n.quiet) return fail();
+              forward(f);
+              return result;
+            } catch (error) {
+              n.state = n.invocation ? "SETTLED" : "UNSENT";
+              if (n.invocation) {
+                n.retire(n.invocation);
+                n.quiet = n.verify(n.invocation, f.owner, "RETIREMENT");
+              } else n.quiet = true;
+              throw error;
+            } finally {
+              changed(f);
+            }
+          },
+          bindThumbnail: (
+            claim: AttachmentPutClaim,
+            handle: AttachmentPutSupervision,
+            closure: PutLocalClosure,
+          ) => bindDerivative("thumbnail", claim, handle, closure),
+          sealSuccess: (localClosed: () => Promise<void>) =>
+            seal(localClosed, "SUCCESS"),
+          retryNativeRetirement: () => {
+            if (!f.sealed) return fail();
+            const quiet = retryNative();
             changed(f);
+            return quiet;
           },
-          (error) => {
-            f.localPending = false;
-            clearTimeout(f.timer);
-            f.reject!(error);
-          },
-        );
-      changed(f);
-      return f.quiet;
-    },
+        }
+      : {}),
     release: () => {
       f.released = true;
       f.sealed = true;
       abort.abort();
+      if (f.native && f.sealPurpose !== "SUCCESS") retryNative();
       changed(f);
     },
   });
@@ -399,15 +666,28 @@ export function verifyProcessingQuiescence(
     return (
       !f.active &&
       !f.normalized &&
+      !f.thumbnail &&
+      (!f.native || f.native.state === "UNSENT") &&
       ["UNUSED", "UNSENT"].includes(f.moderation) &&
       [...f.reads.values()].every((e) => ["UNUSED", "UNSENT"].includes(e.state))
     );
   if (purpose !== "SUCCESS") return false;
   return (
     !!f.normalized &&
+    (f.profile !== "IMAGE" ||
+      (f.sealPurpose === "SUCCESS" &&
+        !!f.thumbnail &&
+        !!f.native?.invocation &&
+        !!f.native.result &&
+        f.native.verify(
+          f.native.invocation,
+          f.owner,
+          "SUCCESS",
+          f.native.result,
+        ))) &&
     f.moderation === "SETTLED" &&
     f.decision === "ALLOW" &&
-    slots.every((s) => {
+    f.requiredSlots.every((s) => {
       const e = f.reads.get(s);
       return (
         !!e &&
