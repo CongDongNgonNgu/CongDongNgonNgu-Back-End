@@ -96,8 +96,10 @@ function textFinalizer(
         op.attemptKeys.length < 2 ||
         !op.statusCharges)) ||
     op.charges.processingAttempts !== 1 ||
-    inventory.attachments.find((a) => a.id === attachmentId)?.initiation
-      .format !== "TEXT"
+    !["TEXT", "IMAGE"].includes(
+      inventory.attachments.find((a) => a.id === attachmentId)?.initiation
+        .format ?? "",
+    )
   )
     return fail();
 }
@@ -195,6 +197,71 @@ export function validateNormalizedCleanupDeclarations(
       sources.some(
         (s) =>
           s.retirementOperationKey && !creators.has(s.retirementOperationKey),
+      )
+    )
+      return fail();
+    return Object.freeze(
+      out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+    );
+  } catch {
+    return fail();
+  }
+}
+
+/** Closed IMAGE thumbnail declaration links, not an allocation/cleanup grant. */
+export function validateThumbnailCleanupDeclarations(
+  value: unknown,
+  inventory: FixtureInventory,
+  operations: readonly OperationDeclaration[],
+  sources: readonly SourceCleanupDeclaration[],
+  normalized: readonly NormalizedCleanupDeclaration[],
+): readonly NormalizedCleanupDeclaration[] {
+  try {
+    const used = new Set(
+        [...sources, ...normalized].flatMap((e) => [
+          e.key,
+          e.objectId,
+          e.jobSlotKey,
+        ]),
+      ),
+      creators = new Set<string>();
+    const out = records(value, [
+      "key",
+      "creatorOperationKey",
+      "attachmentId",
+      "objectId",
+      "jobSlotKey",
+    ]).map((r) => {
+      common(r, "creatorOperationKey", inventory, operations);
+      textFinalizer(
+        r.creatorOperationKey,
+        r.attachmentId,
+        inventory,
+        operations,
+      );
+      if (
+        inventory.attachments.find((a) => a.id === r.attachmentId)?.initiation
+          .format !== "IMAGE" ||
+        creators.has(r.creatorOperationKey) ||
+        normalized.filter(
+          (n) =>
+            n.creatorOperationKey === r.creatorOperationKey &&
+            n.attachmentId === r.attachmentId,
+        ).length !== 1
+      )
+        return fail();
+      creators.add(r.creatorOperationKey);
+      for (const k of [r.key, r.objectId, r.jobSlotKey]) {
+        if (used.has(k)) return fail();
+        used.add(k);
+      }
+      return Object.freeze({ ...r }) as unknown as NormalizedCleanupDeclaration;
+    });
+    if (
+      normalized.some(
+        (n) =>
+          inventory.attachments.find((a) => a.id === n.attachmentId)?.initiation
+            .format === "IMAGE" && !creators.has(n.creatorOperationKey),
       )
     )
       return fail();

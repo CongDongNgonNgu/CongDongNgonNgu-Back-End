@@ -32,6 +32,7 @@ export interface ControlledFinalizeStatusContext {
   readonly [statusContext]: true;
 }
 interface Entry {
+  readonly format: "TEXT" | "IMAGE";
   readonly operationKey: string;
   readonly policyKey: string;
   readonly policyAttemptKey: string;
@@ -50,6 +51,73 @@ interface Facts {
 const fail = (): never => {
   throw new AttachmentInitiationUnavailable();
 };
+/** Bounded plain own-DATA snapshot. Accessors are rejected, never evaluated. */
+function snapshot<T>(input: T): T {
+  let nodes = 0;
+  const ancestors = new Set<object>();
+  function visit(value: unknown, depth: number): unknown {
+    if (++nodes > 100000 || depth > 32) return fail();
+    if (value === null || typeof value === "boolean") return value;
+    if (typeof value === "string") {
+      if (value.length > 65536) return fail();
+      return value;
+    }
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) return fail();
+      return value;
+    }
+    if (!value || typeof value !== "object" || ancestors.has(value))
+      return fail();
+    const array = Array.isArray(value);
+    if (
+      ![array ? Array.prototype : Object.prototype, null].includes(
+        Object.getPrototypeOf(value),
+      )
+    )
+      return fail();
+    const keys = Reflect.ownKeys(value);
+    if (keys.length > 1024) return fail();
+    ancestors.add(value);
+    try {
+      if (array) {
+        const length = Object.getOwnPropertyDescriptor(value, "length");
+        if (
+          !length ||
+          !("value" in length) ||
+          !Number.isSafeInteger(length.value) ||
+          length.value < 0 ||
+          length.value > 1024 ||
+          keys.length !== length.value + 1
+        )
+          return fail();
+        const out: unknown[] = [];
+        for (let i = 0; i < length.value; i++) {
+          const d = Object.getOwnPropertyDescriptor(value, String(i));
+          if (!d || !d.enumerable || !("value" in d)) return fail();
+          out.push(visit(d.value, depth + 1));
+        }
+        return out;
+      }
+      const out: Record<string, unknown> = {};
+      for (const key of keys) {
+        if (typeof key !== "string" || key === "__proto__") return fail();
+        const d = Object.getOwnPropertyDescriptor(value, key);
+        if (!d || !d.enumerable || !("value" in d)) return fail();
+        Object.defineProperty(out, key, {
+          value: visit(d.value, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  return visit(input, 0) as T;
+}
+
 const tupleFields = [
   "runId",
   "activationId",
@@ -98,6 +166,10 @@ export class ControlledFinalizeStatuses {
     ControlledFinalizeStatusContext,
     Facts
   >();
+  private readonly formats = new WeakMap<
+    ControlledFinalizeStatusContext,
+    "TEXT" | "IMAGE"
+  >();
   private readonly anchor!: Omit<ControlledActiveRun, "mode" | "bootId">;
   private readonly quotas = new AttachmentQuotaLedger();
   constructor(
@@ -110,10 +182,10 @@ export class ControlledFinalizeStatuses {
     },
   ) {
     try {
-      const d = structuredClone(declarations),
-        p = structuredClone(lowered),
+      const d = snapshot(declarations),
+        p = snapshot(lowered),
         expected = lowerPinnedRequestPlan(d);
-      if (!isDeepStrictEqual(p, structuredClone(expected))) return fail();
+      if (!isDeepStrictEqual(p, snapshot(expected))) return fail();
       this.anchor = Object.freeze({
         runId: d.envelope.runId,
         activationId: d.envelope.activationId,
@@ -134,11 +206,57 @@ export class ControlledFinalizeStatuses {
           );
         if (
           op.principal.kind !== "ACTOR" ||
-          fixture?.initiation.format !== "TEXT" ||
+          (fixture?.initiation.format !== "TEXT" &&
+            fixture?.initiation.format !== "IMAGE") ||
           !family ||
           family.instances.length !== op.attemptKeys.length
         )
           return fail();
+        const format = fixture!.initiation.format as "TEXT" | "IMAGE";
+        // Lowering proves the complete configured IMAGE graph; STATUS owns none
+        // of its producer resources or source-custody facts.
+        if (format === "IMAGE") {
+          const producer = family.instances.filter(
+            (i) => i.finalizationMode === "PRODUCER",
+          );
+          const operation =
+            producer.length === 1
+              ? p.prepared.bindings!.operations.find(
+                  (o) => o.key === producer[0].instanceKey,
+                )
+              : undefined;
+          const cleanup = p.prepared.internalCleanup ?? [];
+          if (
+            !operation ||
+            operation.finalizationFormat !== "IMAGE" ||
+            operation.finalizationMode !== "PRODUCER" ||
+            operation.slotKeys.length !== 8 ||
+            cleanup.filter(
+              (e) =>
+                "kind" in e &&
+                e.kind === "SOURCE" &&
+                e.retirementOperationKey === operation.key &&
+                e.attachmentId === op.attachmentId,
+            ).length !== 1 ||
+            cleanup.filter(
+              (e) =>
+                "kind" in e &&
+                e.kind === "NORMALIZED" &&
+                e.format === "IMAGE" &&
+                e.creatorOperationKey === operation.key &&
+                e.attachmentId === op.attachmentId,
+            ).length !== 1 ||
+            cleanup.filter(
+              (e) =>
+                "kind" in e &&
+                e.kind === "THUMBNAIL" &&
+                e.format === "IMAGE" &&
+                e.creatorOperationKey === operation.key &&
+                e.attachmentId === op.attachmentId,
+            ).length !== 1
+          )
+            return fail();
+        }
         for (const instance of family.instances) {
           if (instance.finalizationMode !== "STATUS_ONLY") continue;
           const operation = p.prepared.bindings!.operations.find(
@@ -150,6 +268,9 @@ export class ControlledFinalizeStatuses {
           if (
             !operation ||
             operation.policyKey !== op.key ||
+            operation.finalizationMode !== "STATUS_ONLY" ||
+            operation.finalizationFormat !==
+              (format === "IMAGE" ? "IMAGE" : undefined) ||
             operation.policyAttemptKey !== instance.policyAttemptKey ||
             operation.attachmentId !== op.attachmentId ||
             operation.slotKeys.length !== 0 ||
@@ -168,6 +289,7 @@ export class ControlledFinalizeStatuses {
           this.entries.set(
             instance.instanceKey,
             Object.freeze({
+              format,
               operationKey: instance.instanceKey,
               policyKey: op.key,
               policyAttemptKey: instance.policyAttemptKey,
@@ -190,6 +312,12 @@ export class ControlledFinalizeStatuses {
       typeof context === "object" &&
       this.owned.has(context as ControlledFinalizeStatusContext)
     );
+  }
+  /** Read-only original-context correlation, including consumed originals.
+   * Format is never accepted from a request or a copied context. */
+  format(context: ControlledFinalizeStatusContext): "TEXT" | "IMAGE" {
+    const format = this.formats.get(context);
+    return format ?? fail();
   }
   issue(
     input: BoundOperation,
@@ -235,6 +363,7 @@ export class ControlledFinalizeStatuses {
         stop = () => this.contexts.delete(ctx);
       signal.addEventListener("abort", stop, { once: true });
       this.owned.add(ctx);
+      this.formats.set(ctx, entry.format);
       this.contexts.set(
         ctx,
         Object.freeze({
@@ -379,6 +508,7 @@ export class ControlledFinalizeStatuses {
           op.slot_count !== 0 ||
           op.processing_attempts !== 0 ||
           op.finalization_mode !== "STATUS_ONLY" ||
+          op.finalization_format !== (e.format === "IMAGE" ? "IMAGE" : null) ||
           String(op.ingress_bytes) !== "0" ||
           String(op.egress_bytes) !== "0"
         )
@@ -432,7 +562,10 @@ export class ControlledFinalizeStatuses {
         f.entry.actorId,
         f.entry.attachmentId,
       );
-      if (!["PENDING", "READY", "REJECTED"].includes(row.state))
+      if (
+        row.format !== f.entry.format ||
+        !["PENDING", "READY", "REJECTED"].includes(row.state)
+      )
         throw new AttachmentFinalizationError();
       return Object.freeze({
         ...(await readDraftStatus(c, f.entry.actorId, f.entry.attachmentId)),

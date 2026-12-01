@@ -871,3 +871,142 @@ it("rejects foreign policy/attachment/candidate and generic roles even for origi
     expect(() => f.manager.historicalSourceForReplay(h)).toThrow();
   }
 });
+
+async function imageCustodyFixture() {
+  const f = replayHistoryFixture(),
+    slotRoles = [
+      "PROCESSING_OWNER",
+      "DERIVATIVE_ATTEMPT",
+      "NORMALIZED_OBJECT",
+      "THUMBNAIL_OBJECT",
+      "PUT_CLAIM",
+      "PUT_SUPERVISION",
+      "PUT_CLAIM",
+      "PUT_SUPERVISION",
+    ],
+    final = Object.freeze({
+      ...f.handle,
+      operationKey: "image-finalize",
+      attemptKey: "image-request",
+      policyKey: "image-finalize",
+      policyAttemptKey: "image-producer",
+      candidate: {
+        ...f.handle.candidate,
+        method: "POST",
+        path: "/api/v1/attachments/" + f.handle.attachmentId + "/finalize",
+        ingressBytes: 0,
+        egressBytes: 0,
+      },
+      slots: slotRoles.map((role, i) => ({
+        key: "image-slot-" + i,
+        role,
+        id: id(980 + i),
+        operationKey: "image-finalize",
+        attachmentId: f.handle.attachmentId,
+      })),
+    }) as unknown as MatchedBoundOperation;
+  const tuples = {
+    normalized: {
+      objectId: id(982),
+      attemptId: id(981),
+      claimId: id(984),
+      supervisionId: id(985),
+    },
+    thumbnail: {
+      objectId: id(983),
+      attemptId: id(981),
+      claimId: id(986),
+      supervisionId: id(987),
+    },
+  };
+  f.original.mockImplementation((h: unknown) => {
+    if (h !== f.handle && h !== final && h !== f.replay) throw Error("foreign");
+    return { handle: h as MatchedBoundOperation, active: f.active };
+  });
+  const old = f.query.getMockImplementation()!;
+  f.query.mockImplementation(async (sql: string) => {
+    const result = await old(sql);
+    if (sql.includes("internal_cleanup_entries"))
+      for (const row of result.rows as any[])
+        Object.assign(row, {
+          kind: "SOURCE",
+          retirement_operation_key: final.operationKey,
+        });
+    return result;
+  });
+  await completeSourceHistory(f);
+  return { ...f, final, tuples };
+}
+it("reserves original eight-slot image custody only with exact closed repeated-role tuples and no new SQL", async () => {
+  const f = await imageCustodyFixture(),
+    before = f.query.mock.calls.length,
+    custody = (f.manager.reserveFinalization as any)(f.final, f.tuples);
+  expect(f.manager.finalizationSource(custody)).toEqual(f.receipt);
+  expect(f.query.mock.calls.length).toBe(before);
+  expect(() =>
+    (f.manager.reserveFinalization as any)(f.final, f.tuples),
+  ).toThrow();
+});
+it.each([
+  "undefined",
+  "null",
+  "getter",
+  "extra",
+  "wrong-object",
+  "wrong-claim",
+  "wrong-supervision",
+  "different-attempt",
+  "five-roles",
+  "foreign-slot",
+  "duplicate-id",
+  "egress",
+  "copied",
+] as const)(
+  "denies malformed IMAGE custody %s without fallback or second issuance",
+  async (mode) => {
+    const f = await imageCustodyFixture();
+    let value: any = structuredClone(f.tuples),
+      read = false,
+      input: any = f.final;
+    if (mode === "undefined") value = undefined;
+    if (mode === "null") value = null;
+    if (mode === "getter")
+      Object.defineProperty(value.normalized, "claimId", {
+        enumerable: true,
+        get() {
+          read = true;
+          return f.tuples.normalized.claimId;
+        },
+      });
+    if (mode === "extra") value.normalized.extra = true;
+    if (mode === "wrong-object") value.normalized.objectId = id(9999);
+    if (mode === "wrong-claim")
+      value.normalized.claimId = value.thumbnail.claimId;
+    if (mode === "wrong-supervision")
+      value.thumbnail.supervisionId = value.normalized.supervisionId;
+    if (mode === "different-attempt") value.thumbnail.attemptId = id(9999);
+    if (mode === "five-roles") (input.slots as any[]).splice(3, 3);
+    if (mode === "foreign-slot")
+      (input.slots[0] as any).attachmentId = id(9999);
+    if (mode === "duplicate-id") (input.slots[0] as any).id = input.slots[1].id;
+    if (mode === "egress") (input.candidate as any).egressBytes = 1;
+    if (mode === "copied") input = { ...input };
+    const before = f.query.mock.calls.length;
+    expect(() =>
+      (f.manager.reserveFinalization as any)(input, value),
+    ).toThrow();
+    expect(read).toBe(false);
+    expect(f.query.mock.calls.length).toBe(before);
+    if (mode !== "copied")
+      expect(() =>
+        (f.manager.reserveFinalization as any)(f.final, f.tuples),
+      ).toThrow();
+  },
+);
+it("does not infer image transfer from eight roles when tuple argument is omitted", async () => {
+  const f = await imageCustodyFixture();
+  expect(() => f.manager.reserveFinalization(f.final)).toThrow();
+  expect(() =>
+    (f.manager.reserveFinalization as any)(f.final, f.tuples),
+  ).toThrow();
+});

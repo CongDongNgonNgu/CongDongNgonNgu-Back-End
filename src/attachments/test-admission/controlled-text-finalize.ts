@@ -1,3 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
+import { parseControlTuple } from "./activation-control";
+import {
+  resolveImageFinalizationProfiles,
+  type ImageFinalizationProfile,
+  type ResolvedImageFinalizationProfiles,
+} from "./image-finalization-profile";
+import type { PinnedDeclarations } from "./pinned-declarations";
+import type { LoweredRequestPlan } from "./request-plan-lowering";
+import type { ImageProcessor } from "../processing/image-processor";
 import { SessionFailure } from "../../auth/session/session.service";
 import { AttachmentAuthorizationError } from "../authorization/attachment-authorization";
 import { AttachmentQuotaError } from "../attachment-quota-ledger";
@@ -32,6 +42,7 @@ import {
 } from "../storage/put-supervision-proof";
 import {
   createProcessingObservationScope,
+  createImageProcessingObservationScope,
   verifyProcessingQuiescence,
 } from "../storage/processing-quiescence-proof";
 import { AttachmentLifecycleLedger } from "../lifecycle/attachment-lifecycle-ledger";
@@ -39,6 +50,7 @@ import { AttachmentObjectLedger } from "../attachment-object-ledger";
 import { ensureControlledCleanupJob } from "./controlled-cleanup-job";
 import type { PlannedPutSupervisionIdentity } from "../storage/put-supervision-proof";
 import type {
+  ImageProcessingObservationScope,
   ProcessingObservationScope,
   ProcessingQuiescence,
 } from "../storage/processing-quiescence-proof";
@@ -46,6 +58,10 @@ import { AttachmentInitiationUnavailable } from "../initiation/attachment-initia
 declare const brand: unique symbol;
 export interface ControlledTextFinalizationContext {
   readonly [brand]: true;
+}
+declare const imageBrand: unique symbol;
+export interface ControlledImageFinalizationContext {
+  readonly [imageBrand]: true;
 }
 export interface TextFinalizationAccess {
   readonly ids: Readonly<{
@@ -64,7 +80,7 @@ export interface TextFinalizationAccess {
     closed: () => Promise<void>,
     acknowledged: () => void,
   ): Promise<void>;
-  admitPut(): Promise<void>;
+  admitPut(variant?: "normalized" | "thumbnail"): Promise<void>;
   stage<T>(
     work: (client: PoolClient) => Promise<T>,
     beforeCommit?: () => void,
@@ -88,10 +104,31 @@ export interface TextFinalizationAccess {
     closed: () => Promise<void>,
   ): Promise<void>;
 }
+export interface ImageFinalizationAccess extends TextFinalizationAccess {
+  readonly format: "IMAGE";
+  readonly scope: ImageProcessingObservationScope;
+  readonly artifacts: Readonly<{
+    normalized: Readonly<{
+      objectId: string;
+      attemptId: string;
+      claimId: string;
+      supervisionId: string;
+      supervisionIdentity: PlannedPutSupervisionIdentity;
+    }>;
+    thumbnail: Readonly<{
+      objectId: string;
+      attemptId: string;
+      claimId: string;
+      supervisionId: string;
+      supervisionIdentity: PlannedPutSupervisionIdentity;
+    }>;
+  }>;
+}
 const fail = (): never => {
   throw new AttachmentInitiationUnavailable();
 };
 interface Facts {
+  image?: ImageFinalizationProfile;
   handle: MatchedBoundOperation;
   active: ControlledActiveRun;
   actorId: string;
@@ -127,7 +164,10 @@ const uuid = (v: unknown) =>
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
     v,
   );
-export class ControlledTextFinalizations {
+class ControlledFinalizationContinuation<
+  C extends object,
+  A extends TextFinalizationAccess = TextFinalizationAccess,
+> {
   private readonly liveOwners = new Set<object>();
   private readonly retirements = new Map<
     object,
@@ -158,11 +198,14 @@ export class ControlledTextFinalizations {
     );
     return task;
   }
+  private readonly owned = new WeakSet<C>();
+  owns(context: unknown): context is C {
+    return (
+      !!context && typeof context === "object" && this.owned.has(context as C)
+    );
+  }
   private readonly issued = new WeakSet<MatchedBoundOperation>();
-  private readonly contexts = new WeakMap<
-    ControlledTextFinalizationContext,
-    Facts
-  >();
+  private readonly contexts = new WeakMap<C, Facts>();
   constructor(
     private readonly pool: Pool,
     private readonly sourceUploads: ControlledSourceUploads,
@@ -170,6 +213,7 @@ export class ControlledTextFinalizations {
       handle: MatchedBoundOperation;
       active: ControlledActiveRun;
     },
+    private readonly imageProfiles?: ResolvedImageFinalizationProfiles,
   ) {}
   issue(
     input: BoundOperation,
@@ -179,7 +223,7 @@ export class ControlledTextFinalizations {
       initiationFingerprint: string;
     },
     signal: AbortSignal,
-  ): ControlledTextFinalizationContext {
+  ): C {
     const { handle, active } = this.original(input);
     if (this.issued.has(handle)) return fail();
     this.issued.add(handle);
@@ -193,16 +237,98 @@ export class ControlledTextFinalizations {
       signal.aborted
     )
       return fail();
-    const custody = this.sourceUploads.reserveFinalization(handle);
+    const image = this.imageProfiles?.entries.find(
+      (e) => e.operationKey === handle.operationKey,
+    );
+    if (this.imageProfiles) {
+      if (!image) return fail();
+      const a = this.imageProfiles.anchor;
+      const tuple = parseControlTuple({
+        runId: active.runId,
+        activationId: active.activationId,
+        sourceSha: active.sourceSha,
+        manifestSha256: active.manifestSha256,
+        service: active.service,
+        branch: active.branch,
+        deploymentId: active.deploymentId,
+        bootId: active.bootId,
+        notBefore: active.notBefore,
+        expiresAt: active.expiresAt,
+      });
+      const expected = [
+        ["PROCESSING_OWNER", image.processingOwner],
+        ["DERIVATIVE_ATTEMPT", image.attemptId],
+        ["NORMALIZED_OBJECT", image.normalized.objectId],
+        ["THUMBNAIL_OBJECT", image.thumbnail.objectId],
+        ["PUT_CLAIM", image.normalized.claimId],
+        ["PUT_CLAIM", image.thumbnail.claimId],
+        ["PUT_SUPERVISION", image.normalized.supervisionId],
+        ["PUT_SUPERVISION", image.thumbnail.supervisionId],
+      ]
+        .map(([role, id]) => JSON.stringify([role, id]))
+        .sort();
+      if (
+        active.mode !== "CONTROLLED" ||
+        Object.keys(a).some(
+          (k) => tuple[k as keyof typeof tuple] !== a[k as keyof typeof a],
+        ) ||
+        handle.runId !== a.runId ||
+        handle.policyKey !== image.policyKey ||
+        handle.policyAttemptKey !== image.policyAttemptKey ||
+        handle.attachmentId !== image.attachmentId ||
+        !image.requestAttemptKeys.includes(handle.attemptKey) ||
+        handle.candidateKey !== image.candidate.key ||
+        !isDeepStrictEqual(handle.candidate, image.candidate) ||
+        f.actorId !== image.actorId ||
+        f.sessionId !== image.sessionId ||
+        f.initiationFingerprint !== image.initiationFingerprint ||
+        handle.slots.some(
+          (s) =>
+            s.operationKey !== image.operationKey ||
+            s.attachmentId !== image.attachmentId,
+        ) ||
+        !isDeepStrictEqual(
+          handle.slots.map((s) => JSON.stringify([s.role, s.id])).sort(),
+          expected,
+        )
+      )
+        return fail();
+    }
+    const custody = image
+      ? this.sourceUploads.reserveFinalization(handle, {
+          normalized: {
+            objectId: image.normalized.objectId,
+            attemptId: image.attemptId,
+            claimId: image.normalized.claimId,
+            supervisionId: image.normalized.supervisionId,
+          },
+          thumbnail: {
+            objectId: image.thumbnail.objectId,
+            attemptId: image.attemptId,
+            claimId: image.thumbnail.claimId,
+            supervisionId: image.thumbnail.supervisionId,
+          },
+        })
+      : this.sourceUploads.reserveFinalization(handle);
     let source: AttachmentStoredObject;
     try {
       source = this.sourceUploads.finalizationSource(custody);
-      if (source.sizeBytes > 65536) return fail();
+      if (
+        image
+          ? source.locator.attachmentId !== image.attachmentId ||
+            source.locator.kind !== "source" ||
+            source.locator.objectId !== image.source.objectId ||
+            source.locator.attemptId !== image.source.attemptId ||
+            source.sha256 !== image.source.sha256 ||
+            source.sizeBytes !== image.source.sizeBytes
+          : source.sizeBytes > 65536
+      )
+        return fail();
     } catch {
       this.sourceUploads.markFinalization(custody, "ROLLBACK");
       return fail();
     }
-    const ctx = Object.freeze({}) as ControlledTextFinalizationContext,
+    const ctx = Object.freeze({}) as C,
       stop = () => {
         if (this.contexts.has(ctx)) {
           this.contexts.delete(ctx);
@@ -210,7 +336,9 @@ export class ControlledTextFinalizations {
         }
       };
     signal.addEventListener("abort", stop, { once: true });
+    this.owned.add(ctx);
     this.contexts.set(ctx, {
+      image,
       handle,
       active,
       actorId: f.actorId as string,
@@ -224,10 +352,10 @@ export class ControlledTextFinalizations {
     return ctx;
   }
   async run<T>(
-    context: ControlledTextFinalizationContext,
+    context: C,
     identity: { actorId: string; attachmentId: string },
     refresh: () => Promise<void>,
-    work: (a: TextFinalizationAccess) => Promise<T>,
+    work: (a: A) => Promise<T>,
   ): Promise<T> {
     const f = this.contexts.get(context);
     this.contexts.delete(context);
@@ -251,6 +379,8 @@ export class ControlledTextFinalizations {
       this.sourceUploads.markFinalization(f.custody, "ROLLBACK");
       return fail();
     }
+    const image = f.image;
+    const format = image ? "IMAGE" : "TEXT";
     const h = f.handle,
       owner = Object.freeze({}),
       id = (role: string) => h.slots.find((s) => s.role === role)!.id,
@@ -258,8 +388,8 @@ export class ControlledTextFinalizations {
         processingOwner: id("PROCESSING_OWNER"),
         objectId: id("NORMALIZED_OBJECT"),
         attemptId: id("DERIVATIVE_ATTEMPT"),
-        claimId: id("PUT_CLAIM"),
-        supervisionId: id("PUT_SUPERVISION"),
+        claimId: image?.normalized.claimId ?? id("PUT_CLAIM"),
+        supervisionId: image?.normalized.supervisionId ?? id("PUT_SUPERVISION"),
       }),
       abort = new AbortController(),
       signal = AbortSignal.any([f.signal, abort.signal]);
@@ -273,17 +403,22 @@ export class ControlledTextFinalizations {
     let scope: ProcessingObservationScope;
     let expiryTimer = setTimeout(() => abort.abort(), 120000);
     expiryTimer.unref?.();
-    let registered:
-      | {
-          claim: AttachmentPutClaim;
-          handle: AttachmentPutSupervision;
-          proof?: {
-            kind: "UNSENT" | "SETTLED";
-            closure: Awaited<ReturnType<typeof createPutLocalClosure>>;
-            certificate?: ReturnType<AttachmentPutSupervision["retireUnsent"]>;
-          };
-        }
-      | undefined;
+    type Registration = {
+      claim: AttachmentPutClaim;
+      handle: AttachmentPutSupervision;
+      proof?: {
+        kind: "UNSENT" | "SETTLED";
+        closure: Awaited<ReturnType<typeof createPutLocalClosure>>;
+        certificate?: ReturnType<AttachmentPutSupervision["retireUnsent"]>;
+      };
+    };
+    const registered = new Map<"normalized" | "thumbnail", Registration>();
+    const artifactIds = image
+      ? [
+          { kind: "normalized" as const, ...image.normalized },
+          { kind: "thumbnail" as const, ...image.thumbnail },
+        ]
+      : [{ kind: "normalized" as const, ...ids }];
     const check = () => {
       if (!open || signal.aborted || performance.now() >= deadline)
         return fail();
@@ -298,6 +433,107 @@ export class ControlledTextFinalizations {
         )
       ).rows[0];
       if (!r) return fail();
+      if (image) {
+        const a = f.active;
+        const date = (v: unknown, s: string) =>
+          v instanceof Date &&
+          Number.isFinite(v.getTime()) &&
+          v.toISOString() === s;
+        if (
+          r.activation_id !== a.activationId ||
+          r.source_sha !== a.sourceSha ||
+          r.manifest_sha256 !== a.manifestSha256 ||
+          r.service_id !== a.service ||
+          r.boot_id !== a.bootId ||
+          r.activation_control_required !== true ||
+          r.preparation_sealed !== true ||
+          !date(r.not_before, a.notBefore) ||
+          !date(r.expires_at, a.expiresAt)
+        )
+          return fail();
+        const control = (
+          await c.query(
+            "SELECT * FROM phase30_test_execution.activation_controls WHERE run_id=$1 FOR UPDATE",
+            [h.runId],
+          )
+        ).rows[0];
+        if (
+          !control ||
+          control.state !== "CONSUMED" ||
+          control.activation_id !== a.activationId ||
+          control.source_sha !== a.sourceSha ||
+          control.manifest_sha256 !== a.manifestSha256 ||
+          control.service_id !== a.service ||
+          control.branch !== a.branch ||
+          control.deployment_id !== a.deploymentId ||
+          control.boot_id !== a.bootId ||
+          !date(control.not_before, a.notBefore) ||
+          !date(control.expires_at, a.expiresAt)
+        )
+          return fail();
+        const request = (
+          await c.query(
+            "SELECT a.*,c.method,c.path,c.auth_class,c.ingress_bytes,c.egress_bytes FROM phase30_test_execution.request_attempts a JOIN phase30_test_execution.request_candidates c USING(run_id,candidate_key) WHERE a.run_id=$1 AND a.attempt_key=$2 FOR UPDATE OF a",
+            [h.runId, h.attemptKey],
+          )
+        ).rows[0];
+        if (
+          !request ||
+          request.state !== "BOUND" ||
+          request.bound_operation_key !== h.operationKey ||
+          request.boot_id !== a.bootId ||
+          request.candidate_key !== image.candidate.key ||
+          request.method !== image.candidate.method ||
+          request.path !== image.candidate.path ||
+          request.auth_class !== "AUTH" ||
+          Number(request.ingress_bytes) !== 0 ||
+          Number(request.egress_bytes) !== 0
+        )
+          return fail();
+        const operation = (
+          await c.query(
+            "SELECT * FROM phase30_test_execution.bound_operations WHERE run_id=$1 AND operation_key=$2 FOR UPDATE",
+            [h.runId, h.operationKey],
+          )
+        ).rows[0];
+        if (
+          !operation ||
+          operation.state !== "BOUND" ||
+          operation.bound_attempt_key !== h.attemptKey ||
+          operation.attachment_id !== h.attachmentId ||
+          operation.policy_key !== h.policyKey ||
+          operation.policy_attempt_key !== h.policyAttemptKey ||
+          operation.slot_count !== 8 ||
+          operation.processing_attempts !== 1 ||
+          operation.finalization_mode !== "PRODUCER" ||
+          operation.finalization_format !== "IMAGE" ||
+          operation.source_upload_mode !== null ||
+          Number(operation.ingress_bytes) !== 0 ||
+          Number(operation.egress_bytes) !== 0
+        )
+          return fail();
+        const slots = (
+          await c.query(
+            "SELECT s.* FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=$1 AND m.operation_key=$2 FOR UPDATE OF s",
+            [h.runId, h.operationKey],
+          )
+        ).rows;
+        if (
+          slots.length !== 8 ||
+          slots.some(
+            (s) =>
+              s.state !== "BURNED" ||
+              s.operation_key !== h.operationKey ||
+              s.attachment_id !== h.attachmentId ||
+              !h.slots.some(
+                (o) =>
+                  o.key === s.slot_key && o.role === s.role && o.id === s.id,
+              ),
+          )
+        )
+          return fail();
+        return;
+      }
       if (
         !(
           await c.query(
@@ -331,9 +567,10 @@ export class ControlledTextFinalizations {
         )
       ).rows;
       const source = rows.find((r) => r.kind === "SOURCE"),
-        normalized = rows.find((r) => r.kind === "NORMALIZED");
+        normalized = rows.find((r) => r.kind === "NORMALIZED"),
+        thumbnail = rows.find((r) => r.kind === "THUMBNAIL");
       if (
-        rows.length !== 2 ||
+        rows.length !== (image ? 3 : 2) ||
         !source ||
         !normalized ||
         source.retirement_operation_key !== h.operationKey ||
@@ -344,10 +581,26 @@ export class ControlledTextFinalizations {
         normalized.object_id !== ids.objectId ||
         normalized.attempt_id !== ids.attemptId ||
         normalized.claim_id !== ids.claimId ||
-        normalized.supervision_id !== ids.supervisionId
+        normalized.supervision_id !== ids.supervisionId ||
+        (image &&
+          (normalized.format !== "IMAGE" ||
+            source.creator_operation_key !== image.source.creatorOperationKey ||
+            source.attempt_id !== image.source.attemptId ||
+            source.claim_id !== image.source.claimId ||
+            source.supervision_id !== image.source.supervisionId ||
+            source.sha256 !== image.source.sha256 ||
+            Number(source.byte_count) !== image.source.sizeBytes ||
+            !thumbnail ||
+            thumbnail.format !== "IMAGE" ||
+            thumbnail.creator_operation_key !== h.operationKey ||
+            thumbnail.attachment_id !== h.attachmentId ||
+            thumbnail.object_id !== image.thumbnail.objectId ||
+            thumbnail.attempt_id !== image.attemptId ||
+            thumbnail.claim_id !== image.thumbnail.claimId ||
+            thumbnail.supervision_id !== image.thumbnail.supervisionId))
       )
         return fail();
-      return { source, normalized };
+      return { source, normalized, thumbnail };
     };
     const stage = async <R>(
       callback: (c: PoolClient) => Promise<R>,
@@ -445,7 +698,7 @@ export class ControlledTextFinalizations {
         ).rows[0];
         if (
           a.state !== "PENDING" ||
-          a.format !== "TEXT" ||
+          a.format !== format ||
           !row ||
           row.init_fingerprint !== f.fingerprint ||
           row.lease_owner !== ids.processingOwner ||
@@ -468,13 +721,23 @@ export class ControlledTextFinalizations {
       check();
       if (scope.signal.aborted) return fail();
     };
-    scope = createProcessingObservationScope({
+    const scopeOptions = {
       owner,
       source: f.source,
       deadline,
       signal,
       admit: admitForward,
-    });
+    };
+    scope = image
+      ? createImageProcessingObservationScope({
+          ...scopeOptions,
+          processor: this.imageProfiles!.processor,
+          admitNative: async () => {
+            await admitForward();
+            return deadline;
+          },
+        })
+      : createProcessingObservationScope(scopeOptions);
     const object = async (c: PoolClient, objectId: string) =>
       (
         await c.query(
@@ -517,22 +780,41 @@ export class ControlledTextFinalizations {
         reason: purpose === "FINALIZE_SOURCE_ORPHAN" ? "ORPHAN" : "REJECTED",
       });
     };
+    const normalizedIdentity = createPlannedPutSupervisionIdentity(
+      ids.supervisionId,
+    );
     const access: TextFinalizationAccess = Object.freeze({
       ids,
+      ...(image
+        ? {
+            format: "IMAGE" as const,
+            artifacts: Object.freeze({
+              normalized: Object.freeze({
+                ...image.normalized,
+                supervisionIdentity: normalizedIdentity,
+              }),
+              thumbnail: Object.freeze({
+                ...image.thumbnail,
+                supervisionIdentity: createPlannedPutSupervisionIdentity(
+                  image.thumbnail.supervisionId,
+                ),
+              }),
+            }),
+          }
+        : {}),
       source: structuredClone(f.source),
       scope,
       signal: scope.signal,
-      supervisionIdentity: createPlannedPutSupervisionIdentity(
-        ids.supervisionId,
-      ),
+      supervisionIdentity: normalizedIdentity,
       stage,
-      admitPut: async () => {
+      admitPut: async (variant: "normalized" | "thumbnail" = "normalized") => {
+        const current = registered.get(variant);
         check();
         if (
           !confirmed ||
           failureRegistered ||
-          !registered ||
-          originalPutState(registered.handle) !== "ISSUED" ||
+          !current ||
+          originalPutState(current.handle) !== "ISSUED" ||
           scope.signal.aborted
         )
           return fail();
@@ -540,7 +822,7 @@ export class ControlledTextFinalizations {
         check();
         if (
           scope.signal.aborted ||
-          originalPutState(registered.handle) !== "ISSUED"
+          originalPutState(current.handle) !== "ISSUED"
         )
           return fail();
       },
@@ -553,10 +835,19 @@ export class ControlledTextFinalizations {
         failureRegistered = true;
         const pending =
             scope.hasUnsettled ||
-            (!!registered && originalPutState(registered.handle) === "STARTED"),
+            [...registered.values()].some(
+              (r) => originalPutState(r.handle) === "STARTED",
+            ),
           quiet = scope.seal(closed);
         const e = {
           retry: async () => {
+            if (
+              image &&
+              !(
+                scope as ImageProcessingObservationScope
+              ).retryNativeRetirement()
+            )
+              return fail();
             const proof = await quiet;
             await access.retire(proof, rejection, closed);
             acknowledged();
@@ -586,7 +877,7 @@ export class ControlledTextFinalizations {
               if (
                 !a ||
                 a.state !== "PENDING" ||
-                a.format !== "TEXT" ||
+                a.format !== format ||
                 a.init_fingerprint !== f.fingerprint ||
                 a.lease_owner !== ids.processingOwner
               )
@@ -616,22 +907,33 @@ export class ControlledTextFinalizations {
         handle: AttachmentPutSupervision,
       ) => {
         check();
+        const planned = artifactIds.find((a) => a.objectId === claim.objectId);
         if (
           !confirmed ||
-          registered ||
+          !planned ||
+          registered.has(planned.kind) ||
           claim.attachmentId !== h.attachmentId ||
           claim.leaseOwner !== ids.processingOwner ||
-          claim.objectId !== ids.objectId ||
-          claim.claimId !== ids.claimId ||
-          claim.manifest.locator.kind !== "normalized" ||
-          claim.manifest.locator.attemptId !== ids.attemptId ||
+          claim.objectId !== planned.objectId ||
+          claim.claimId !== planned.claimId ||
+          claim.manifest.locator.attachmentId !== h.attachmentId ||
+          claim.manifest.locator.objectId !== planned.objectId ||
+          claim.manifest.locator.kind !== planned.kind ||
+          claim.manifest.locator.attemptId !== planned.attemptId ||
           claim.manifest.sizeBytes < 1 ||
-          claim.manifest.sizeBytes > 65536 ||
+          claim.manifest.sizeBytes >
+            (image
+              ? planned.kind === "thumbnail"
+                ? 262144
+                : 4194304
+              : 65536) ||
           supervisionIdentity(handle, claim.manifest.locator) !==
-            ids.supervisionId
+            planned.supervisionId
         )
           return fail();
-        registered = { claim: structuredClone(claim), handle };
+        if ([...registered.values()].some((r) => r.handle === handle))
+          return fail();
+        registered.set(planned.kind, { claim: structuredClone(claim), handle });
       },
       publish: async <R>(
         proof: ProcessingQuiescence,
@@ -639,7 +941,7 @@ export class ControlledTextFinalizations {
       ): Promise<R> => {
         if (
           !confirmed ||
-          !registered ||
+          registered.size !== artifactIds.length ||
           !verifyProcessingQuiescence(proof, scope, owner, "SUCCESS")
         )
           return fail();
@@ -665,7 +967,7 @@ export class ControlledTextFinalizations {
             row.state !== "READY" ||
             row.source_object_id !== f.source.locator.objectId ||
             row.normalized_object_id !== ids.objectId ||
-            row.thumbnail_object_id !== null ||
+            row.thumbnail_object_id !== (image?.thumbnail.objectId ?? null) ||
             row.pending_slot_held ||
             row.upload_slot_held ||
             row.lease_owner !== null
@@ -682,21 +984,23 @@ export class ControlledTextFinalizations {
         if (!verifyProcessingQuiescence(proof, scope, owner, "RETIREMENT"))
           return fail();
         await closed();
-        if (registered && !registered.proof) {
+        for (const planned of artifactIds) {
+          const current = registered.get(planned.kind);
+          if (!current || current.proof) continue;
           const closure = await createPutLocalClosure(
-            registered.claim,
-            registered.handle,
+            current.claim,
+            current.handle,
             closed,
           );
           let certificate:
               ReturnType<AttachmentPutSupervision["retireUnsent"]> | undefined,
             kind: "UNSENT" | "SETTLED";
           try {
-            certificate = registered.handle.retireUnsent();
+            certificate = current.handle.retireUnsent();
             if (
               !verifyUnsentProof(
-                registered.claim,
-                ids.supervisionId,
+                current.claim,
+                planned.supervisionId,
                 certificate,
                 closure,
               )
@@ -705,20 +1009,14 @@ export class ControlledTextFinalizations {
             kind = "UNSENT";
           } catch {
             await originalPutSettlement(
-              registered.handle,
-              registered.claim.manifest.locator,
+              current.handle,
+              current.claim.manifest.locator,
             ).actual;
-            if (
-              !verifyPutLocalClosure(
-                registered.claim,
-                registered.handle,
-                closure,
-              )
-            )
+            if (!verifyPutLocalClosure(current.claim, current.handle, closure))
               return fail();
             kind = "SETTLED";
           }
-          registered.proof = { kind, closure, certificate };
+          current.proof = { kind, closure, certificate };
         }
         const c = await this.pool.connect();
         try {
@@ -736,12 +1034,12 @@ export class ControlledTextFinalizations {
           ).rows[0];
           if (a?.state === "READY") {
             if (
-              !registered ||
+              registered.size !== artifactIds.length ||
               !verifyProcessingQuiescence(proof, scope, owner, "SUCCESS") ||
               a.init_fingerprint !== f.fingerprint ||
               a.source_object_id !== f.source.locator.objectId ||
               a.normalized_object_id !== ids.objectId ||
-              a.thumbnail_object_id !== null ||
+              a.thumbnail_object_id !== (image?.thumbnail.objectId ?? null) ||
               a.pending_slot_held ||
               a.upload_slot_held ||
               a.lease_owner !== null ||
@@ -749,12 +1047,14 @@ export class ControlledTextFinalizations {
               planned.source.slot_state !== "BURNED" ||
               planned.source.retirement_purpose !== "FINALIZE_SOURCE_ORPHAN" ||
               planned.source.executing_operation_key !== h.operationKey ||
-              planned.normalized.state !== "AVAILABLE"
+              planned.normalized.state !== "AVAILABLE" ||
+              (image && planned.thumbnail.state !== "AVAILABLE")
             )
               return fail();
             const source = await object(c, f.source.locator.objectId),
               normalized = await object(c, ids.objectId),
-              observed = originalPutReceipt(registered.handle),
+              current = registered.get("normalized")!,
+              observed = originalPutReceipt(current.handle),
               jobs = (
                 await c.query(
                   "SELECT id,reason,completed_at FROM attachment_cleanup_jobs WHERE object_id=$1 ORDER BY created_at FOR UPDATE",
@@ -776,9 +1076,9 @@ export class ControlledTextFinalizations {
               normalized.attempt_id !== ids.attemptId ||
               normalized.put_claim !== ids.claimId ||
               normalized.put_supervision_id !== ids.supervisionId ||
-              normalized.sha256 !== registered.claim.manifest.sha256 ||
+              normalized.sha256 !== current.claim.manifest.sha256 ||
               Number(normalized.byte_count) !==
-                registered.claim.manifest.sizeBytes ||
+                current.claim.manifest.sizeBytes ||
               !observed ||
               normalized.etag !== observed.version ||
               normalized.status !== "WRITTEN" ||
@@ -790,6 +1090,25 @@ export class ControlledTextFinalizations {
               jobs[0].completed_at
             )
               return fail();
+            for (const derivative of artifactIds) {
+              const r = registered.get(derivative.kind)!,
+                o = await object(c, derivative.objectId),
+                receipt = originalPutReceipt(r.handle);
+              if (
+                !o ||
+                o.attempt_id !== derivative.attemptId ||
+                o.put_claim !== derivative.claimId ||
+                o.put_supervision_id !== derivative.supervisionId ||
+                o.sha256 !== r.claim.manifest.sha256 ||
+                Number(o.byte_count) !== r.claim.manifest.sizeBytes ||
+                !receipt ||
+                o.etag !== receipt.version ||
+                o.status !== "WRITTEN" ||
+                !o.put_settled_at ||
+                o.put_uncertain
+              )
+                return fail();
+            }
             await c.query("COMMIT");
             return;
           }
@@ -800,7 +1119,7 @@ export class ControlledTextFinalizations {
             !confirmed
           ) {
             if (
-              registered ||
+              registered.size !== 0 ||
               !verifyProcessingQuiescence(
                 proof,
                 scope,
@@ -851,77 +1170,79 @@ export class ControlledTextFinalizations {
             h.attachmentId,
             ids.processingOwner,
             rejection,
-            [f.source.locator.objectId, ids.objectId],
+            [f.source.locator.objectId, ...artifactIds.map((a) => a.objectId)],
           );
           await ensureSource(c, "FINALIZE_FAILURE");
-          const o = await object(c, ids.objectId);
-          if (o) {
-            if (
-              !registered?.proof ||
-              o.put_claim !== ids.claimId ||
-              o.put_supervision_id !== ids.supervisionId ||
-              o.attempt_id !== ids.attemptId ||
-              o.sha256 !== registered.claim.manifest.sha256 ||
-              Number(o.byte_count) !== registered.claim.manifest.sizeBytes
-            )
-              return fail();
-            const rp = registered.proof;
-            const ensure = {
-              ensure: async (
-                client: PoolClient,
-                attachmentId: string,
-                objectId: string,
-                reason: "REJECTED" | "LATE_WRITE",
-              ) => {
-                if (
-                  client !== c ||
-                  attachmentId !== h.attachmentId ||
-                  objectId !== ids.objectId
-                )
-                  return fail();
-                const current = await object(c, ids.objectId);
-                const row = (
-                  await c.query(
-                    "SELECT version FROM attachments WHERE id=$1 FOR UPDATE",
-                    [h.attachmentId],
+          for (const derivative of artifactIds) {
+            const current = registered.get(derivative.kind);
+            const o = await object(c, derivative.objectId);
+            if (o) {
+              if (
+                !current?.proof ||
+                o.put_claim !== derivative.claimId ||
+                o.put_supervision_id !== derivative.supervisionId ||
+                o.attempt_id !== derivative.attemptId ||
+                o.sha256 !== current.claim.manifest.sha256 ||
+                Number(o.byte_count) !== current.claim.manifest.sizeBytes
+              )
+                return fail();
+              const rp = current.proof;
+              const ensure = {
+                ensure: async (
+                  client: PoolClient,
+                  attachmentId: string,
+                  objectId: string,
+                  reason: "REJECTED" | "LATE_WRITE",
+                ) => {
+                  if (
+                    client !== c ||
+                    attachmentId !== h.attachmentId ||
+                    objectId !== derivative.objectId
                   )
-                ).rows[0];
-                await ensureControlledCleanupJob(c, planned.normalized, {
-                  operationKey: h.operationKey,
-                  owner: ids.processingOwner,
-                  proof: rp.kind,
-                  purpose: "FINALIZE_FAILURE",
-                  attachmentVersion: Number(row.version),
-                  objectVersion: Number(current.object_version),
-                  sha256: current.sha256,
-                  bytes: Number(current.byte_count),
-                  reason,
-                });
-              },
-            };
-            const ledger = new AttachmentObjectLedger(),
-              receipt = originalPutReceipt(registered.handle);
-            if (rp.kind === "UNSENT")
-              await ledger.abandonUnsent(
+                    return fail();
+                  const current = await object(c, derivative.objectId);
+                  const row = (
+                    await c.query(
+                      "SELECT version FROM attachments WHERE id=$1 FOR UPDATE",
+                      [h.attachmentId],
+                    )
+                  ).rows[0];
+                  await ensureControlledCleanupJob(
+                    c,
+                    planned[derivative.kind],
+                    {
+                      operationKey: h.operationKey,
+                      owner: ids.processingOwner,
+                      proof: rp.kind,
+                      purpose: "FINALIZE_FAILURE",
+                      attachmentVersion: Number(row.version),
+                      objectVersion: Number(current.object_version),
+                      sha256: current.sha256,
+                      bytes: Number(current.byte_count),
+                      reason,
+                    },
+                  );
+                },
+              };
+              const ledger = new AttachmentObjectLedger(),
+                receipt = originalPutReceipt(current.handle);
+              if (rp.kind === "UNSENT")
+                await ledger.abandonUnsent(
+                  c,
+                  current.claim,
+                  rp.certificate!,
+                  rp.closure,
+                  ensure,
+                );
+              else if (receipt)
+                await ledger.recordPutResult(c, current.claim, receipt, ensure);
+              await ensure.ensure(
                 c,
-                registered.claim,
-                rp.certificate!,
-                rp.closure,
-                ensure,
+                h.attachmentId,
+                derivative.objectId,
+                receipt ? "LATE_WRITE" : "REJECTED",
               );
-            else if (receipt)
-              await ledger.recordPutResult(
-                c,
-                registered.claim,
-                receipt,
-                ensure,
-              );
-            await ensure.ensure(
-              c,
-              h.attachmentId,
-              ids.objectId,
-              receipt ? "LATE_WRITE" : "REJECTED",
-            );
+            }
           }
           await lifecycle.settleProcessing(
             c,
@@ -939,7 +1260,7 @@ export class ControlledTextFinalizations {
       },
     });
     try {
-      const result = await work(access);
+      const result = await work(access as A);
       check();
       return result;
     } catch (error) {
@@ -960,5 +1281,43 @@ export class ControlledTextFinalizations {
       scope.release();
       if (!this.retirements.has(owner)) this.liveOwners.delete(owner);
     }
+  }
+}
+
+/** Compatibility facade; all existing TEXT construction and context contracts remain unchanged. */
+export class ControlledTextFinalizations extends ControlledFinalizationContinuation<ControlledTextFinalizationContext> {
+  constructor(
+    pool: Pool,
+    source: ControlledSourceUploads,
+    original: (h: BoundOperation) => {
+      handle: MatchedBoundOperation;
+      active: ControlledActiveRun;
+    },
+  ) {
+    super(pool, source, original);
+  }
+}
+/** Configured IMAGE facade; no raw format switch or caller-supplied tuple grant. */
+export class ControlledImageFinalizations extends ControlledFinalizationContinuation<
+  ControlledImageFinalizationContext,
+  ImageFinalizationAccess
+> {
+  constructor(
+    pool: Pool,
+    declarations: PinnedDeclarations,
+    lowered: LoweredRequestPlan,
+    processor: ImageProcessor,
+    source: ControlledSourceUploads,
+    original: (h: BoundOperation) => {
+      handle: MatchedBoundOperation;
+      active: ControlledActiveRun;
+    },
+  ) {
+    super(
+      pool,
+      source,
+      original,
+      resolveImageFinalizationProfiles(declarations, lowered, processor),
+    );
   }
 }

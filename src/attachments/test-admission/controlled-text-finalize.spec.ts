@@ -482,3 +482,5 @@ it("reauthorizes original native identity before normalized PUT admission after 
   );
   expect(observed).toBe(nativeFailure);
 });
+
+it('keeps original manager context ownership after consumption and rejects copies or foreign managers',async()=>{const f=fixture(),other=fixture(),ctx=f.manager.issue(f.h,f.facts,new AbortController().signal);expect((f.manager as any).owns(ctx)).toBe(true);expect((f.manager as any).owns({...ctx})).toBe(false);expect((other.manager as any).owns(ctx)).toBe(false);await expect(f.manager.run(ctx,{actorId:id(99),attachmentId:f.h.attachmentId},async()=>{},async()=>1)).rejects.toThrow();expect((f.manager as any).owns(ctx)).toBe(true);await expect(f.manager.run(ctx,{actorId:f.facts.actorId,attachmentId:f.h.attachmentId},async()=>{},async()=>1)).rejects.toThrow();});

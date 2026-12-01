@@ -31,6 +31,21 @@ import {
 } from "../storage/put-supervision-proof";
 declare const contextBrand: unique symbol;
 declare const finalizationCustodyBrand: unique symbol;
+/** Trusted configured declaration tuples only; no format, native or forward grant. */
+export interface SourceFinalizationImageTuples {
+  readonly normalized: Readonly<{
+    objectId: string;
+    attemptId: string;
+    claimId: string;
+    supervisionId: string;
+  }>;
+  readonly thumbnail: Readonly<{
+    objectId: string;
+    attemptId: string;
+    claimId: string;
+    supervisionId: string;
+  }>;
+}
 export interface SourceFinalizationCustody {
   readonly [finalizationCustodyBrand]: true;
 }
@@ -316,16 +331,49 @@ export class ControlledSourceUploads {
     }
   }
   /** Internal original-source transfer, never a serialized/freshness capability. */
-  reserveFinalization(input: BoundOperation): SourceFinalizationCustody {
+  reserveFinalization(
+    input: BoundOperation,
+    imageTuples?: SourceFinalizationImageTuples,
+  ): SourceFinalizationCustody {
     const { handle, active } = this.original(input);
     if (this.finalizationReservations.has(handle)) return fail();
     this.finalizationReservations.add(handle);
+    const image = arguments.length >= 2;
+    let tuples:
+      | {
+          normalized: Record<string, unknown>;
+          thumbnail: Record<string, unknown>;
+        }
+      | undefined;
+    if (image) {
+      const raw = data(imageTuples, ["normalized", "thumbnail"]);
+      tuples = {
+        normalized: data(raw.normalized, [
+          "objectId",
+          "attemptId",
+          "claimId",
+          "supervisionId",
+        ]),
+        thumbnail: data(raw.thumbnail, [
+          "objectId",
+          "attemptId",
+          "claimId",
+          "supervisionId",
+        ]),
+      };
+      if (
+        Object.values(tuples).some((t) => !Object.values(t).every(uuid)) ||
+        tuples.normalized.attemptId !== tuples.thumbnail.attemptId
+      )
+        return fail();
+    }
     const roles = [
       "PROCESSING_OWNER",
       "DERIVATIVE_ATTEMPT",
       "NORMALIZED_OBJECT",
       "PUT_CLAIM",
       "PUT_SUPERVISION",
+      ...(image ? ["THUMBNAIL_OBJECT"] : []),
     ];
     if (
       handle.candidate.method !== "POST" ||
@@ -333,10 +381,48 @@ export class ControlledSourceUploads {
         "/api/v1/attachments/" + handle.attachmentId + "/finalize" ||
       handle.candidate.authClass !== "AUTH" ||
       handle.candidate.ingressBytes !== 0 ||
-      handle.slots.length !== 5 ||
-      roles.some((r) => handle.slots.filter((s) => s.role === r).length !== 1)
+      handle.candidate.egressBytes !== 0 ||
+      handle.slots.length !== (image ? 8 : 5) ||
+      roles.some(
+        (role) =>
+          handle.slots.filter((s) => s.role === role).length !==
+          (image && ["PUT_CLAIM", "PUT_SUPERVISION"].includes(role) ? 2 : 1),
+      )
     )
       return fail();
+    if (image) {
+      if (
+        new Set(handle.slots.map((s) => s.id)).size !== 8 ||
+        handle.slots.some(
+          (s) =>
+            !uuid(s.id) ||
+            s.operationKey !== handle.operationKey ||
+            s.attachmentId !== handle.attachmentId,
+        )
+      )
+        return fail();
+      const matches = (role: string, id: unknown) =>
+        handle.slots.some((s) => s.role === role && s.id === id);
+      if (
+        !matches("DERIVATIVE_ATTEMPT", tuples!.normalized.attemptId) ||
+        !matches("NORMALIZED_OBJECT", tuples!.normalized.objectId) ||
+        !matches("THUMBNAIL_OBJECT", tuples!.thumbnail.objectId) ||
+        !matches("PUT_CLAIM", tuples!.normalized.claimId) ||
+        !matches("PUT_CLAIM", tuples!.thumbnail.claimId) ||
+        !matches("PUT_SUPERVISION", tuples!.normalized.supervisionId) ||
+        !matches("PUT_SUPERVISION", tuples!.thumbnail.supervisionId) ||
+        new Set([
+          tuples!.normalized.objectId,
+          tuples!.thumbnail.objectId,
+          tuples!.normalized.attemptId,
+          tuples!.normalized.claimId,
+          tuples!.thumbnail.claimId,
+          tuples!.normalized.supervisionId,
+          tuples!.thumbnail.supervisionId,
+        ]).size !== 7
+      )
+        return fail();
+    }
     const source = [...(this.pendingSources.get(active)?.values() ?? [])].find(
       (s) => s.source.handle.attachmentId === handle.attachmentId,
     );

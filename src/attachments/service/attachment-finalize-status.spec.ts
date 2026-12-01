@@ -1,19 +1,31 @@
 import { AttachmentFinalizeService } from "./attachment-finalize-service";
-function fixture(status = true, cold = false) {
+function fixture(status = true, cold = false, image = false) {
   const context = Object.freeze({}),
     dto = Object.freeze({ id: "attachment", state: "PENDING" }),
     signal = new AbortController().signal,
     refresh = jest.fn(async () => {});
-  const producer = { run: jest.fn(async () => dto) },
+  const producer = {
+      owns: jest.fn((v: unknown) => !status && v === context),
+      run: jest.fn(async () => dto),
+    },
     statuses = {
       owns: jest.fn((v: unknown) => status && v === context),
+      format: jest.fn(() => (image ? "IMAGE" : "TEXT")),
       run: jest.fn(async () => dto),
     };
   const service = new AttachmentFinalizeService(
     {} as any,
     {} as any,
-    { enabled: !cold, text: !cold, image: false, video: false },
-    { controlled: producer, controlledStatuses: statuses } as any,
+    {
+      enabled: !cold,
+      text: !cold && !image,
+      image: !cold && image,
+      video: false,
+    },
+    {
+      ...(image ? { controlledImages: producer } : { controlled: producer }),
+      controlledStatuses: statuses,
+    } as any,
   );
   const input = {
     actorId: "actor",
@@ -77,4 +89,19 @@ it("rejects a status-only installation without its controlled producer executor"
         } as any,
       ),
   ).toThrow("Attachments unavailable");
+});
+
+it("routes original IMAGE STATUS under image capability without requiring TEXT capability", async () => {
+  const f = fixture(true, false, true);
+  await expect(f.service.finalize(f.input, f.context as any)).resolves.toBe(
+    f.dto,
+  );
+  expect(f.statuses.format).toHaveBeenCalledWith(f.context);
+  expect(f.statuses.run).toHaveBeenCalledTimes(1);
+  expect(f.producer.run).not.toHaveBeenCalled();
+});
+it("rejects cold IMAGE STATUS before running its projection", async () => {
+  const f = fixture(true, true, true);
+  await expect(f.service.finalize(f.input, f.context as any)).rejects.toThrow();
+  expect(f.statuses.run).not.toHaveBeenCalled();
 });

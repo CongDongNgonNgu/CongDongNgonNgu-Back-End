@@ -10,6 +10,23 @@ import {processorProofFacts,type ValidatedProcessorProof,type ProcessorProofFact
 export class AttachmentFinalizationError extends Error {readonly code='ATTACHMENT_FINALIZATION_CONFLICT';constructor(){super('ATTACHMENT_FINALIZATION_CONFLICT');}}
 const conflict=():never=>{throw new AttachmentFinalizationError();};
 const uuid=(value:string)=>{if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value))return conflict();};
+export interface PlannedTextArtifact {objectId:string;attemptId:string;claimId:string}
+export interface PlannedImageArtifacts {format:'IMAGE';attemptId:string;artifacts:{normalized:{objectId:string;claimId:string};thumbnail:{objectId:string;claimId:string}}}
+export type PlannedArtifacts=PlannedTextArtifact|PlannedImageArtifacts;
+function ownPlan(value:unknown,names:string[]):Record<string,unknown>{
+ if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value))||Reflect.ownKeys(value).length!==names.length)return conflict();
+ const out:Record<string,unknown>={};for(const name of names){const d=Object.getOwnPropertyDescriptor(value,name);if(!d||!d.enumerable||!('value'in d))return conflict();out[name]=d.value;}return out;
+}
+function parsePlanned(value:unknown):PlannedArtifacts {
+ if(!value||typeof value!=='object')return conflict();
+ if(Object.hasOwn(value,'format')){
+   const r=ownPlan(value,['format','attemptId','artifacts']);if(r.format!=='IMAGE'||typeof r.attemptId!=='string')return conflict();uuid(r.attemptId);
+   const a=ownPlan(r.artifacts,['normalized','thumbnail']),normal=ownPlan(a.normalized,['objectId','claimId']),thumb=ownPlan(a.thumbnail,['objectId','claimId']);
+   const ids=[r.attemptId,normal.objectId,normal.claimId,thumb.objectId,thumb.claimId];if(ids.some(id=>typeof id!=='string')||new Set(ids).size!==5)return conflict();for(const id of ids)uuid(id as string);
+   return {format:'IMAGE',attemptId:r.attemptId,artifacts:{normalized:{objectId:normal.objectId as string,claimId:normal.claimId as string},thumbnail:{objectId:thumb.objectId as string,claimId:thumb.claimId as string}}};
+ }
+ const r=ownPlan(value,['objectId','attemptId','claimId']);for(const id of Object.values(r)){if(typeof id!=='string')return conflict();uuid(id);}return r as unknown as PlannedTextArtifact;
+}
 export interface AttachmentProcessingFence {attachmentId:string;attachmentVersion:number;leaseOwner:string;source:AttachmentStoredObject}
 declare const planBrand:unique symbol;
 export interface AttachmentPreparedArtifacts {readonly [planBrand]:true;readonly claims:readonly AttachmentPutClaim[]}
@@ -65,14 +82,16 @@ export class AttachmentFinalizationLedger {
   await client.query('UPDATE attachment_processing_lease SET owner=$1,attachment_id=$2,expires_at=$3 WHERE singleton',[leaseOwner,row.id,next.lease_expires_at]);
   return {attachmentId:row.id,attachmentVersion:Number(next.version),leaseOwner,source};
  }
- async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:{objectId:string;attemptId:string;claimId:string}):Promise<AttachmentPreparedArtifacts>{
-  if(arguments.length>=6&&(!planned||Reflect.ownKeys(planned).length!==3||!['objectId','attemptId','claimId'].every(k=>Object.hasOwn(planned!,k))))return conflict();if(planned)Object.values(planned).forEach(uuid);
-  const facts=processorProofFacts(proof),row=await this.locked(client,actor,fence.attachmentId);this.fence(row,fence);const source=await this.source(client,row);
+ async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:PlannedArtifacts):Promise<AttachmentPreparedArtifacts>{
+  const selected=arguments.length>=6?parsePlanned(planned):undefined;
+  const facts=processorProofFacts(proof),image=selected&&'format'in selected?selected:undefined,text=selected&&!('format'in selected)?selected:undefined;
+  if(image&&(typeof bindSupervision!=='function'||facts.format!=='IMAGE'||facts.artifacts.length!==2||facts.artifacts.filter(a=>a.variant==='normalized').length!==1||facts.artifacts.filter(a=>a.variant==='thumbnail').length!==1||facts.artifacts.some(a=>a.sizeBytes>(a.variant==='thumbnail'?262144:4194304))))return conflict();
+  if(text&&(facts.format!=='TEXT'||facts.artifacts.length!==1||facts.artifacts[0].variant!=='normalized'||facts.artifacts[0].sizeBytes>65536))return conflict();
+  const row=await this.locked(client,actor,fence.attachmentId);this.fence(row,fence);const source=await this.source(client,row);
   if(!exact(source,fence.source)||facts.format!==row.format||facts.sourceBytes!==Number(row.expected_bytes)||facts.sourceSha256!==source.sha256||facts.filename!==row.display_filename||facts.mime!==row.declared_mime||row.normalized_object_id||row.thumbnail_object_id)return conflict();
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND variant<>'source' AND status<>'DELETED' LIMIT 1",[row.id])).rowCount)return conflict();
-  if(planned&&(facts.format!=='TEXT'||facts.artifacts.length!==1||facts.artifacts[0].variant!=='normalized'||facts.artifacts[0].sizeBytes>65536))return conflict();
-  const attempt=planned?.attemptId??randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:planned?.objectId??randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
-  for(const {artifact,id} of entries){await client.query('INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,row.id,attempt,artifact.variant,artifact.sha256,artifact.sizeBytes,artifact.contentType]);const claim=await this.objects.claimPut(client,row.id,id,fence,planned?.claimId??randomUUID());claims.push(bindSupervision?await bindSupervision(claim):claim);}
+  const attempt=selected?.attemptId??randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:image?image.artifacts[artifact.variant].objectId:text?.objectId??randomUUID(),claimId:image?image.artifacts[artifact.variant].claimId:text?.claimId??randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
+  for(const {artifact,id,claimId} of entries){await client.query('INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,row.id,attempt,artifact.variant,artifact.sha256,artifact.sizeBytes,artifact.contentType]);const claim=await this.objects.claimPut(client,row.id,id,fence,claimId);claims.push(bindSupervision?await bindSupervision(claim):claim);}
   await this.singleton(client,row,fence);
   const frozen=Object.freeze({claims:Object.freeze(structuredClone(claims))}) as unknown as AttachmentPreparedArtifacts;
   plans.set(frozen,{fence:structuredClone(fence),facts,claims:structuredClone(claims)});return frozen;
