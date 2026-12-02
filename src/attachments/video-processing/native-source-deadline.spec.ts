@@ -55,6 +55,7 @@ it.each(["native-limit", "overall-deadline", "abort", "retire"])("rejects foregr
     setImmediate(() => {
       child.stdio[4].end(Buffer.from("p")); child.stdio[9].end(Buffer.from("t")); child.stdio[11].end(bytes);
       frame("CHALLENGE", { clockUs: 1000000, guardUs: 16000000, uid: process.getuid?.(), gid: process.getgid?.(), parentPid: process.pid });
+      frame("SCRATCH",{nativeBytes:1,timeBytes:1,sourceBytes:bytes.length,outputCapBytes:0,metricCapBytes:4096});
     });
     return child;
   }) as any);

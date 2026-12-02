@@ -81,3 +81,83 @@ export function createSerializedNativeResourceAccount() {
     },
   });
 }
+
+export interface NativeScratchObservation {
+  readonly nativeBytes: number;
+  readonly timeBytes: number;
+  readonly sourceBytes: number;
+  readonly outputCapBytes: number;
+  readonly metricCapBytes: number;
+}
+const scratchKeys = [
+  "nativeBytes",
+  "timeBytes",
+  "sourceBytes",
+  "outputCapBytes",
+  "metricCapBytes",
+] as const;
+/** Closed trusted original-FD data only; not a caller resource grant. */
+export function strictNativeScratchObservation(
+  raw: unknown,
+): Readonly<NativeScratchObservation> {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(raw)) ||
+    Reflect.ownKeys(raw).length !== 5
+  )
+    return unavailable();
+  const out: Record<string, number> = {};
+  for (const key of scratchKeys) {
+    const d = Object.getOwnPropertyDescriptor(raw, key);
+    if (
+      !d?.enumerable ||
+      !("value" in d) ||
+      !Number.isSafeInteger(d.value) ||
+      d.value < 0
+    )
+      return unavailable();
+    out[key] = d.value;
+  }
+  if (out.nativeBytes < 1) return unavailable();
+  return Object.freeze(out) as unknown as Readonly<NativeScratchObservation>;
+}
+export function createSerializedNativeScratchAccount() {
+  const tickets = new WeakSet<object>();
+  let count = 0,
+    peak = 0,
+    failed = false;
+  return Object.freeze({
+    recordClosedCommand(ticket: object, raw: unknown) {
+      if (
+        failed ||
+        !ticket ||
+        typeof ticket !== "object" ||
+        tickets.has(ticket) ||
+        count >= 10
+      )
+        return unavailable();
+      try {
+        const data = strictNativeScratchObservation(raw);
+        const sum = scratchKeys.reduce((n, key) => n + data[key], 0);
+        if (!Number.isSafeInteger(sum)) return unavailable();
+        if (sum > 67108864) {
+          failed = true;
+          throw Error("PROCESSING_SCRATCH_LIMIT");
+        }
+        tickets.add(ticket);
+        count++;
+        peak = Math.max(peak, sum);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    },
+    snapshot() {
+      return Object.freeze({
+        closedCommands: count,
+        maximumScratchReservationBytes: peak,
+      });
+    },
+  });
+}
