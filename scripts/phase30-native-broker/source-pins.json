@@ -19,13 +19,13 @@
     },
     {
       "file": "native-version-core.h",
-      "bytes": 21165,
-      "sha256": "1b801bfe589b8efc64d109d3ae7122e9ea9ba106ae1358704faafbd91f5e08ff"
+      "bytes": 23689,
+      "sha256": "a316b056885a6812b2cb702616d706d149e01bbf959ffa4bb8b69c16804e6b8f"
     },
     {
       "file": "owned-child-core.h",
-      "bytes": 3781,
-      "sha256": "df13a18f1f54a8fd16ddaf61df15fc884ca7a83f670c2c5ca23bf92fdbc084d1"
+      "bytes": 4184,
+      "sha256": "1c53d6e7f170fac09ae1801afe4732d25d227dba22b44042897daa53a7d10683"
     },
     {
       "file": "native-source-probe.c",
@@ -39,13 +39,13 @@
     },
     {
       "file": "native-normalize-video.c",
-      "bytes": 886,
-      "sha256": "576c11f617ab0b16cf173279c76d0a5d49fd7987f90f86a0683b907c4f372744"
+      "bytes": 892,
+      "sha256": "5b7301708ab2d6f11079af098a1619b26ba6836535cb1a8f85271772bdc720d3"
     },
     {
       "file": "native-normalize-audio.c",
-      "bytes": 969,
-      "sha256": "5f873cb705f7e67811b535a014a6b32f5fca2cfd39c61f5a2a81cd2bc19a8f91"
+      "bytes": 975,
+      "sha256": "e18f30afd6e900ba68017421620af01a565ff8b02f174be21fa7237eaea7b0e8"
     },
     {
       "file": "native-output-probe.c",
@@ -56,6 +56,21 @@
       "file": "native-output-decode.c",
       "bytes": 628,
       "sha256": "9c7ef44c733b699b626c6bb4bad0d525091dfa541466b8fbe3223cf857631267"
+    },
+    {
+      "file": "native-thumbnail.c",
+      "bytes": 856,
+      "sha256": "2821f7ef9afb48088f1e6289d03df48ba2e2d4fe9d4a56b3aa6320096d0a30d9"
+    },
+    {
+      "file": "native-thumbnail-decode.c",
+      "bytes": 617,
+      "sha256": "77935ef452f1273911b1c4489d130e465e8cb082f397a12b10aca4020e8383ae"
+    },
+    {
+      "file": "resource-observation.h",
+      "bytes": 628,
+      "sha256": "2a55d32c6ad8288b15aba0043602a9578976a5ea5a8d488db4bda54d118a6bda"
     }
   ]
 }

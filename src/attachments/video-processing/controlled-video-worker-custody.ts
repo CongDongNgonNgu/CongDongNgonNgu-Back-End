@@ -5,7 +5,9 @@ import { constants } from "node:fs";
 import { isAbsolute, join, dirname, basename } from "node:path";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
+import { WholeVideoWorkerSession } from "./whole-video-worker-session";
+import { wholeVideoGraph } from "./whole-video-worker-protocol";
 import { validateMp4Structure } from "../video/mp4";
 
 export const CONTROLLED_WORKER_GRAPH = Object.freeze([
@@ -18,6 +20,7 @@ export const CONTROLLED_WORKER_GRAPH = Object.freeze([
   "validation/metadata.js",
   "validation/validation-error.js",
 ] as const);
+export const WHOLE_VIDEO_WORKER_GRAPH = Object.freeze([...CONTROLLED_WORKER_GRAPH, ...wholeVideoGraph]);
 export interface ControlledWorkerStartup {
   workerRoot: string;
   brokerDirectory: string;
@@ -102,11 +105,15 @@ interface Facts {
   taskSettled?: boolean;
   closureReady?: boolean;
   cleanup?: Promise<void>;
+  session?: WholeVideoWorkerSession;
+  cleanupAllowed?: boolean;
+  cleanupGate?: { promise: Promise<void>; resolve: () => void };
 }
 /** Source-validation cut only. Original FDs do NOT establish host/app-code immutability or a VIDEO grant. */
-export function createControlledVideoWorkerCustody(
-  raw: ControlledWorkerStartup,
-) {
+export function createControlledVideoWorkerCustody(raw: ControlledWorkerStartup) { return createWorkerCustody(raw, false); }
+export function createWholeVideoWorkerCustody(raw: ControlledWorkerStartup) { return createWorkerCustody(raw, true); }
+function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
+  const graphMembers = whole ? WHOLE_VIDEO_WORKER_GRAPH : CONTROLLED_WORKER_GRAPH;
   const c = data(raw, [
     "workerRoot",
     "brokerDirectory",
@@ -122,7 +129,7 @@ export function createControlledVideoWorkerCustody(
   for (const key of ["nodeSha256", "workerSha256", "brokerSha256"])
     if (typeof c[key] !== "string" || !/^[a-f0-9]{64}$/.test(c[key] as string))
       throw unavailable();
-  const graph = data(c.graphSha256, CONTROLLED_WORKER_GRAPH);
+  const graph = data(c.graphSha256, graphMembers);
   for (const pin of Object.values(graph))
     if (typeof pin !== "string" || !/^[a-f0-9]{64}$/.test(pin))
       throw unavailable();
@@ -208,6 +215,7 @@ export function createControlledVideoWorkerCustody(
     return h;
   }
   async function cleanup(f: Facts) {
+    if (f.session && !f.cleanupAllowed) return;
     if (f.unknown || f.ioPending || f.gatePending) return;
     if (f.cleanup) return f.cleanup;
     f.cleanup = (async () => {
@@ -246,7 +254,8 @@ export function createControlledVideoWorkerCustody(
       f.gatePending = false;
     }
   }
-  async function execute(f: Facts, failure: () => void) {
+  async function execute(f: Facts, rejectForeground: () => void) {
+    const failure = () => { f.session?.fail(); rejectForeground(); };
     f.ioPending = true;
     let safe = false;
     let resultValue: ControlledSourceValidation | undefined;
@@ -261,7 +270,7 @@ export function createControlledVideoWorkerCustody(
       );
       const script = await originalFile(
         f,
-        join(config.workerRoot, "video-processing/controlled-video-worker.js"),
+        join(config.workerRoot, whole ? "video-processing/whole-video-worker.js" : "video-processing/controlled-video-worker.js"),
         config.workerSha256,
         65536,
       );
@@ -271,7 +280,7 @@ export function createControlledVideoWorkerCustody(
         config.brokerSha256,
         1048576,
       );
-      for (const name of CONTROLLED_WORKER_GRAPH) {
+      for (const name of graphMembers) {
         const h = await originalFile(
           f,
           join(config.workerRoot, name),
@@ -340,6 +349,7 @@ export function createControlledVideoWorkerCustody(
           root.fd,
           input.fd,
           broker.fd,
+          "pipe", "pipe", // fd10 requests and fd11 exact worker JPEG, never broker control.
         ],
       });
       let closeChild!: () => void;
@@ -369,9 +379,13 @@ export function createControlledVideoWorkerCustody(
       let challengeNonce: string | undefined;
       const channels: Promise<void>[] = [];
       const stop = () => {
-        if (child.stdin && !child.stdin.destroyed) child.stdin.end("STOP\n");
+        if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end("STOP\n");
       };
       f.stop = stop;
+      const requests = (child.stdio as readonly unknown[])[10] as Writable, thumbnail = (child.stdio as readonly unknown[])[11] as Readable;
+      const extraClosed = [requests, thumbnail].map(port => new Promise<void>(resolve => port.once("close", resolve)));
+      if (f.session) f.session.attach(requests, thumbnail, () => check(f), () => { stop(); failure(); });
+      else { requests.on("error", () => { inputError = true; failure(); }); thumbnail.on("error", () => { inputError = true; failure(); }); requests.end(); thumbnail.resume(); }
       child.stdin?.on("error", () => {
         inputError = true;
         failure();
@@ -402,10 +416,11 @@ export function createControlledVideoWorkerCustody(
       }
       collect(
         (child.stdio as readonly unknown[])[5] as Readable,
-        4096,
+        whole ? 16384 : 4096,
         (chunk) => {
-          if (worker.length + chunk.length > 4096) throw unavailable();
+          if (worker.length + chunk.length > (whole ? 16384 : 4096)) throw unavailable();
           worker = Buffer.concat([worker, chunk]);
+          if (f.session) f.session.accept(chunk);
         },
       );
       collect(
@@ -517,6 +532,9 @@ export function createControlledVideoWorkerCustody(
       if (!child.stdin!.destroyed) child.stdin!.destroy();
       await stdinClosed;
       await Promise.all(channels);
+      if (!requests.destroyed) requests.destroy();
+      await Promise.all(extraClosed);
+      if (f.session) await f.session.joinRetired();
       if (originalGate) await originalGate;
       await closing;
       if (
@@ -542,9 +560,8 @@ export function createControlledVideoWorkerCustody(
       )
         throw unavailable();
       check(f, deadline);
-      const result = JSON.parse(
-        worker.toString("utf8"),
-      ) as ControlledSourceValidation;
+      const sessionSource = f.session ? await f.session.join() : undefined;
+      const result = (sessionSource ? { state: "SOURCE_VALIDATED_PENDING_NATIVE", next: "SOURCE_PROBE", sourceSha256: sessionSource.sha256, sourceBytes: sessionSource.bytes, structure: sessionSource.metadata } : JSON.parse(worker.toString("utf8"))) as ControlledSourceValidation;
       const expected = validateMp4Structure(f.input, {
         filename: "source.mp4",
         mime: "video/mp4",
@@ -574,6 +591,7 @@ export function createControlledVideoWorkerCustody(
       failure();
     } finally {
       f.ioPending = false;
+      if (f.cleanupGate) await f.cleanupGate.promise;
       await cleanup(f);
     }
     return resultValue;
@@ -625,6 +643,11 @@ export function createControlledVideoWorkerCustody(
         handles: new Set(),
         closeTasks: new Map(),
       };
+      if (whole) {
+        f.session = new WholeVideoWorkerSession(f.input);
+        let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; });
+        f.cleanupGate = { promise, resolve };
+      }
       entries.set(handle, f);
       busy = f;
       return handle;
@@ -663,6 +686,7 @@ export function createControlledVideoWorkerCustody(
         };
         const abort = () => {
           f.retired = true;
+          f.session?.fail();
           f.stop?.();
           fail();
         };
@@ -695,9 +719,18 @@ export function createControlledVideoWorkerCustody(
         );
       });
     },
+    sourceValidated(handle: ControlledWorkerInvocation) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.sourceValidated(); },
+    validateNormalized(handle: ControlledWorkerInvocation, bytes: Buffer) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.validateNormalized(bytes); },
+    validateThumbnail(handle: ControlledWorkerInvocation, bytes: Buffer) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.validateThumbnail(bytes); },
+    finish(handle: ControlledWorkerInvocation) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.finish(); },
+    releaseCleanup(handle: ControlledWorkerInvocation) {
+      const f = facts(handle); if (!f.session) throw unavailable();
+      f.cleanupAllowed = true; f.cleanupGate!.resolve();
+    },
     retire(handle: ControlledWorkerInvocation) {
       const f = facts(handle);
       f.retired = true;
+      f.session?.fail();
       f.fail?.();
       f.stop?.();
       if (!f.started) complete(f);

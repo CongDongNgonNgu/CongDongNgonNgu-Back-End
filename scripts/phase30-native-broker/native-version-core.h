@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#define PHASE30_RESOURCE_OBSERVATION 1
 #include "owned-child-core.h"
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
@@ -29,13 +30,16 @@
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 0x0008U
 #endif
+#ifndef BROKER_INPUT_BOUND
+#define BROKER_INPUT_BOUND 3145728u
+#endif
 #ifndef BROKER_OUTPUT_BOUND
 #define BROKER_OUTPUT_BOUND 8192u
 #endif
 #ifdef BROKER_SOURCE_COMMAND
 #define BROKER_GUARD_US UINT64_C(15000000)
 static int time_image, source_image, metric;
-#ifdef BROKER_WRITES_NORMALIZED
+#ifdef BROKER_DERIVATIVE_BOUND
 static int normalized_output;
 #endif
 #else
@@ -247,9 +251,9 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   if (null < 0 || dup2(null, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error[1], 2) < 0) _exit(120);
 #ifdef BROKER_SOURCE_COMMAND
   /* Fresh copies form the complete native-child inherited allowlist. */
-  #ifdef BROKER_WRITES_NORMALIZED
+  #ifdef BROKER_DERIVATIVE_BOUND
   int originals[] = {time_image, image, source_image, metric, normalized_output};
-  struct rlimit output_limit = {3145728u, 3145728u};
+  struct rlimit output_limit = {BROKER_DERIVATIVE_BOUND, BROKER_DERIVATIVE_BOUND};
 #ifdef NATIVE_NORMALIZE_TEST_OUTPUT_LIMIT
   output_limit.rlim_cur = 8u; output_limit.rlim_max = 8u;
 #endif
@@ -272,7 +276,7 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   if (syscall(SYS_close_range, start, UINT_MAX, 0u) != 0) _exit(122);
   char native_path[64], source_path[64], metric_path[64];
   if (snprintf(native_path, sizeof native_path, "/proc/self/fd/%d", held[1]) < 1 || snprintf(source_path, sizeof source_path, "/proc/self/fd/%d", held[2]) < 1 || snprintf(metric_path, sizeof metric_path, "/proc/self/fd/%d", held[3]) < 1) _exit(122);
-  #ifdef BROKER_WRITES_NORMALIZED
+  #ifdef BROKER_DERIVATIVE_BOUND
   char output_path[64];
   if (snprintf(output_path, sizeof output_path, "/proc/self/fd/%d", held[4]) < 1) _exit(122);
   #endif
@@ -295,15 +299,37 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
 #endif
   _exit(123);
 }
-#ifdef BROKER_WRITES_NORMALIZED
+#ifdef BROKER_DERIVATIVE_BOUND
 /* All native writers are reaped before sealing this SAME seekable output inode. */
 static bool forward_normalized(void) {
   struct stat before, after;
   if (fstat(normalized_output, &before) != 0 || !S_ISREG(before.st_mode)) unknown("NORMALIZED_METADATA");
-  if (before.st_size < 1 || before.st_size > 3145728) {
+  if (before.st_size < 1 || before.st_size > BROKER_DERIVATIVE_BOUND) {
     if (close(normalized_output) != 0) unknown("NORMALIZED_WRITABLE_CLOSE");
     return false;
   }
+#ifdef NATIVE_THUMBNAIL_TEST_METADATA
+  unsigned char original[262144];
+  if (before.st_size > (off_t)sizeof original || pread(normalized_output, original, (size_t)before.st_size, 0) != before.st_size) unknown("TEST_THUMB_READ");
+  const unsigned char comment[] = {0xff, 0xfe, 0, 8, 'P', 'R', 'I', 'V', 'A', 'T'};
+  if (pwrite(normalized_output, comment, sizeof comment, 2) != (ssize_t)sizeof comment || pwrite(normalized_output, original + 2, (size_t)before.st_size - 2, 2 + (off_t)sizeof comment) != before.st_size - 2 || fstat(normalized_output, &before) != 0) unknown("TEST_THUMB_COMMENT");
+#endif
+#if defined(NATIVE_THUMBNAIL_TEST_EDGE) || defined(NATIVE_THUMBNAIL_TEST_ENTROPY)
+  unsigned char original[262144];
+  if (before.st_size > (off_t)sizeof original || pread(normalized_output, original, (size_t)before.st_size, 0) != before.st_size) unknown("TEST_THUMB_READ");
+  size_t cursor = 2;
+  while (cursor + 4 < (size_t)before.st_size) {
+    unsigned marker = original[cursor + 1];
+    size_t segment = ((size_t)original[cursor + 2] << 8) | original[cursor + 3];
+#ifdef NATIVE_THUMBNAIL_TEST_EDGE
+    if (marker == 0xc0) { unsigned char width[] = {1, 65}; if (pwrite(normalized_output, width, 2, (off_t)cursor + 7) != 2) unknown("TEST_THUMB_EDGE"); break; }
+#else
+    if (marker == 0xda) { unsigned char entropy[] = {0xff, 0, 0xff, 0xd9}; off_t start = (off_t)(cursor + 2 + segment); if (pwrite(normalized_output, entropy, sizeof entropy, start) != (ssize_t)sizeof entropy || ftruncate(normalized_output, start + (off_t)sizeof entropy) != 0 || fstat(normalized_output, &before) != 0) unknown("TEST_THUMB_ENTROPY"); break; }
+#endif
+    if (segment < 2 || segment > (size_t)before.st_size - cursor - 2) unknown("TEST_THUMB_SEGMENT");
+    cursor += 2 + segment;
+  }
+#endif
   const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
   if (fchmod(normalized_output, 0400) != 0 || fcntl(normalized_output, F_ADD_SEALS, required) != 0) unknown("NORMALIZED_SEAL");
   int seals = fcntl(normalized_output, F_GET_SEALS);
@@ -367,11 +393,11 @@ int main(int argc, char **argv) {
 #ifdef BROKER_SOURCE_COMMAND
   int image = sealed_image(3, 4, BROKER_BYTES, true, true, true);
   time_image = sealed_image(8, 9, 27384u, true, true, true);
-  source_image = sealed_image(10, 11, 3145728u, false, false, false);
+  source_image = sealed_image(10, 11, BROKER_INPUT_BOUND, false, false, false);
   metric = memfd_create("phase30-original-native-metric", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING | MFD_CLOEXEC);
   if (metric < 0) unknown("METRIC_CREATE");
   nonblocking(12);
-#ifdef BROKER_WRITES_NORMALIZED
+#ifdef BROKER_DERIVATIVE_BOUND
   normalized_output = memfd_create("phase30-original-normalized-output", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING | MFD_CLOEXEC);
   if (normalized_output < 0 || fchmod(normalized_output, 0600) != 0) unknown("NORMALIZED_CREATE");
   nonblocking(13);
@@ -468,7 +494,7 @@ int main(int argc, char **argv) {
       if (measured < 0 || measured > 128 || close(metric) != 0) unknown("METRIC_READ_CLOSE");
       if (measured) write_all(12, observed, (size_t)measured, true);
       if (close(12) != 0 || close(image) != 0 || close(time_image) != 0 || close(source_image) != 0) unknown("ORIGINAL_IMAGE_CLOSE");
-#ifdef BROKER_WRITES_NORMALIZED
+#ifdef BROKER_DERIVATIVE_BOUND
       bool normalized_ok = false;
       if (!stopped && root_ok && err_size == 0) normalized_ok = forward_normalized();
       else if (close(normalized_output) != 0) unknown("NORMALIZED_FAILURE_CLOSE");
@@ -483,6 +509,14 @@ int main(int argc, char **argv) {
 #else
       const char prefix[] = BROKER_VERSION_PREFIX;
       bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
+#endif
+      uint64_t self_peak = observed_self_peak_bytes();
+#ifdef NATIVE_RESOURCE_TEST_ZERO_ROOT
+      root_peak_rss_bytes = 0;
+#endif
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
+#ifdef NATIVE_RESOURCE_TEST_DUPLICATE
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
 #endif
       printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
       fflush(stdout);

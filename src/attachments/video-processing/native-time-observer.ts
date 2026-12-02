@@ -1,3 +1,4 @@
+import { strictNativeResourceObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -32,10 +33,11 @@ export interface NativeTimeObserver {
   retire(invocation: NativeTimeInvocation): void;
   observeOriginal(invocation: NativeTimeInvocation): Promise<NativeTimeClosure>;
   inspectClosure(invocation: NativeTimeInvocation, closure: NativeTimeClosure): NativeTimeClosureKind;
+  resourceObservation(invocation: NativeTimeInvocation, closure: NativeTimeClosure): Readonly<NativeResourceObservation>;
   hasUnsettled(invocation: NativeTimeInvocation): boolean;
   state(invocation: NativeTimeInvocation): NativeTimeState;
 }
-type Failure = "PROCESSING_UNAVAILABLE" | "PROCESSING_CANCELLED" | "PROCESSING_TIMEOUT" | "PROCESSING_INVALID";
+type Failure = "PROCESSING_MEMORY_LIMIT" | "PROCESSING_UNAVAILABLE" | "PROCESSING_CANCELLED" | "PROCESSING_TIMEOUT" | "PROCESSING_INVALID";
 const error = (code: Failure = "PROCESSING_UNAVAILABLE") => new Error(code);
 const unavailable = (): never => { throw error(); };
 function own(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -61,6 +63,7 @@ interface Facts {
   state: NativeTimeState;
   signal: AbortSignal;
   deadline: number;
+  admittedDeadline: number;
   admitBroker: () => Promise<number>;
   admitCommand: () => Promise<number>;
   closure: ReturnType<typeof deferred<NativeTimeClosure>>;
@@ -85,6 +88,7 @@ interface Facts {
   nativeStarted: boolean;
   nativeLimit?: number;
   terminal?: Terminal;
+  resources?:Readonly<NativeResourceObservation>;
   childClosed: boolean;
   inputClosed: boolean;
   controlClosed: boolean;
@@ -177,11 +181,17 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
-    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+    if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
-    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
+    // Each original admission can only narrow this invocation, including foreground lifetime.
+    if (value < f.admittedDeadline) {
+      f.admittedDeadline = value;
+      clearTimeout(f.timer);
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+    }
     return value;
   }
   function finalize(f: Facts) {
@@ -189,12 +199,16 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || f.brokerHandle || f.brokerClosing || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
     if (f.partial || f.diagnosticBytes || (!f.auditValid && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
+    const version = f.stdout.toString("utf8");
+    const valid = validVersion(version);
+    // Validation/string capture cannot renew the original accepted admission.
+    const completedAt = performance.now();
+    const resourceExceeded=!!f.resources&&(!Number.isSafeInteger(f.resources.selfPeakBytes+f.resources.rootPeakBytes)||f.resources.selfPeakBytes+f.resources.rootPeakBytes>201326592);
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
-      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
-      validVersion(f.stdout.toString("utf8")) && f.stderr.length === 0;
+      completedAt < f.admittedDeadline && f.nativeLimit !== undefined && completedAt < f.nativeLimit && valid && f.stderr.length === 0 && !!f.resources && f.resources.selfPeakBytes>0 && f.resources.rootPeakBytes>0 && Number.isSafeInteger(f.resources.selfPeakBytes+f.resources.rootPeakBytes) && f.resources.selfPeakBytes+f.resources.rootPeakBytes<=201326592;
     if (!known(f, terminal.kind)) return;
-    if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version: f.stdout.toString("utf8") }));
-    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+    if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version }));
+    else reject(f, resourceExceeded?"PROCESSING_MEMORY_LIMIT": f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.admittedDeadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
   async function commandGate(f: Facts) {
     if (!f.challenge || !f.auditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
@@ -228,7 +242,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (!value || typeof value !== "object") return unavailable();
     const type = Object.getOwnPropertyDescriptor(value, "status")?.value;
     const keys = type === "CHALLENGE" ? ["clockUs", "guardUs", "uid", "gid", "parentPid"] :
-      type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
+      type === "RESOURCES" ? ["selfPeakBytes","rootPeakBytes"] : type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
       type === "COMMAND_CLOSED" ? ["commandOk", "rootCode", "rootSignal", "rootResult", "stdoutEof", "stderrEof", "records"] :
       type === "UNKNOWN" ? ["reason", "forked"] : undefined;
     if (!keys) return unavailable();
@@ -252,6 +266,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (f.sealed) endControl(f);
       return;
     }
+    if(type==="RESOURCES"){if(!f.nativeStarted||f.resources)return unavailable();f.resources=strictNativeResourceObservation({selfPeakBytes:raw.selfPeakBytes,rootPeakBytes:raw.rootPeakBytes},true);return;}
     if (type === "NO_COMMAND_FORK") {
       if (f.nativeStarted || raw.forked !== false) return unavailable();
       f.terminal = { kind: "NO_COMMAND_FORK", ok: false };
@@ -422,6 +437,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
           typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
       const f: Facts = {
         state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
+        admittedDeadline: Math.min(raw.deadline, now + 1000),
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
@@ -451,6 +467,11 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       const f = facts(invocation), receipt = closure && typeof closure === "object" ? receipts.get(closure) : undefined;
       if (!receipt || receipt.facts !== f) return unavailable();
       return receipt.kind;
+    },
+    resourceObservation(invocation, closure) {
+      const f=facts(invocation),receipt=closure&&typeof closure==="object"?receipts.get(closure):undefined;
+      if(!receipt||receipt.facts!==f||receipt.kind!=="COMMAND_CLOSED"||!f.resources)return unavailable();
+      return strictNativeResourceObservation(f.resources);
     },
     hasUnsettled(invocation) { return facts(invocation).state !== "CLOSED"; },
     state(invocation) { return facts(invocation).state; },
