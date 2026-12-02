@@ -22,7 +22,7 @@ const members = Object.freeze([
  'video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
  'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
 ]);
-const modes = Object.freeze(['whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure']);
+const modes = Object.freeze(['whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
 async function init(args) {
   let finished=false;
   const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(timer);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
@@ -33,6 +33,15 @@ async function init(args) {
     if(fs.realpathSync(root)!==root||path.dirname(root)!==fs.realpathSync(os.tmpdir())||!path.basename(root).startsWith('phase30-whole-video-'))throw Error('OWN_ROOT');
     const wire=fs.readFileSync(path.join(root,'fixture.json'));if(sha(wire)!==pin)throw Error('FIXTURE_PIN');const fixture=JSON.parse(wire);
     for(const [file,hash]of Object.entries(fixture.members)){const p=path.join(root,file);if(fs.realpathSync(p)!==p||sha(fs.readFileSync(p))!==hash||(fs.statSync(p).mode&0o222))throw Error('COMPILED_PIN');}
+    if(mode==='whole-source-inode'){
+      const promises=require('node:fs/promises'),originalOpen=promises.open;
+      promises.open=async(file,flags,...rest)=>{
+        if(typeof file==='string'&&path.basename(file)==='source.mp4'&&path.dirname(path.dirname(file))===root&&flags===(fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)){
+          fs.renameSync(file,file+'.original');fs.writeFileSync(file,fs.readFileSync(file+'.original'),{flag:'wx',mode:0o400});
+        }
+        return originalOpen(file,flags,...rest);
+      };
+    }
     const graph=path.join(root,'compiled'),{createWholeVideoJob}=require(path.join(graph,'video-processing/whole-video-job.js'));
     const {WHOLE_VIDEO_WORKER_GRAPH}=require(path.join(graph,'video-processing/controlled-video-worker-custody.js'));
     const controller=new AbortController(),calls=[],deadline=performance.now()+15000;
@@ -58,8 +67,9 @@ async function init(args) {
     }
     const receipt=await manager.observeOriginal(h);
     if(manager.inspectClosure(h,receipt)!=='OWNED_JOB_CLOSED'||manager.hasUnsettled(h))throw Error('ORIGINAL_JOB');
-    if(result.ok){const r=result.value;if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='PENDING'||!(r.observedPeakRssBytes>0&&r.observedPeakRssBytes<=201326592)||calls.length!==22)throw Error('RESULT_IDENTITY');}
+    if(result.ok){const r=result.value;const proof=manager.inspectResult(h,receipt,r);if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='OBSERVED_LIMITS_VERIFIED'||!(r.observedPeakRssBytes>0&&r.observedPeakRssBytes<=201326592)||!(proof.scratchReservationBytes>0&&proof.scratchReservationBytes<=67108864)||calls.length!==22)throw Error('RESULT_IDENTITY');}
     if(workerFault&&calls.some(call=>call.startsWith('BROKER_')))throw Error('DISPATCH_AFTER_WORKER_RESOURCE_FAILURE');
+    if(mode==='whole-source-inode'&&calls.length)throw Error('DISPATCH_AFTER_SOURCE_REPLACEMENT');
     const scratch=fs.readdirSync(root).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
     finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING'});
   }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
@@ -102,7 +112,7 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
     const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,path.join(root,'harness.cjs'),'--namespace-init',root,hostNs,mode,fixturePin],{env,shell:false,encoding:'utf8',timeout:19000,maxBuffer:32768,killSignal:'SIGKILL'});
     if(r.error||r.status!==0||r.signal||r.stderr)failed=true;
     assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.equal(r.stdout.trim().split('\n').length,1);
-    const result=JSON.parse(r.stdout);assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure'].includes(mode));
+    const result=JSON.parse(r.stdout);assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(mode));
     if(mode==='whole-native-unknown'){assert.equal(result.retained,true);assert.equal(result.namespaceTeardown,true);}else assert.equal(result.closed,true);
   });
   after(()=>{if(!root||failed)return;assert.equal(fs.realpathSync(root),root);assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));assert.ok(path.basename(root).startsWith('phase30-whole-video-'));fs.rmSync(root,{recursive:true});});

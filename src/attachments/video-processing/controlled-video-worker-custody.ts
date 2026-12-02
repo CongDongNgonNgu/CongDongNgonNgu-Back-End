@@ -112,6 +112,7 @@ interface Facts {
   resources?: Readonly<NativeResourceObservation>;
   resourceSample?: Readonly<NativeResourceObservation>;
   resourceSamples: number;
+  scratch?: Readonly<{ sourceBytes: number; uniqueFiles: 1 }>;
 }
 /** Source-validation cut only. Original FDs do NOT establish host/app-code immutability or a VIDEO grant. */
 export function createControlledVideoWorkerCustody(raw: ControlledWorkerStartup) { return createWorkerCustody(raw, false); }
@@ -320,10 +321,19 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       );
       f.handles.add(source);
       check(f);
+      const empty = await source.stat({ bigint: true });
+      check(f);
+      if (!empty.isFile() || empty.size !== 0n || empty.nlink !== 1n) throw unavailable();
+      // The only writable regular job file has a captured <=3MiB input and a
+      // private exact-length write. Its later reader aliases the same inode.
       await source.writeFile(f.input);
       check(f);
       await source.sync();
       check(f);
+      const written = await source.stat({ bigint: true });
+      check(f);
+      if (!written.isFile() || written.dev !== empty.dev || written.ino !== empty.ino || written.nlink !== 1n || written.size !== BigInt(f.input.length)) throw unavailable();
+      await source.chmod(0o400); check(f);
       await close(f, source);
       const input = await open(
         join(f.directory, "source.mp4"),
@@ -331,6 +341,9 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       );
       f.handles.add(input);
       check(f);
+      const reopened = await input.stat({ bigint: true }); check(f);
+      if (!reopened.isFile() || reopened.dev !== written.dev || reopened.ino !== written.ino || reopened.nlink !== 1n || reopened.size !== written.size || (reopened.mode & 0o222n) !== 0n) throw unavailable();
+      f.scratch = Object.freeze({ sourceBytes: Number(reopened.size), uniqueFiles: 1 });
       const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
       f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
       check(f, deadline);
@@ -748,6 +761,10 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     },
     resourceSnapshot(handle: ControlledWorkerInvocation): Readonly<NativeResourceObservation> {
       const f = facts(handle); return strictNativeResourceObservation(f.resourceSample);
+    },
+    scratchSnapshot(handle: ControlledWorkerInvocation) {
+      const f = facts(handle); if (!f.scratch || f.scratch.sourceBytes !== f.input.length || f.scratch.sourceBytes < 1 || f.scratch.sourceBytes > 3145728) throw unavailable();
+      return f.scratch;
     },
     resourceObservation(handle: ControlledWorkerInvocation, receipt: ControlledWorkerClosure): Readonly<NativeResourceObservation> {
       const f = facts(handle);

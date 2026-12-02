@@ -20,6 +20,7 @@ function fixture(heldCommand = false) {
     releaseCleanup: jest.fn(),
     resourceSnapshot: jest.fn(() => ({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 })),
     resourceObservation: jest.fn(() => ({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 })),
+    scratchSnapshot: jest.fn(() => ({ sourceBytes: source.length, uniqueFiles: 1 })),
     retire: jest.fn(() => { workerResult.reject(Error("CANCELLED")); workerOriginal.resolve({}); }),
     observeOriginal: jest.fn(() => workerOriginal.promise), inspectClosure: jest.fn(() => "OWNED_WORKER_REAPED"), hasUnsettled: jest.fn(() => false) };
   const results = Array.from({ length: 10 }, (_, sequence) => sequence < 3 ? { version: "pinned" } : sequence === 5 ?
@@ -29,7 +30,7 @@ function fixture(heldCommand = false) {
   const native = { offerNextCommand: jest.fn(() => { const sequence = command++; log.push("NATIVE" + sequence); return { ticket: { sequence }, request: { sequence } }; }),
     request: jest.fn(async () => {}), result: jest.fn(async (ticket: any) => results[ticket.sequence]),
     observeOriginal: jest.fn((ticket: any) => heldCommand && ticket.sequence === 0 ? commandOriginal.promise : Promise.resolve({})),
-    inspectClosure: jest.fn(() => "COMMAND_CLOSED"), hasUnsettled: jest.fn(() => false), seal: jest.fn(), get nativeChecksComplete() { return command === 10; }, resourceSnapshot: jest.fn(() => ({ closedCommands: command, maximumCommandBytes: command ? 16 * 1048576 : 0 })) };
+    inspectClosure: jest.fn(() => "COMMAND_CLOSED"), hasUnsettled: jest.fn(() => false), seal: jest.fn(), get nativeChecksComplete() { return command === 10; }, resourceSnapshot: jest.fn(() => ({ closedCommands: command, maximumCommandBytes: command ? 16 * 1048576 : 0, maximumScratchReservationBytes: command ? 16 * 1048576 : 0 })) };
   jest.mocked(workers.createWholeVideoWorkerCustody).mockReturnValue(worker as any);
   jest.mocked(natives.createVideoNativeChecksAdmission).mockImplementation((options: any) => { nativeOptions = options; return native as any; });
   const pins = Object.fromEntries(["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "normalizeBrokerSha256", "normalizeAudioBrokerSha256", "outputProbeBrokerSha256", "outputDecodeBrokerSha256", "thumbnailBrokerSha256", "thumbnailDecodeBrokerSha256"].map(key => [key, "a".repeat(64)]));
@@ -44,9 +45,12 @@ it("connects one original worker to all ten ordered commands and exact poststrip
   const f = fixture(), h = f.manager.prepare(f.source, f.options);
   const result = await f.manager.run(h), receipt = await f.manager.observeOriginal(h);
   expect(f.log).toEqual(["SOURCE", "NATIVE0", "NATIVE1", "NATIVE2", "NATIVE3", "NATIVE4", "NATIVE5", "NORMALIZED", "NATIVE6", "NATIVE7", "NATIVE8", "THUMBNAIL", "NATIVE9", "FINISH"]);
-  expect(result.thumbnailSha256).toBe(hash(result.thumbnail)); expect(result.resourceAcceptance).toBe("PENDING");
+  expect(result.thumbnailSha256).toBe(hash(result.thumbnail)); expect(result.resourceAcceptance).toBe("OBSERVED_LIMITS_VERIFIED");
   expect(result.observedPeakRssBytes).toBe(49 * 1048576);
   expect(f.manager.inspectClosure(h, receipt)).toBe("OWNED_JOB_CLOSED"); expect(f.manager.hasUnsettled(h)).toBe(false);
+  expect(f.manager.inspectResult(h, receipt, result).scratchReservationBytes).toBeGreaterThan(0);
+  expect(() => f.manager.inspectResult(h, receipt, { ...result })).toThrow();
+  result.thumbnail.fill(0); expect(() => f.manager.inspectResult(h, receipt, result)).toThrow();
   expect(f.worker.prepare).toHaveBeenCalledTimes(1); expect(f.worker.run).toHaveBeenCalledTimes(1);
   expect(f.nativeOptions().configuration.source).not.toBe(f.source);
 });
@@ -84,4 +88,12 @@ it("rejects an excessive final original worker peak even when live samples and t
   await expect(f.manager.run(h)).rejects.toThrow("PROCESSING_MEMORY_LIMIT");
   await f.manager.observeOriginal(h);
   expect(f.native.offerNextCommand).toHaveBeenCalledTimes(10); expect(f.manager.hasUnsettled(h)).toBe(false);
+});
+it("rejects original source plus native scratch reservation above64MiB before dispatching a successor", async () => {
+  const f = fixture();
+  f.native.resourceSnapshot.mockImplementation(() => ({ closedCommands: f.native.offerNextCommand.mock.calls.length, maximumCommandBytes: 1,
+    maximumScratchReservationBytes: f.native.offerNextCommand.mock.calls.length ? 64 * 1048576 : 0 }));
+  const h = f.manager.prepare(f.source, f.options);
+  await expect(f.manager.run(h)).rejects.toThrow("PROCESSING_DISK_LIMIT"); await f.manager.observeOriginal(h);
+  expect(f.native.offerNextCommand).toHaveBeenCalledTimes(1); expect(f.native.seal).toHaveBeenCalled(); expect(f.worker.retire).toHaveBeenCalled();
 });

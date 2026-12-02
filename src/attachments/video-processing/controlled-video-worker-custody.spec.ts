@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -180,6 +180,7 @@ async function completedMockWorker(
   let clock = 100,
     fd = 100,
     spawned = 0;
+  let sourceWritten = false, sourceReadOnly = false;
   Object.defineProperty(process, "platform", {
     value: "linux",
     configurable: true,
@@ -197,8 +198,9 @@ async function completedMockWorker(
   try {
     spies.push(
       jest.spyOn(promises, "open").mockImplementation(async (file: any) => {
+        const sourceFile = file === path.join(c.temporaryRoot, "phase30-worker-original", "source.mp4");
         const data =
-          file === process.execPath
+          sourceFile ? input : file === process.execPath
             ? nodeBytes
             : file === path.join(c.brokerDirectory, "phase30-worker-custodian")
               ? brokerBytes
@@ -211,7 +213,10 @@ async function completedMockWorker(
                 : graphBytes;
         return {
           fd: fd++,
-          stat: async () => ({
+          stat: async (options?: { bigint?: boolean }) => options?.bigint ? ({
+            size: BigInt(sourceFile && sourceWritten ? input.length : 0), dev: 1n, ino: stage === "source-alias" && sourceReadOnly ? 78n : 77n, nlink: 1n,
+            mode: sourceReadOnly ? 0o400n : 0o600n, isFile: () => true,
+          }) : ({
             size: data.length,
             mode: 0o100555,
             isFile: () => true,
@@ -230,7 +235,8 @@ async function completedMockWorker(
             ),
           }),
           close: async () => {},
-          writeFile: async () => {},
+          writeFile: async () => { if (sourceFile) sourceWritten = true; },
+          chmod: async () => { if (sourceFile) sourceReadOnly = true; },
           sync: async () => {},
         };
       }),
@@ -359,12 +365,14 @@ async function completedMockWorker(
       manager.releaseCleanup(h);
     }
     const receipt = await manager.observeOriginal(h);
-    expect(manager.inspectClosure(h, receipt)).toBe("OWNED_WORKER_REAPED");
+    expect(manager.inspectClosure(h, receipt)).toBe(stage === "source-alias" ? "NO_BROKER_DISPATCH" : "OWNED_WORKER_REAPED");
     expect(manager.hasUnsettled(h)).toBe(false);
-    if (stage === "zero-resources") expect(() => manager.resourceObservation(h, receipt)).toThrow();
+    if (stage === "source-alias") expect(() => manager.scratchSnapshot(h)).toThrow();
+    else expect(manager.scratchSnapshot(h)).toEqual({ sourceBytes: input.length, uniqueFiles: 1 });
+    if (stage === "zero-resources" || stage === "source-alias") expect(() => manager.resourceObservation(h, receipt)).toThrow();
     else expect(manager.resourceObservation(h, receipt)).toEqual({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 });
     expect(() => manager.resourceObservation(h, { ...receipt })).toThrow();
-    expect(spawned).toBe(1);
+    expect(spawned).toBe(stage === "source-alias" ? 0 : 1);
     return result;
   } finally {
     for (const spy of spies.reverse()) spy.mockRestore();
@@ -385,6 +393,9 @@ it("retires genuine worker closure with zero unavailable resource facts without 
 });
 it("accepts a valid >2048byte batch of bounded monotone original resource samples before genuine final closure", async () => {
   expect((await completedMockWorker("batched-resources")).ok).toBe(true);
+});
+it("rejects a changed source reader inode before any broker dispatch instead of double-counting or trusting an alias", async () => {
+  expect((await completedMockWorker("source-alias")).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",
