@@ -1,6 +1,6 @@
 /* Closed normalized output command; audio branch follows captured validated source. */
 #define BROKER_SOURCE_COMMAND 1
-#define BROKER_WRITES_NORMALIZED 1
+#define BROKER_DERIVATIVE_BOUND 3145728u
 #define BROKER_KIND "NORMALIZE"
 #define BROKER_BYTES 7081296u
 #define BROKER_PROGRAM "ffmpeg"
