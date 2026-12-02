@@ -33,10 +33,15 @@ async function init(args) {
     if(fs.realpathSync(root)!==root||path.dirname(root)!==fs.realpathSync(os.tmpdir())||!path.basename(root).startsWith('phase30-whole-video-'))throw Error('OWN_ROOT');
     const wire=fs.readFileSync(path.join(root,'fixture.json'));if(sha(wire)!==pin)throw Error('FIXTURE_PIN');const fixture=JSON.parse(wire);
     for(const [file,hash]of Object.entries(fixture.members)){const p=path.join(root,file);if(fs.realpathSync(p)!==p||sha(fs.readFileSync(p))!==hash||(fs.statSync(p).mode&0o222))throw Error('COMPILED_PIN');}
+    // Each namespace case owns a distinct scratch root. An earlier UNKNOWN
+    // deliberately retains its own directory and must not contaminate later cases.
+    const scratchRoot=fs.mkdtempSync(path.join(root,'owned-job-'+mode+'-'));
+    fs.chmodSync(scratchRoot,0o700);
+    if(fs.realpathSync(scratchRoot)!==scratchRoot||path.dirname(scratchRoot)!==root)throw Error('OWNED_CASE_ROOT');
     if(mode==='whole-source-inode'){
       const promises=require('node:fs/promises'),originalOpen=promises.open;
       promises.open=async(file,flags,...rest)=>{
-        if(typeof file==='string'&&path.basename(file)==='source.mp4'&&path.dirname(path.dirname(file))===root&&flags===(fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)){
+        if(typeof file==='string'&&path.basename(file)==='source.mp4'&&path.dirname(path.dirname(file))===scratchRoot&&flags===(fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)){
           fs.renameSync(file,file+'.original');fs.writeFileSync(file,fs.readFileSync(file+'.original'),{flag:'wx',mode:0o400});
         }
         return originalOpen(file,flags,...rest);
@@ -47,7 +52,7 @@ async function init(args) {
     const controller=new AbortController(),calls=[],deadline=performance.now()+15000;
     const input=fs.readFileSync(path.join(root,mode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
     const workerFault=Object.hasOwn(fixture.workerFaults,mode);
-    const manager=createWholeVideoJob({worker:{workerRoot:graph,brokerDirectory:path.join(root,workerFault?mode:'brokers'),temporaryRoot:root,
+    const manager=createWholeVideoJob({worker:{workerRoot:graph,brokerDirectory:path.join(root,workerFault?mode:'brokers'),temporaryRoot:scratchRoot,
       nodeSha256:fixture.nodeSha256,workerSha256:fixture.members['compiled/video-processing/whole-video-worker.js'],brokerSha256:workerFault?fixture.workerFaults[mode]:fixture.workerPin,
       graphSha256:Object.fromEntries(WHOLE_VIDEO_WORKER_GRAPH.map(file=>[file,fixture.members['compiled/'+file]]))},
       native:{processorsDirectory:fixture.processors,brokerDirectory:path.join(root,mode==='whole-native-unknown'?'unknown-brokers':'brokers'),...fixture.nativePins,
@@ -60,7 +65,7 @@ async function init(args) {
     const result=await manager.run(h).then(value=>({ok:true,value}),error=>({ok:false,error:error.message}));
     if(mode==='whole-native-unknown'){
       await new Promise(resolve=>setTimeout(resolve,40));
-      if(result.ok||!manager.hasUnsettled(h)||!fs.readdirSync(root).some(name=>name.startsWith('phase30-worker-')))throw Error('UNKNOWN_RELEASED');
+      if(result.ok||!manager.hasUnsettled(h)||!fs.readdirSync(scratchRoot).some(name=>name.startsWith('phase30-worker-')))throw Error('UNKNOWN_RELEASED');
       let busy=false;try{manager.prepare(input,{owner:{},signal:new AbortController().signal,deadline,admitWorkerBroker:()=>gate('REPLAY'),admitWorker:()=>gate('REPLAY'),admitNativeBroker:async()=>deadline,admitNativeCommand:async()=>deadline});}catch{busy=true;}
       if(!busy)throw Error('UNKNOWN_BUSY_RELEASED');
       return finish(true,{mode,ok:false,retained:true,calls,namespaceTeardown:true,resourceAcceptance:'PENDING'});
@@ -70,7 +75,7 @@ async function init(args) {
     if(result.ok){const r=result.value;const proof=manager.inspectResult(h,receipt,r);if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='OBSERVED_LIMITS_VERIFIED'||!(r.observedPeakRssBytes>0&&r.observedPeakRssBytes<=201326592)||!(proof.scratchReservationBytes>0&&proof.scratchReservationBytes<=67108864)||calls.length!==22)throw Error('RESULT_IDENTITY');}
     if(workerFault&&calls.some(call=>call.startsWith('BROKER_')))throw Error('DISPATCH_AFTER_WORKER_RESOURCE_FAILURE');
     if(mode==='whole-source-inode'&&calls.length)throw Error('DISPATCH_AFTER_SOURCE_REPLACEMENT');
-    const scratch=fs.readdirSync(root).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
+    const scratch=fs.readdirSync(scratchRoot).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
     finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING'});
   }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
 }
