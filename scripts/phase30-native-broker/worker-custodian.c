@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#define PHASE30_RESOURCE_OBSERVATION 1
 #include "owned-child-core.h"
 /* Fixed descriptors: node3, script4, output5/error6, graph7, input8, broker9.
  * This original custodian is a sibling of command custodians, never their parent. */
@@ -50,6 +51,7 @@ static bool number(const char *s, uint64_t *value) {
   *value = n;
   return true;
 }
+#include "worker-resource-observation.h"
 static void send_status(bool no_fork) {
   printf("{\"kind\":\"NODE_WORKER\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"%s\",\"ok\":%s,\"code\":%d,\"signal\":%d}\n", nonce, no_fork ? "STOPPED_NO_FORK" : "WORKER_CLOSED", !stopped && root_ok ? "true" : "false", root_code, root_signal);
   if (fflush(stdout)) unknown("STATUS_WRITE");
@@ -172,6 +174,7 @@ int main(int argc, char **argv) {
     _exit(126);
   }
   add(pid);
+  worker_resource_capture(pid);
   if (close(10) || close(11)) unknown("SESSION_PARENT_CLOSE");
   if (close(output[1]) || close(error[1])) unknown("PIPE_PARENT_CLOSE");
   nonblock(output[0]); nonblock(error[0]);
@@ -182,6 +185,7 @@ int main(int argc, char **argv) {
     if (now >= guard) stopped = true;
     char control; ssize_t n = read(0, &control, 1);
     if (!n || n > 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) stopped = true;
+    worker_resource_sample();
     discover(); reap();
     if (stopped) stop_original();
     pump(output[0], 5, &output_size, 16384, &out_eof);
@@ -190,6 +194,7 @@ int main(int argc, char **argv) {
       uint64_t completion_now = clock_us();
       if (!completion_now) unknown("FINAL_CLOCK");
       if (completion_now >= guard) stopped = true;
+      worker_resource_finish();
       send_status(false);
       if (close(5) || close(6)) unknown("EXTERNAL_OUTPUT_CLOSE");
       return 0;
