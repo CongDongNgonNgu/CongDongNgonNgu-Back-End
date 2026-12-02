@@ -1,0 +1,724 @@
+import { createHash } from "node:crypto";
+import { open, mkdtemp, rm, realpath, lstat } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { constants } from "node:fs";
+import { isAbsolute, join, dirname, basename } from "node:path";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import type { Readable } from "node:stream";
+import { validateMp4Structure } from "../video/mp4";
+
+export const CONTROLLED_WORKER_GRAPH = Object.freeze([
+  "video/mp4.js",
+  "video/binary.js",
+  "video/avc.js",
+  "video/aac.js",
+  "video/sample-tables.js",
+  "video/metadata.js",
+  "validation/metadata.js",
+  "validation/validation-error.js",
+] as const);
+export interface ControlledWorkerStartup {
+  workerRoot: string;
+  brokerDirectory: string;
+  temporaryRoot: string;
+  nodeSha256: string;
+  workerSha256: string;
+  brokerSha256: string;
+  graphSha256: Readonly<Record<string, string>>;
+}
+export interface ControlledWorkerPreparation {
+  owner: object;
+  signal: AbortSignal;
+  deadline: number;
+  admitBroker: () => Promise<number>;
+  admitWorker: () => Promise<number>;
+}
+declare const invocationBrand: unique symbol;
+export interface ControlledWorkerInvocation {
+  readonly [invocationBrand]: true;
+}
+declare const closureBrand: unique symbol;
+export interface ControlledWorkerClosure {
+  readonly [closureBrand]: true;
+}
+export interface ControlledSourceValidation {
+  readonly state: "SOURCE_VALIDATED_PENDING_NATIVE";
+  readonly next: "SOURCE_PROBE";
+  readonly sourceSha256: string;
+  readonly sourceBytes: number;
+  readonly structure: Readonly<ReturnType<typeof validateMp4Structure>>;
+}
+const unavailable = () => new Error("CONTROLLED_WORKER_UNAVAILABLE");
+function data(raw: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(raw))
+  )
+    throw unavailable();
+  const d = Object.getOwnPropertyDescriptors(raw);
+  if (
+    Reflect.ownKeys(d).length !== keys.length ||
+    keys.some((k) => !d[k]?.enumerable || !("value" in d[k]))
+  )
+    throw unavailable();
+  return Object.fromEntries(keys.map((k) => [k, d[k].value]));
+}
+const hash = (bytes: Buffer) =>
+  createHash("sha256").update(bytes).digest("hex");
+function limit(value: unknown, original: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value <= performance.now() ||
+    value > original
+  )
+    throw unavailable();
+  return value;
+}
+interface Facts {
+  handle: ControlledWorkerInvocation;
+  input: Buffer;
+  options: ControlledWorkerPreparation;
+  admittedDeadline: number;
+  started: boolean;
+  retired: boolean;
+  unknown: boolean;
+  gatePending: boolean;
+  ioPending: boolean;
+  spawnAttempted: boolean;
+  receipt?: ControlledWorkerClosure;
+  closureKind?: "NO_BROKER_DISPATCH" | "NO_WORKER_FORK" | "OWNED_WORKER_REAPED";
+  fail?: () => void;
+  resolve: (r: ControlledWorkerClosure) => void;
+  observed: Promise<ControlledWorkerClosure>;
+  stop?: () => void;
+  directory?: string;
+  temporaryRoot?: string;
+  handles: Set<FileHandle>;
+  closeTasks: Map<FileHandle, Promise<void>>;
+  task?: Promise<void>;
+  taskSettled?: boolean;
+  closureReady?: boolean;
+  cleanup?: Promise<void>;
+}
+/** Source-validation cut only. Original FDs do NOT establish host/app-code immutability or a VIDEO grant. */
+export function createControlledVideoWorkerCustody(
+  raw: ControlledWorkerStartup,
+) {
+  const c = data(raw, [
+    "workerRoot",
+    "brokerDirectory",
+    "temporaryRoot",
+    "nodeSha256",
+    "workerSha256",
+    "brokerSha256",
+    "graphSha256",
+  ]);
+  for (const key of ["workerRoot", "brokerDirectory", "temporaryRoot"])
+    if (typeof c[key] !== "string" || !isAbsolute(c[key] as string))
+      throw unavailable();
+  for (const key of ["nodeSha256", "workerSha256", "brokerSha256"])
+    if (typeof c[key] !== "string" || !/^[a-f0-9]{64}$/.test(c[key] as string))
+      throw unavailable();
+  const graph = data(c.graphSha256, CONTROLLED_WORKER_GRAPH);
+  for (const pin of Object.values(graph))
+    if (typeof pin !== "string" || !/^[a-f0-9]{64}$/.test(pin))
+      throw unavailable();
+  const config = {
+    ...c,
+    graphSha256: graph,
+  } as unknown as ControlledWorkerStartup;
+  const entries = new WeakMap<object, Facts>();
+  let busy: Facts | undefined;
+  function facts(h: ControlledWorkerInvocation): Facts {
+    const f = entries.get(h);
+    if (!f) throw unavailable();
+    return f;
+  }
+  function check(f: Facts, deadline = f.options.deadline) {
+    if (
+      f.retired ||
+      f.options.signal.aborted ||
+      performance.now() >= Math.min(deadline, f.admittedDeadline)
+    )
+      throw unavailable();
+  }
+  function complete(f: Facts) {
+    if (f.receipt) return;
+    f.receipt = Object.freeze({}) as ControlledWorkerClosure;
+    f.resolve(f.receipt);
+    if (busy === f) busy = undefined;
+  }
+  async function close(f: Facts, h: FileHandle) {
+    let task = f.closeTasks.get(h);
+    if (!task) {
+      task = h.close().then(() => {
+        f.handles.delete(h);
+      });
+      f.closeTasks.set(h, task);
+    }
+    await task;
+  }
+  async function originalFile(
+    f: Facts,
+    path: string,
+    pin: string,
+    max: number,
+  ): Promise<FileHandle> {
+    check(f);
+    const h = await open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    f.handles.add(h);
+    check(f);
+    const st = await h.stat();
+    check(f);
+    if (
+      !st.isFile() ||
+      st.size < 1 ||
+      st.size > max ||
+      st.mode & 0o6022 ||
+      ((path === process.execPath ||
+        path.endsWith("phase30-worker-custodian")) &&
+        !(st.mode & 0o111))
+    )
+      throw unavailable();
+    const digest = createHash("sha256"),
+      buffer = Buffer.alloc(65536);
+    let at = 0;
+    while (at < st.size) {
+      check(f);
+      const { bytesRead } = await h.read(
+        buffer,
+        0,
+        Math.min(buffer.length, st.size - at),
+        at,
+      );
+      check(f);
+      if (!bytesRead) throw unavailable();
+      digest.update(buffer.subarray(0, bytesRead));
+      at += bytesRead;
+    }
+    const extra = await h.read(buffer, 0, 1, at);
+    check(f);
+    if (extra.bytesRead || digest.digest("hex") !== pin) throw unavailable();
+    return h;
+  }
+  async function cleanup(f: Facts) {
+    if (f.unknown || f.ioPending || f.gatePending) return;
+    if (f.cleanup) return f.cleanup;
+    f.cleanup = (async () => {
+      for (const h of f.handles) await close(f, h);
+      if (f.directory) {
+        if (
+          !f.temporaryRoot ||
+          (await realpath(f.temporaryRoot)) !== f.temporaryRoot ||
+          (await realpath(f.directory)) !== f.directory ||
+          dirname(f.directory) !== f.temporaryRoot ||
+          !basename(f.directory).startsWith("phase30-worker-") ||
+          !(await lstat(f.directory)).isDirectory() ||
+          (await lstat(f.directory)).isSymbolicLink()
+        )
+          throw unavailable();
+        await rm(f.directory, { recursive: true, force: false });
+      }
+      f.closureReady = true;
+      if (f.taskSettled) complete(f);
+    })().catch(() => {
+      f.cleanup = undefined;
+    });
+    await f.cleanup;
+  }
+  async function gate(
+    f: Facts,
+    callback: () => Promise<number>,
+    deadline: number,
+  ) {
+    f.gatePending = true;
+    try {
+      const next = await callback();
+      check(f, deadline);
+      return limit(next, deadline);
+    } finally {
+      f.gatePending = false;
+    }
+  }
+  async function execute(f: Facts, failure: () => void) {
+    f.ioPending = true;
+    let safe = false;
+    let resultValue: ControlledSourceValidation | undefined;
+    try {
+      if (process.platform !== "linux") throw unavailable();
+      check(f);
+      const node = await originalFile(
+        f,
+        process.execPath,
+        config.nodeSha256,
+        128 * 1024 * 1024,
+      );
+      const script = await originalFile(
+        f,
+        join(config.workerRoot, "video-processing/controlled-video-worker.js"),
+        config.workerSha256,
+        65536,
+      );
+      const broker = await originalFile(
+        f,
+        join(config.brokerDirectory, "phase30-worker-custodian"),
+        config.brokerSha256,
+        1048576,
+      );
+      for (const name of CONTROLLED_WORKER_GRAPH) {
+        const h = await originalFile(
+          f,
+          join(config.workerRoot, name),
+          config.graphSha256[name],
+          1048576,
+        );
+        await close(f, h);
+      }
+      const root = await open(
+        config.workerRoot,
+        constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      );
+      f.handles.add(root);
+      check(f);
+      f.temporaryRoot = await realpath(config.temporaryRoot);
+      check(f);
+      if (
+        f.temporaryRoot !== config.temporaryRoot ||
+        !(await lstat(f.temporaryRoot)).isDirectory()
+      )
+        throw unavailable();
+      try {
+        f.directory = await mkdtemp(join(f.temporaryRoot, "phase30-worker-"));
+      } catch {
+        f.unknown = true;
+        throw unavailable();
+      }
+      check(f);
+      const source = await open(
+        join(f.directory, "source.mp4"),
+        constants.O_CREAT | constants.O_EXCL | constants.O_RDWR,
+        0o600,
+      );
+      f.handles.add(source);
+      check(f);
+      await source.writeFile(f.input);
+      check(f);
+      await source.sync();
+      check(f);
+      await close(f, source);
+      const input = await open(
+        join(f.directory, "source.mp4"),
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
+      f.handles.add(input);
+      check(f);
+      const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
+      f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
+      check(f, deadline);
+      f.spawnAttempted = true;
+      const child: ChildProcess = spawn("/proc/self/fd/9", [], {
+        env: {
+          PATH: "/usr/bin:/bin",
+          LANG: "C",
+          LC_ALL: "C",
+          UV_THREADPOOL_SIZE: "1",
+        },
+        stdio: [
+          "pipe",
+          "pipe",
+          "pipe",
+          node.fd,
+          script.fd,
+          "pipe",
+          "pipe",
+          root.fd,
+          input.fd,
+          broker.fd,
+        ],
+      });
+      let closeChild!: () => void;
+      const childClosed = new Promise<void>((resolve) => {
+        closeChild = resolve;
+      });
+      const stdinClosed = new Promise<void>((resolve) => {
+        child.stdin!.once("close", resolve);
+      });
+      let childCode: number | null = null,
+        childSignal: string | null = null;
+      child.once("error", () => {
+        f.unknown = true;
+        failure();
+      });
+      child.once("close", (code, signal) => {
+        childCode = code;
+        childSignal = signal;
+        closeChild();
+      });
+      let worker = Buffer.alloc(0),
+        status = Buffer.alloc(0),
+        errors = Buffer.alloc(0),
+        terminal: any;
+      let inputError = false;
+      let originalGate: Promise<void> | undefined;
+      let challengeNonce: string | undefined;
+      const channels: Promise<void>[] = [];
+      const stop = () => {
+        if (child.stdin && !child.stdin.destroyed) child.stdin.end("STOP\n");
+      };
+      f.stop = stop;
+      child.stdin?.on("error", () => {
+        inputError = true;
+        failure();
+      });
+      function collect(
+        stream: Readable,
+        max: number,
+        onData: (chunk: Buffer) => void,
+      ) {
+        channels.push(
+          new Promise<void>((resolve) => {
+            stream.on("data", (chunk: Buffer) => {
+              try {
+                onData(chunk);
+              } catch {
+                f.unknown = true;
+                stop();
+                failure();
+              }
+            });
+            stream.once("error", () => {
+              f.unknown = true;
+              failure();
+            });
+            stream.once("end", resolve);
+          }),
+        );
+      }
+      collect(
+        (child.stdio as readonly unknown[])[5] as Readable,
+        4096,
+        (chunk) => {
+          if (worker.length + chunk.length > 4096) throw unavailable();
+          worker = Buffer.concat([worker, chunk]);
+        },
+      );
+      collect(
+        (child.stdio as readonly unknown[])[6] as Readable,
+        8192,
+        (chunk) => {
+          if (errors.length + chunk.length > 8192) throw unavailable();
+          errors = Buffer.concat([errors, chunk]);
+        },
+      );
+      collect(child.stderr!, 2048, (chunk) => {
+        if (chunk.length) throw unavailable();
+      });
+      collect(child.stdout!, 2048, (chunk) => {
+        status = Buffer.concat([status, chunk]);
+        if (status.length > 2048) throw unavailable();
+        let end: number;
+        while ((end = status.indexOf(10)) >= 0) {
+          const line = status.subarray(0, end).toString("ascii");
+          status = status.subarray(end + 1);
+          const record = JSON.parse(line);
+          if (record.status === "CHALLENGE") {
+            data(record, [
+              "kind",
+              "sequence",
+              "nonce",
+              "status",
+              "clockUs",
+              "guardUs",
+              "uid",
+              "gid",
+              "parentPid",
+            ]);
+            if (
+              record.kind !== "NODE_WORKER" ||
+              record.sequence !== 0 ||
+              typeof record.nonce !== "string" ||
+              !/^[a-f0-9]{64}$/.test(record.nonce) ||
+              !Number.isSafeInteger(record.clockUs) ||
+              record.clockUs < 1 ||
+              !Number.isSafeInteger(record.guardUs) ||
+              record.guardUs <= record.clockUs ||
+              record.uid !== process.getuid!() ||
+              record.gid !== process.getgid!() ||
+              record.parentPid !== process.pid ||
+              originalGate
+            )
+              throw unavailable();
+            challengeNonce = record.nonce;
+            originalGate = (async () => {
+              try {
+                const bound = await gate(f, f.options.admitWorker, deadline);
+                f.admittedDeadline = Math.min(f.admittedDeadline, bound);
+                check(f, bound);
+                const mapped = Math.min(
+                  record.guardUs,
+                  record.clockUs +
+                    Math.floor((bound - performance.now()) * 1000) -
+                    2000,
+                );
+                if (!Number.isSafeInteger(mapped) || mapped <= record.clockUs)
+                  throw unavailable();
+                child.stdin!.write(
+                  "PERMIT 0 " + record.nonce + " " + mapped + "\n",
+                );
+              } catch {
+                stop();
+                failure();
+              }
+            })();
+          } else if (
+            record.status === "WORKER_CLOSED" ||
+            record.status === "STOPPED_NO_FORK"
+          ) {
+            data(record, [
+              "kind",
+              "sequence",
+              "nonce",
+              "status",
+              "ok",
+              "code",
+              "signal",
+            ]);
+            if (
+              typeof record.ok !== "boolean" ||
+              !Number.isInteger(record.code) ||
+              !Number.isInteger(record.signal) ||
+              record.code < -1 ||
+              record.code > 255 ||
+              record.signal < 0 ||
+              record.signal > 64
+            )
+              throw unavailable();
+            if (
+              terminal ||
+              record.kind !== "NODE_WORKER" ||
+              record.sequence !== 0 ||
+              record.nonce !== challengeNonce
+            )
+              throw unavailable();
+            terminal = record;
+          } else throw unavailable();
+        }
+      });
+      // Same original descriptors have been inherited. Their actual close acknowledgements remain joined.
+      const closing = Promise.all([...f.handles].map((h) => close(f, h)));
+      if (f.retired || f.options.signal.aborted) stop();
+      await childClosed;
+      if (!child.stdin!.destroyed) child.stdin!.destroy();
+      await stdinClosed;
+      await Promise.all(channels);
+      if (originalGate) await originalGate;
+      await closing;
+      if (
+        !terminal ||
+        f.unknown ||
+        status.length ||
+        childCode !== 0 ||
+        childSignal
+      )
+        throw unavailable();
+      safe = true;
+      f.closureKind =
+        terminal.status === "STOPPED_NO_FORK"
+          ? "NO_WORKER_FORK"
+          : "OWNED_WORKER_REAPED";
+      if (
+        terminal.status !== "WORKER_CLOSED" ||
+        !terminal.ok ||
+        terminal.code !== 0 ||
+        terminal.signal !== 0 ||
+        errors.length !== 0 ||
+        inputError
+      )
+        throw unavailable();
+      check(f, deadline);
+      const result = JSON.parse(
+        worker.toString("utf8"),
+      ) as ControlledSourceValidation;
+      const expected = validateMp4Structure(f.input, {
+        filename: "source.mp4",
+        mime: "video/mp4",
+      });
+      data(result, [
+        "state",
+        "next",
+        "sourceSha256",
+        "sourceBytes",
+        "structure",
+      ]);
+      if (
+        result.state !== "SOURCE_VALIDATED_PENDING_NATIVE" ||
+        result.next !== "SOURCE_PROBE" ||
+        result.sourceSha256 !== hash(f.input) ||
+        result.sourceBytes !== f.input.length ||
+        JSON.stringify(result.structure) !== JSON.stringify(expected)
+      )
+        throw unavailable();
+      check(f);
+      resultValue = Object.freeze({
+        ...result,
+        structure: Object.freeze({ ...expected }),
+      });
+    } catch {
+      if (f.spawnAttempted && !safe) f.unknown = true;
+      failure();
+    } finally {
+      f.ioPending = false;
+      await cleanup(f);
+    }
+    return resultValue;
+  }
+  return Object.freeze({
+    prepare(
+      input: Buffer,
+      rawOptions: ControlledWorkerPreparation,
+    ): ControlledWorkerInvocation {
+      if (busy) throw unavailable();
+      const o = data(rawOptions, [
+        "owner",
+        "signal",
+        "deadline",
+        "admitBroker",
+        "admitWorker",
+      ]);
+      if (
+        !o.owner ||
+        typeof o.owner !== "object" ||
+        !(o.signal instanceof AbortSignal) ||
+        (o.signal as AbortSignal).aborted ||
+        typeof o.admitBroker !== "function" ||
+        typeof o.admitWorker !== "function" ||
+        !Buffer.isBuffer(input) ||
+        input.length < 1 ||
+        input.length > 3145728
+      )
+        throw unavailable();
+      const deadline = limit(o.deadline, performance.now() + 15000),
+        handle = Object.freeze({}) as ControlledWorkerInvocation;
+      let resolve!: (r: ControlledWorkerClosure) => void;
+      const observed = new Promise<ControlledWorkerClosure>((r) => {
+        resolve = r;
+      });
+      const f: Facts = {
+        handle,
+        input: Buffer.from(input),
+        options: { ...o, deadline } as unknown as ControlledWorkerPreparation,
+        admittedDeadline: deadline,
+        started: false,
+        retired: false,
+        unknown: false,
+        gatePending: false,
+        ioPending: false,
+        spawnAttempted: false,
+        resolve,
+        observed,
+        handles: new Set(),
+        closeTasks: new Map(),
+      };
+      entries.set(handle, f);
+      busy = f;
+      return handle;
+    },
+    run(
+      handle: ControlledWorkerInvocation,
+    ): Promise<ControlledSourceValidation> {
+      let f: Facts | undefined;
+      try {
+        f = facts(handle);
+        if (f.started || f.retired) throw unavailable();
+        f.started = true;
+        check(f);
+      } catch {
+        if (f && !f.task && f.started && !f.ioPending) {
+          f.retired = true;
+          complete(f);
+        }
+        return Promise.reject(unavailable());
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const fail = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          f.options.signal.removeEventListener("abort", abort);
+          reject(unavailable());
+        };
+        const pass = (v: ControlledSourceValidation) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          f.options.signal.removeEventListener("abort", abort);
+          resolve(v);
+        };
+        const abort = () => {
+          f.retired = true;
+          f.stop?.();
+          fail();
+        };
+        const timer = setTimeout(
+          abort,
+          Math.max(0, f.options.deadline - performance.now()),
+        );
+        f.options.signal.addEventListener("abort", abort, { once: true });
+        f.fail = abort;
+        const actual = execute(f, fail);
+        f.task = actual.then(
+          (result) => {
+            f.taskSettled = true;
+            if (f.closureReady) complete(f);
+            if (result) {
+              try {
+                check(f);
+                if (!f.receipt) throw unavailable();
+                pass(result);
+              } catch {
+                fail();
+              }
+            }
+          },
+          () => {
+            f.taskSettled = true;
+            f.unknown = true;
+            fail();
+          },
+        );
+      });
+    },
+    retire(handle: ControlledWorkerInvocation) {
+      const f = facts(handle);
+      f.retired = true;
+      f.fail?.();
+      f.stop?.();
+      if (!f.started) complete(f);
+      else void cleanup(f);
+      return Object.freeze({
+        state: f.receipt ? "CLOSED" : "RETAINED",
+      } as const);
+    },
+    observeOriginal(handle: ControlledWorkerInvocation) {
+      return facts(handle).observed;
+    },
+    inspectClosure(
+      handle: ControlledWorkerInvocation,
+      receipt: ControlledWorkerClosure,
+    ) {
+      const f = facts(handle);
+      if (!f.receipt || f.receipt !== receipt) throw unavailable();
+      return f.closureKind || "NO_BROKER_DISPATCH";
+    },
+    hasUnsettled(handle: ControlledWorkerInvocation) {
+      return !facts(handle).receipt;
+    },
+  });
+}
