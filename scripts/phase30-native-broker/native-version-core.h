@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -34,6 +35,9 @@
 #ifdef BROKER_SOURCE_COMMAND
 #define BROKER_GUARD_US UINT64_C(15000000)
 static int time_image, source_image, metric;
+#ifdef BROKER_WRITES_NORMALIZED
+static int normalized_output;
+#endif
 #else
 #define BROKER_GUARD_US UINT64_C(1000000)
 #endif
@@ -242,14 +246,25 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
   if (null < 0 || dup2(null, 0) < 0 || dup2(output[1], 1) < 0 || dup2(error[1], 2) < 0) _exit(120);
 #ifdef BROKER_SOURCE_COMMAND
-  /* Four fresh copies form the complete native-child inherited allowlist. */
-  int originals[4] = {time_image, image, source_image, metric}, held[4];
-  for (size_t i = 0; i < 4; i++) {
+  /* Fresh copies form the complete native-child inherited allowlist. */
+  #ifdef BROKER_WRITES_NORMALIZED
+  int originals[] = {time_image, image, source_image, metric, normalized_output};
+  struct rlimit output_limit = {3145728u, 3145728u};
+#ifdef NATIVE_NORMALIZE_TEST_OUTPUT_LIMIT
+  output_limit.rlim_cur = 8u; output_limit.rlim_max = 8u;
+#endif
+  if (setrlimit(RLIMIT_FSIZE, &output_limit) != 0) _exit(121);
+#else
+  int originals[] = {time_image, image, source_image, metric};
+#endif
+  const size_t inherited = sizeof originals / sizeof originals[0];
+  int held[sizeof originals / sizeof originals[0]];
+  for (size_t i = 0; i < inherited; i++) {
     held[i] = fcntl(originals[i], F_DUPFD_CLOEXEC, 40);
     if (held[i] < 0 || (i && held[i] <= held[i - 1])) _exit(121);
   }
   unsigned start = 3;
-  for (size_t i = 0; i < 4; i++) {
+  for (size_t i = 0; i < inherited; i++) {
     if (start < (unsigned)held[i] && syscall(SYS_close_range, start, (unsigned)held[i] - 1u, 0u) != 0) _exit(121);
     start = (unsigned)held[i] + 1u;
     if (fcntl(held[i], F_SETFD, i == 0 ? FD_CLOEXEC : 0) != 0) _exit(122);
@@ -257,6 +272,10 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   if (syscall(SYS_close_range, start, UINT_MAX, 0u) != 0) _exit(122);
   char native_path[64], source_path[64], metric_path[64];
   if (snprintf(native_path, sizeof native_path, "/proc/self/fd/%d", held[1]) < 1 || snprintf(source_path, sizeof source_path, "/proc/self/fd/%d", held[2]) < 1 || snprintf(metric_path, sizeof metric_path, "/proc/self/fd/%d", held[3]) < 1) _exit(122);
+  #ifdef BROKER_WRITES_NORMALIZED
+  char output_path[64];
+  if (snprintf(output_path, sizeof output_path, "/proc/self/fd/%d", held[4]) < 1) _exit(122);
+  #endif
   char *const argv[] = {"time", "-q", "-f", "PHASE30_RSS_KIB=%M", "-o", metric_path, "--", native_path, BROKER_SOURCE_ARGUMENTS, NULL};
   char *const environment[] = {"LANG=C", "LC_ALL=C", NULL};
 #ifdef NATIVE_TIME_TEST_HOLD_EXEC
@@ -276,6 +295,39 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
 #endif
   _exit(123);
 }
+#ifdef BROKER_WRITES_NORMALIZED
+/* All native writers are reaped before sealing this SAME seekable output inode. */
+static bool forward_normalized(void) {
+  struct stat before, after;
+  if (fstat(normalized_output, &before) != 0 || !S_ISREG(before.st_mode)) unknown("NORMALIZED_METADATA");
+  if (before.st_size < 1 || before.st_size > 3145728) {
+    if (close(normalized_output) != 0) unknown("NORMALIZED_WRITABLE_CLOSE");
+    return false;
+  }
+  const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+  if (fchmod(normalized_output, 0400) != 0 || fcntl(normalized_output, F_ADD_SEALS, required) != 0) unknown("NORMALIZED_SEAL");
+  int seals = fcntl(normalized_output, F_GET_SEALS);
+  if (seals < 0 || (seals & required) != required) unknown("NORMALIZED_SEAL_VERIFY");
+  char held[64]; int n = snprintf(held, sizeof held, "/proc/self/fd/%d", normalized_output);
+  if (n < 1 || (size_t)n >= sizeof held) unknown("NORMALIZED_FD_PATH");
+  int readonly = open(held, O_RDONLY | O_CLOEXEC);
+  if (readonly < 0 || fstat(readonly, &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino || before.st_size != after.st_size) unknown("NORMALIZED_READONLY_IDENTITY");
+  seals = fcntl(readonly, F_GET_SEALS);
+  if (seals < 0 || (seals & required) != required || close(normalized_output) != 0) unknown("NORMALIZED_READONLY_SEALS");
+  unsigned char bytes[4096]; off_t offset = 0;
+  while (offset < before.st_size) {
+    ssize_t read_bytes = pread(readonly, bytes, sizeof bytes, offset);
+    if (read_bytes < 0 && errno == EINTR) continue;
+    if (read_bytes < 1 || read_bytes > before.st_size - offset) unknown("NORMALIZED_READ");
+    write_all(13, bytes, (size_t)read_bytes, true);
+    offset += read_bytes;
+  }
+  ssize_t tail; do { tail = pread(readonly, bytes, 1, offset); } while (tail < 0 && errno == EINTR);
+  if (tail != 0) unknown("NORMALIZED_READ_EOF");
+  if (close(readonly) != 0) unknown("NORMALIZED_READONLY_CLOSE");
+  return !stopped;
+}
+#endif
 static void output_read(int fd, int external, bool *eof, unsigned char *bytes, size_t *size) {
   if (*eof) return;
   ssize_t n = read(fd, bytes + *size, BROKER_OUTPUT_BOUND - *size);
@@ -319,6 +371,11 @@ int main(int argc, char **argv) {
   metric = memfd_create("phase30-original-native-metric", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING | MFD_CLOEXEC);
   if (metric < 0) unknown("METRIC_CREATE");
   nonblocking(12);
+#ifdef BROKER_WRITES_NORMALIZED
+  normalized_output = memfd_create("phase30-original-normalized-output", MFD_NOEXEC_SEAL | MFD_ALLOW_SEALING | MFD_CLOEXEC);
+  if (normalized_output < 0 || fchmod(normalized_output, 0600) != 0) unknown("NORMALIZED_CREATE");
+  nonblocking(13);
+#endif
 #else
   int image = sealed_image(3, 4, BROKER_BYTES, true, false, true);
 #endif
@@ -411,7 +468,18 @@ int main(int argc, char **argv) {
       if (measured < 0 || measured > 128 || close(metric) != 0) unknown("METRIC_READ_CLOSE");
       if (measured) write_all(12, observed, (size_t)measured, true);
       if (close(12) != 0 || close(image) != 0 || close(time_image) != 0 || close(source_image) != 0) unknown("ORIGINAL_IMAGE_CLOSE");
+#ifdef BROKER_WRITES_NORMALIZED
+      bool normalized_ok = false;
+      if (!stopped && root_ok && err_size == 0) normalized_ok = forward_normalized();
+      else if (close(normalized_output) != 0) unknown("NORMALIZED_FAILURE_CLOSE");
+#ifdef NATIVE_NORMALIZE_TEST_OUTPUT_NO_EOF
+      unknown("SCRIPTED_NORMALIZED_OUTPUT_NO_EOF");
+#endif
+      if (close(13) != 0) unknown("NORMALIZED_OUTPUT_CLOSE");
+      bool ok = !stopped && root_ok && err_size == 0 && normalized_ok;
+#else
       bool ok = !stopped && root_ok && err_size == 0;
+#endif
 #else
       const char prefix[] = BROKER_VERSION_PREFIX;
       bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
