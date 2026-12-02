@@ -135,12 +135,27 @@ jobs:
           set -euo pipefail
           sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-fd-compat.node-spec.cjs
 
+      - name: Package original Node worker custodian as runner
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-phase30-worker-custodian.test.cjs
+          node <<'NODE'
+          const fs = require('node:fs');
+          const {packageWorker} = require('./scripts/package-phase30-worker-custodian.cjs');
+          packageWorker().then(manifest => {
+            console.log('WORKER_PACKAGE_OBSERVATION=' + JSON.stringify(manifest));
+            fs.appendFileSync(process.env.GITHUB_ENV, 'PHASE30_WORKER_BROKER_SHA256=' + manifest.binary.sha256 + '\n');
+          }).catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
+
       - name: Original controlled Node worker custody
         timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
-          sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/worker-custodian.node-spec.cjs
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256" "$(command -v node)" --test scripts/phase30-native-broker/worker-custodian.node-spec.cjs
 
       - name: Unit tests
         run: npm test -- --runInBand
