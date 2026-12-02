@@ -1,5 +1,5 @@
-import { createSqlVideoProcessor } from "./controlled-video-job.fixture";
-import { syntheticMp4 } from "../../src/attachments/video/synthetic-fixtures";
+import { createSqlVideoProcessor } from "../../../test/phase30/controlled-video-job.fixture";
+import { syntheticMp4 } from "../video/synthetic-fixtures";
 
 // Exercises the explicitly mocked boundary locally; never an SQL/native acceptance claim.
 describe("SQL VIDEO fixture gate and original-closure model", () => {
