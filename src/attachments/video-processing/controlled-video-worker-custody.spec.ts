@@ -138,7 +138,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -162,7 +162,8 @@ async function completedMockWorker(
   c.nodeSha256 = digest(nodeBytes);
   c.workerSha256 = digest(entryBytes);
   c.brokerSha256 = digest(brokerBytes);
-  c.graphSha256 = Object.fromEntries(names.map((n) => [n, digest(graphBytes)]));
+  const whole = stage === "whole-retention";
+  c.graphSha256 = Object.fromEntries((whole ? boundary.WHOLE_VIDEO_WORKER_GRAPH : names).map((n) => [n, digest(graphBytes)]));
   const descriptors = Object.fromEntries(
     ["platform", "getuid", "getgid"].map((k) => [
       k,
@@ -197,7 +198,7 @@ async function completedMockWorker(
               : file ===
                   path.join(
                     c.workerRoot,
-                    "video-processing/controlled-video-worker.js",
+                    whole ? "video-processing/whole-video-worker.js" : "video-processing/controlled-video-worker.js",
                   )
                 ? entryBytes
                 : graphBytes;
@@ -268,7 +269,9 @@ async function completedMockWorker(
           status = new PassThrough(),
           stderr = new PassThrough(),
           output = new PassThrough(),
-          errors = new PassThrough();
+          errors = new PassThrough(),
+          thumbnail = new PassThrough(),
+          requests = new Writable({ write(_chunk: any, _encoding: any, done: any) { done(); } });
         const control = new Writable({
           write(chunk: any, _encoding: any, done: any) {
             done();
@@ -284,6 +287,7 @@ async function completedMockWorker(
                   }) + "\n",
                 );
                 errors.end();
+                thumbnail.end();
                 stderr.end();
                 status.end(
                   JSON.stringify({
@@ -305,7 +309,7 @@ async function completedMockWorker(
           stdin: control,
           stdout: status,
           stderr,
-          stdio: [control, status, stderr, null, null, output, errors],
+          stdio: [control, status, stderr, null, null, output, errors, null, null, null, requests, thumbnail],
         });
         Promise.resolve().then(() =>
           status.write(
@@ -325,7 +329,7 @@ async function completedMockWorker(
         return child;
       }),
     );
-    const manager = create(c),
+    const manager = whole ? boundary.createWholeVideoWorkerCustody(c) : create(c),
       h = manager.prepare(input, {
         ...opts(),
         deadline: 10000,
@@ -336,6 +340,12 @@ async function completedMockWorker(
       (value: any) => ({ ok: true, value }),
       () => ({ ok: false }),
     );
+    if (whole) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(manager.hasUnsettled(h)).toBe(true);
+      expect(promises.rm).not.toHaveBeenCalled();
+      manager.releaseCleanup(h);
+    }
     const receipt = await manager.observeOriginal(h);
     expect(manager.inspectClosure(h, receipt)).toBe("OWNED_WORKER_REAPED");
     expect(manager.hasUnsettled(h)).toBe(false);
@@ -351,6 +361,9 @@ async function completedMockWorker(
 }
 it("accepts an on-time original completed worker with the same mock lifecycle", async () => {
   expect((await completedMockWorker("on-time")).ok).toBe(true);
+});
+it("retains whole-job scratch and original receipt after worker protocol failure until native owners release cleanup", async () => {
+  expect((await completedMockWorker("whole-retention")).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",
