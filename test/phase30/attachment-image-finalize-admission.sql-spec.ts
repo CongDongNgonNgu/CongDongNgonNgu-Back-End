@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { SqlHarness } from "../phase22/sql-harness";
 import { createControlledImagePlanRoot } from "./pinned-image-plan-fixture";
+import { createControlledVideoPlanRoot } from "./pinned-video-plan-fixture";
 import { createPinnedPlanOptions } from "./pinned-plan-fixture";
 import { validatePinnedDeclarations } from "../../src/attachments/test-admission/pinned-declarations";
 import { lowerPinnedRequestPlan } from "../../src/attachments/test-admission/request-plan-lowering";
@@ -12,8 +13,8 @@ import {
 import { RUN_LEDGER_DDL } from "../../src/attachments/test-admission/run-ledger-schema";
 import { ACTIVATION_CONTROL_DDL } from "../../src/attachments/test-admission/activation-control-schema";
 import { ActivationControlRepository } from "../../src/attachments/test-admission/activation-control";
-/** Raw complete IMAGE admission in an exact owned schema; synthetic control is not runtime/provider authority. */
-describe("complete IMAGE producer/status/cleanup admission below JS", () => {
+/** Raw complete IMAGE/VIDEO admission in an exact owned schema; synthetic control is not runtime/provider authority. */
+describe.each(["IMAGE", "VIDEO"] as const)("complete %s producer/status/cleanup admission below JS", (format) => {
   const db = new SqlHarness();
   let ledger: RunLedger, controls: ActivationControlRepository;
   const table = (name: string) => '"' + db.schema + '".' + name;
@@ -42,7 +43,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
   }, 180000);
   afterAll(async () => db.close());
   async function completePlan(status = false) {
-    const r = createControlledImagePlanRoot(status),
+    const r = (format === "VIDEO" ? createControlledVideoPlanRoot : createControlledImagePlanRoot)(status),
       now = (
         await db.pool.query("SELECT clock_timestamp() AS t")
       ).rows[0].t.getTime();
@@ -244,7 +245,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     return ledger.activateControlled(t);
   }
   it.each([false, true])(
-    "seals complete raw IMAGE eight-role producer plus all three jobs (STATUS=%s) and binds one processing charge",
+    "seals complete raw media eight-role producer plus all three jobs (STATUS=%s) and binds one processing charge",
     async (status) => {
       const p = await completePlan(status);
       await prepareRaw(p);
@@ -282,7 +283,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     },
   );
   it.each(["MISSING_THUMBNAIL", "THIRD_CLAIM", "TWO_PROCESSORS"] as const)(
-    "rejects malformed IMAGE producer role graph %s during full admission/sealing",
+    "rejects malformed media producer role graph %s during full admission/sealing",
     async (mode) => {
       const p = await completePlan(),
         op = producer(p),
@@ -302,7 +303,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
       await reject(p);
     },
   );
-  it("rejects IMAGE and legacy NULL profile mixing within one policy", async () => {
+  it("rejects media and legacy NULL profile mixing within one policy", async () => {
     const p = await completePlan(true),
       status = p.bindings!.operations.find(
         (o) => o.finalizationMode === "STATUS_ONLY",
@@ -315,12 +316,12 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     delete producer(p).finalizationFormat;
     await reject(p, "23514");
   });
-  it("requires explicit IMAGE mode even for a single producer", async () => {
+  it("requires explicit media mode even for a single producer", async () => {
     const p = await completePlan();
     delete producer(p).finalizationMode;
     await reject(p, "23514");
   });
-  it("keeps IMAGE format immutable in an otherwise valid reciprocal STATUS binding", async () => {
+  it("keeps media format immutable in an otherwise valid reciprocal STATUS binding", async () => {
     const p = await completePlan(true);
     await prepareRaw(p);
     const active = await activate(p),
@@ -359,7 +360,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     });
     expect(bound.slots).toEqual([]);
   });
-  it("prepares genuine canonical IMAGE through JS and SQL with separate variant cleanup tuples", async () => {
+  it("prepares genuine canonical media through JS and SQL with separate variant cleanup tuples", async () => {
     const p = await completePlan();
     await ledger.prepare(p);
     const e = (
@@ -371,9 +372,9 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
       )
     ).rows;
     expect(e.map((r) => [r.kind, r.format])).toEqual([
-      ["NORMALIZED", "IMAGE"],
+      ["NORMALIZED", format],
       ["SOURCE", null],
-      ["THUMBNAIL", "IMAGE"],
+      ["THUMBNAIL", format],
     ]);
     expect(e[0].attempt_id).toBe(e[2].attempt_id);
     expect(e[0].claim_id).not.toBe(e[2].claim_id);
@@ -386,7 +387,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     "wrong-attempt",
     "no-jobs",
   ] as const)(
-    "rejects incomplete or aliased raw IMAGE cleanup graph %s",
+    "rejects incomplete or aliased raw media cleanup graph %s",
     async (mode) => {
       const p = await completePlan(),
         entries = p.internalCleanup! as any[],
@@ -408,7 +409,23 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
     },
   );
 
-  it("seals four complete IMAGE graphs with twelve internal jobs while retaining the original processing budget", async () => {
+  it.each(["NORMALIZED","THUMBNAIL"] as const)("enforces exact media manifest cap on cleanup binding %s",async kind=>{
+    const p=await completePlan();await prepareRaw(p);const active=await activate(p),op=producer(p);
+    await ledger.bindMatchedPolicy(await ledger.reserveRequest(active,candidate(p)),{policyKey:"finalize",instanceKeys:[op.key]});
+    const entry=(p.internalCleanup as any[]).find(e=>e.kind===kind),owner=p.slots.find(s=>s.operationKey===op.key&&s.role==="PROCESSING_OWNER")!.id;
+    const cap=kind==="THUMBNAIL"?262144:format==="VIDEO"?3145728:4194304;
+    for(const size of [cap,cap+1]){const c=await db.pool.connect();try{await c.query("BEGIN");const update=c.query("UPDATE "+table("internal_cleanup_entries")+" SET state='BOUND',proof_kind='SETTLED',retirement_purpose='FINALIZE_FAILURE',executing_operation_key=$3,lease_owner=$4,attachment_version=2,object_version=1,manifest_sha256=$5,manifest_byte_count=$6 WHERE run_id=$1 AND entry_key=$2",[p.runId,entry.key,op.key,owner,"b".repeat(64),size]);if(size===cap)await expect(update).resolves.toMatchObject({rowCount:1});else await expect(update).rejects.toMatchObject({code:"23514"});}finally{await c.query("ROLLBACK");c.release();}}
+  });
+  it("enforces linked media source cap below JS even with compatible raw ingress ceilings",async()=>{
+    const cap=format==="VIDEO"?3145728:4194304;
+    for(const size of [cap,cap+1]){const p=await completePlan(),source=(p.internalCleanup as any[]).find(e=>e.kind==="SOURCE"),upload=p.bindings!.operations.find(o=>o.key===source.creatorOperationKey)!;source.byteCount=size;upload.ingressBytes=size;p.requests!.candidates.find(c=>c.method==="PUT"&&c.path.endsWith("/content"))!.ingressBytes=size;if(size===cap)await prepareRaw(p);else await reject(p,format==="VIDEO"?"P0001":"23514");}
+  });
+  it("rejects cross-format producer/cleanup correlation below JS", async()=>{
+    const p=await completePlan(),thumbnail=(p.internalCleanup as any[]).find(e=>e.kind==="THUMBNAIL");
+    thumbnail.format=format==="VIDEO"?"IMAGE":"VIDEO";
+    await reject(p);
+  });
+  it("retains four IMAGE graphs while refusing four VIDEO producers under the same processing budget", async () => {
     const plans: PreparedRun[] = [];
     for (let i = 0; i < 4; i++) {
       const p = await completePlan(),
@@ -475,6 +492,7 @@ describe("complete IMAGE producer/status/cleanup admission below JS", () => {
       edges: plans.flatMap((p) => p.bindings!.edges),
     };
     p.internalCleanup = plans.flatMap((p) => p.internalCleanup!);
+    if(format === "VIDEO") { await reject(p); return; }
     await prepareRaw(p);
     expect(p.limits.processingAttempts).toBe(4);
     expect(

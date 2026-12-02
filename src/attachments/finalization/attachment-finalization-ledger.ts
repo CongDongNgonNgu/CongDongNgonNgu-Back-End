@@ -12,7 +12,9 @@ const conflict=():never=>{throw new AttachmentFinalizationError();};
 const uuid=(value:string)=>{if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value))return conflict();};
 export interface PlannedTextArtifact {objectId:string;attemptId:string;claimId:string}
 export interface PlannedImageArtifacts {format:'IMAGE';attemptId:string;artifacts:{normalized:{objectId:string;claimId:string};thumbnail:{objectId:string;claimId:string}}}
-export type PlannedArtifacts=PlannedTextArtifact|PlannedImageArtifacts;
+export interface PlannedVideoArtifacts extends Omit<PlannedImageArtifacts,'format'>{format:'VIDEO'}
+export type PlannedMediaArtifacts=PlannedImageArtifacts|PlannedVideoArtifacts;
+export type PlannedArtifacts=PlannedTextArtifact|PlannedMediaArtifacts;
 function ownPlan(value:unknown,names:string[]):Record<string,unknown>{
  if(!value||typeof value!=='object'||Array.isArray(value)||![Object.prototype,null].includes(Object.getPrototypeOf(value))||Reflect.ownKeys(value).length!==names.length)return conflict();
  const out:Record<string,unknown>={};for(const name of names){const d=Object.getOwnPropertyDescriptor(value,name);if(!d||!d.enumerable||!('value'in d))return conflict();out[name]=d.value;}return out;
@@ -20,10 +22,10 @@ function ownPlan(value:unknown,names:string[]):Record<string,unknown>{
 function parsePlanned(value:unknown):PlannedArtifacts {
  if(!value||typeof value!=='object')return conflict();
  if(Object.hasOwn(value,'format')){
-   const r=ownPlan(value,['format','attemptId','artifacts']);if(r.format!=='IMAGE'||typeof r.attemptId!=='string')return conflict();uuid(r.attemptId);
+   const r=ownPlan(value,['format','attemptId','artifacts']);if(!['IMAGE','VIDEO'].includes(r.format as string)||typeof r.attemptId!=='string')return conflict();uuid(r.attemptId);
    const a=ownPlan(r.artifacts,['normalized','thumbnail']),normal=ownPlan(a.normalized,['objectId','claimId']),thumb=ownPlan(a.thumbnail,['objectId','claimId']);
    const ids=[r.attemptId,normal.objectId,normal.claimId,thumb.objectId,thumb.claimId];if(ids.some(id=>typeof id!=='string')||new Set(ids).size!==5)return conflict();for(const id of ids)uuid(id as string);
-   return {format:'IMAGE',attemptId:r.attemptId,artifacts:{normalized:{objectId:normal.objectId as string,claimId:normal.claimId as string},thumbnail:{objectId:thumb.objectId as string,claimId:thumb.claimId as string}}};
+   return {format:r.format as 'IMAGE'|'VIDEO',attemptId:r.attemptId,artifacts:{normalized:{objectId:normal.objectId as string,claimId:normal.claimId as string},thumbnail:{objectId:thumb.objectId as string,claimId:thumb.claimId as string}}};
  }
  const r=ownPlan(value,['objectId','attemptId','claimId']);for(const id of Object.values(r)){if(typeof id!=='string')return conflict();uuid(id);}return r as unknown as PlannedTextArtifact;
 }
@@ -84,13 +86,13 @@ export class AttachmentFinalizationLedger {
  }
  async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:PlannedArtifacts):Promise<AttachmentPreparedArtifacts>{
   const selected=arguments.length>=6?parsePlanned(planned):undefined;
-  const facts=processorProofFacts(proof),image=selected&&'format'in selected?selected:undefined,text=selected&&!('format'in selected)?selected:undefined;
-  if(image&&(typeof bindSupervision!=='function'||facts.format!=='IMAGE'||facts.artifacts.length!==2||facts.artifacts.filter(a=>a.variant==='normalized').length!==1||facts.artifacts.filter(a=>a.variant==='thumbnail').length!==1||facts.artifacts.some(a=>a.sizeBytes>(a.variant==='thumbnail'?262144:4194304))))return conflict();
+  const facts=processorProofFacts(proof),media=selected&&'format'in selected?selected:undefined,text=selected&&!('format'in selected)?selected:undefined;
+  if(media&&(typeof bindSupervision!=='function'||facts.format!==media.format||facts.artifacts.length!==2||facts.artifacts.filter(a=>a.variant==='normalized').length!==1||facts.artifacts.filter(a=>a.variant==='thumbnail').length!==1||facts.artifacts.some(a=>a.sizeBytes>(a.variant==='thumbnail'?262144:media.format==='VIDEO'?3145728:4194304))))return conflict();
   if(text&&(facts.format!=='TEXT'||facts.artifacts.length!==1||facts.artifacts[0].variant!=='normalized'||facts.artifacts[0].sizeBytes>65536))return conflict();
   const row=await this.locked(client,actor,fence.attachmentId);this.fence(row,fence);const source=await this.source(client,row);
   if(!exact(source,fence.source)||facts.format!==row.format||facts.sourceBytes!==Number(row.expected_bytes)||facts.sourceSha256!==source.sha256||facts.filename!==row.display_filename||facts.mime!==row.declared_mime||row.normalized_object_id||row.thumbnail_object_id)return conflict();
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND variant<>'source' AND status<>'DELETED' LIMIT 1",[row.id])).rowCount)return conflict();
-  const attempt=selected?.attemptId??randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:image?image.artifacts[artifact.variant].objectId:text?.objectId??randomUUID(),claimId:image?image.artifacts[artifact.variant].claimId:text?.claimId??randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
+  const attempt=selected?.attemptId??randomUUID(),entries=facts.artifacts.map(artifact=>({artifact,id:media?media.artifacts[artifact.variant].objectId:text?.objectId??randomUUID(),claimId:media?media.artifacts[artifact.variant].claimId:text?.claimId??randomUUID()})).sort((a,b)=>a.id<b.id?-1:1),claims:AttachmentPutClaim[]=[];
   for(const {artifact,id,claimId} of entries){await client.query('INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,$4,$5,$6,$7)',[id,row.id,attempt,artifact.variant,artifact.sha256,artifact.sizeBytes,artifact.contentType]);const claim=await this.objects.claimPut(client,row.id,id,fence,claimId);claims.push(bindSupervision?await bindSupervision(claim):claim);}
   await this.singleton(client,row,fence);
   const frozen=Object.freeze({claims:Object.freeze(structuredClone(claims))}) as unknown as AttachmentPreparedArtifacts;
