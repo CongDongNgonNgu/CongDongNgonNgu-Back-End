@@ -416,7 +416,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       }
       collect(
         (child.stdio as readonly unknown[])[5] as Readable,
-        4096,
+        whole ? 16384 : 4096,
         (chunk) => {
           if (worker.length + chunk.length > (whole ? 16384 : 4096)) throw unavailable();
           worker = Buffer.concat([worker, chunk]);
