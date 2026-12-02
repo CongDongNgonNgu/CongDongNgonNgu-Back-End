@@ -34,6 +34,7 @@ export interface WholeVideoJobResult {
   readonly thumbnailWidth: number; readonly thumbnailHeight: number;
   /** Custody/validation cut only: resource192MiB/scratch64MiB/runtime acceptance remains required. */
   readonly resourceAcceptance: "PENDING";
+  readonly observedPeakRssBytes: number;
 }
 type NativeAdmission = ReturnType<typeof createVideoNativeChecksAdmission>;
 interface Facts {
@@ -44,6 +45,7 @@ interface Facts {
   closure: ReturnType<typeof deferred<WholeVideoJobClosure>>; receipt?: WholeVideoJobClosure;
   timer: ReturnType<typeof setTimeout>; cancel: () => void;
   task?: Promise<Readonly<WholeVideoJobResult> | undefined>; taskSettled: boolean; closureReady: boolean;
+  observedPeak: number;
 }
 /** Connected processing domain: same original worker, sibling per-command custodians, one finite job. */
 export function createWholeVideoJob(startup: WholeVideoJobStartup) {
@@ -58,10 +60,19 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
     f.receipt = Object.freeze({}) as WholeVideoJobClosure; clearTimeout(f.timer); f.options.signal.removeEventListener("abort", f.cancel);
     if (busy === f) busy = undefined; f.closure.resolve(f.receipt);
   }
-  function retire(f: Facts) {
-    f.retired = true; f.result.reject(unavailable()); f.abort.abort(); f.native?.seal();
+  function retire(f: Facts, error = unavailable()) {
+    f.retired = true; f.result.reject(error); f.abort.abort(); f.native?.seal();
     if (f.worker) worker.retire(f.worker);
     if (!f.started) complete(f);
+  }
+  function observeMemory(f: Facts, finalReceipt?: Parameters<typeof worker.resourceObservation>[1]) {
+    if (!f.worker) throw unavailable();
+    const w = finalReceipt ? worker.resourceObservation(f.worker, finalReceipt) : worker.resourceSnapshot(f.worker);
+    const native = f.native?.resourceSnapshot() ?? { closedCommands: 0, maximumCommandBytes: 0 };
+    const total = w.selfPeakBytes + w.rootPeakBytes + native.maximumCommandBytes;
+    if (!Number.isSafeInteger(total) || w.selfPeakBytes < 1 || w.rootPeakBytes < 1 || native.closedCommands !== f.originals.length) throw unavailable();
+    f.observedPeak = Math.max(f.observedPeak, total);
+    if (total > 201326592) throw Error("PROCESSING_MEMORY_LIMIT");
   }
   async function originalJoin(f: Facts): Promise<boolean> {
     for (const entry of f.originals) {
@@ -89,6 +100,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         admitBroker: gate(f.options.admitWorkerBroker), admitWorker: gate(f.options.admitWorker) });
       const workerResult = worker.run(f.worker); void workerResult.catch(() => retire(f));
       const source = await worker.sourceValidated(f.worker); check(f);
+      observeMemory(f);
       const sourceHash = sha(f.input);
       if (source.sha256 !== sourceHash || source.bytes !== f.input.length) throw unavailable();
       const channel = Object.freeze({});
@@ -97,12 +109,14 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
       let normalization: Readonly<NativeNormalizeResult> | undefined, thumbnail: Readonly<NativeThumbnailResult> | undefined;
       for (let sequence = 0; sequence < 10; sequence++) {
         check(f);
+        observeMemory(f);
         const offer = f.native.offerNextCommand();
         const original = f.native.observeOriginal(offer.ticket); f.originals.push({ ticket: offer.ticket, original });
         await f.native.request(channel, offer.request); const result = await f.native.result(offer.ticket);
         const receipt = await original;
         if (f.native.inspectClosure(offer.ticket, receipt) !== "COMMAND_CLOSED" || f.native.hasUnsettled(offer.ticket)) throw unavailable();
         check(f);
+        observeMemory(f);
         if (sequence === 3 && (!("sourceSha256" in result) || result.sourceSha256 !== sourceHash || !result.probe ||
             result.probe.width !== source.metadata.width || result.probe.height !== source.metadata.height || result.probe.frameRate !== source.metadata.frameRate)) throw unavailable();
         if (sequence === 5) {
@@ -126,11 +140,13 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
       // Every native original is already authenticated above. Only now may the
       // worker release the shared job scratch and publish its original receipt.
       worker.releaseCleanup(f.worker); await workerResult; check(f);
+      const workerReceipt = await worker.observeOriginal(f.worker);
+      worker.inspectClosure(f.worker, workerReceipt); observeMemory(f, workerReceipt);
       candidate = Object.freeze({ normalized: Buffer.from(normalization.normalized), thumbnail: Buffer.from(thumbnail.thumbnail), sourceSha256: sourceHash,
         normalizedSha256: normalization.normalizedSha256, thumbnailSha256: thumbnail.thumbnailSha256, width: normalization.structure.width,
         height: normalization.structure.height, durationSeconds: normalization.structure.durationSeconds, thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height,
-        resourceAcceptance: "PENDING" });
-    } catch { retire(f); }
+        resourceAcceptance: "PENDING", observedPeakRssBytes: f.observedPeak });
+    } catch (error) { retire(f, error instanceof Error && error.message === "PROCESSING_MEMORY_LIMIT" ? error : unavailable()); }
     if (await originalJoin(f)) {
       f.closureReady = true;
     }
@@ -146,7 +162,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
           [options.admitWorkerBroker, options.admitWorker, options.admitNativeBroker, options.admitNativeCommand].some(value => typeof value !== "function") ||
           !Buffer.isBuffer(input) || input.length < 1 || input.length > 3145728) throw unavailable();
       const deadline = Math.min(options.deadline, began + 15000), abort = new AbortController();
-      const f: Facts = { input: Buffer.from(input), options, deadline, workerDeadline: deadline, abort, started: false, retired: false, originals: [], result: deferred(), closure: deferred(), timer: undefined as any, cancel: () => {}, taskSettled: false, closureReady: false };
+      const f: Facts = { input: Buffer.from(input), options, deadline, workerDeadline: deadline, abort, started: false, retired: false, originals: [], result: deferred(), closure: deferred(), timer: undefined as any, cancel: () => {}, taskSettled: false, closureReady: false, observedPeak: 0 };
       const invocation = Object.freeze({}) as WholeVideoJobInvocation; invocations.set(invocation, f); busy = f;
       f.cancel = () => retire(f); f.timer = setTimeout(f.cancel, Math.max(1, deadline - performance.now())); options.signal.addEventListener("abort", f.cancel, { once: true });
       return invocation;

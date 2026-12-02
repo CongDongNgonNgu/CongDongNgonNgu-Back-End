@@ -8,6 +8,7 @@ import type { ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { WholeVideoWorkerSession } from "./whole-video-worker-session";
 import { wholeVideoGraph } from "./whole-video-worker-protocol";
+import { strictNativeResourceObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { validateMp4Structure } from "../video/mp4";
 
 export const CONTROLLED_WORKER_GRAPH = Object.freeze([
@@ -108,6 +109,9 @@ interface Facts {
   session?: WholeVideoWorkerSession;
   cleanupAllowed?: boolean;
   cleanupGate?: { promise: Promise<void>; resolve: () => void };
+  resources?: Readonly<NativeResourceObservation>;
+  resourceSample?: Readonly<NativeResourceObservation>;
+  resourceSamples: number;
 }
 /** Source-validation cut only. Original FDs do NOT establish host/app-code immutability or a VIDEO grant. */
 export function createControlledVideoWorkerCustody(raw: ControlledWorkerStartup) { return createWorkerCustody(raw, false); }
@@ -434,15 +438,24 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       collect(child.stderr!, 2048, (chunk) => {
         if (chunk.length) throw unavailable();
       });
-      collect(child.stdout!, 2048, (chunk) => {
+      collect(child.stdout!, 65536, (chunk) => {
         status = Buffer.concat([status, chunk]);
-        if (status.length > 2048) throw unavailable();
+        if (status.length > 65536) throw unavailable();
         let end: number;
         while ((end = status.indexOf(10)) >= 0) {
           const line = status.subarray(0, end).toString("ascii");
           status = status.subarray(end + 1);
           const record = JSON.parse(line);
-          if (record.status === "CHALLENGE") {
+          if (record.status === "WORKER_RESOURCE_SAMPLE" || record.status === "RESOURCES") {
+            data(record, ["kind", "sequence", "nonce", "status", "selfPeakBytes", "rootPeakBytes"]);
+            if (terminal || record.kind !== "NODE_WORKER" || record.sequence !== 0 || record.nonce !== challengeNonce || !originalGate || f.resources) throw unavailable();
+            const observation = strictNativeResourceObservation({ selfPeakBytes: record.selfPeakBytes, rootPeakBytes: record.rootPeakBytes }, true);
+            if (f.resourceSample && (observation.selfPeakBytes < f.resourceSample.selfPeakBytes || observation.rootPeakBytes < f.resourceSample.rootPeakBytes)) throw unavailable();
+            if (record.status === "RESOURCES") f.resources = observation;
+            else if (++f.resourceSamples > 128) throw unavailable();
+            f.resourceSample = observation;
+            if (observation.selfPeakBytes + observation.rootPeakBytes > 201326592) { stop(); failure(); }
+          } else if (record.status === "CHALLENGE") {
             data(record, [
               "kind",
               "sequence",
@@ -560,6 +573,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       )
         throw unavailable();
       check(f, deadline);
+      strictNativeResourceObservation(f.resources);
       const sessionSource = f.session ? await f.session.join() : undefined;
       const result = (sessionSource ? { state: "SOURCE_VALIDATED_PENDING_NATIVE", next: "SOURCE_PROBE", sourceSha256: sessionSource.sha256, sourceBytes: sessionSource.bytes, structure: sessionSource.metadata } : JSON.parse(worker.toString("utf8"))) as ControlledSourceValidation;
       const expected = validateMp4Structure(f.input, {
@@ -642,6 +656,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         observed,
         handles: new Set(),
         closeTasks: new Map(),
+        resourceSamples: 0,
       };
       if (whole) {
         f.session = new WholeVideoWorkerSession(f.input);
@@ -726,6 +741,14 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     releaseCleanup(handle: ControlledWorkerInvocation) {
       const f = facts(handle); if (!f.session) throw unavailable();
       f.cleanupAllowed = true; f.cleanupGate!.resolve();
+    },
+    resourceSnapshot(handle: ControlledWorkerInvocation): Readonly<NativeResourceObservation> {
+      const f = facts(handle); return strictNativeResourceObservation(f.resourceSample);
+    },
+    resourceObservation(handle: ControlledWorkerInvocation, receipt: ControlledWorkerClosure): Readonly<NativeResourceObservation> {
+      const f = facts(handle);
+      if (!f.receipt || f.receipt !== receipt || f.closureKind !== "OWNED_WORKER_REAPED") throw unavailable();
+      return strictNativeResourceObservation(f.resources);
     },
     retire(handle: ControlledWorkerInvocation) {
       const f = facts(handle);

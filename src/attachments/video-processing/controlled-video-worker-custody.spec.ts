@@ -34,6 +34,13 @@ it("exports a closed original worker custody primitive", () =>
   expect(typeof (boundary as any).createControlledVideoWorkerCustody).toBe(
     "function",
   ));
+it("exposes resource observations only through original owner/capability and receipt accessors", () => {
+  const manager = create(config());
+  expect(typeof manager.resourceSnapshot).toBe("function");
+  expect(typeof manager.resourceObservation).toBe("function");
+  expect(() => manager.resourceSnapshot({})).toThrow();
+  expect(() => manager.resourceObservation({}, {})).toThrow();
+});
 it("retires an unrun original prepared worker without I/O or invoking gates", async () => {
   const manager = create(config()),
     o = opts(),
@@ -138,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -289,6 +296,7 @@ async function completedMockWorker(
                 errors.end();
                 thumbnail.end();
                 stderr.end();
+                status.write(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"RESOURCES",selfPeakBytes:stage==="zero-resources"?0:1048576,rootPeakBytes:stage==="zero-resources"?0:32*1048576})+"\n");
                 status.end(
                   JSON.stringify({
                     kind: "NODE_WORKER",
@@ -349,6 +357,9 @@ async function completedMockWorker(
     const receipt = await manager.observeOriginal(h);
     expect(manager.inspectClosure(h, receipt)).toBe("OWNED_WORKER_REAPED");
     expect(manager.hasUnsettled(h)).toBe(false);
+    if (stage === "zero-resources") expect(() => manager.resourceObservation(h, receipt)).toThrow();
+    else expect(manager.resourceObservation(h, receipt)).toEqual({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 });
+    expect(() => manager.resourceObservation(h, { ...receipt })).toThrow();
     expect(spawned).toBe(1);
     return result;
   } finally {
@@ -364,6 +375,9 @@ it("accepts an on-time original completed worker with the same mock lifecycle", 
 });
 it("retains whole-job scratch and original receipt after worker protocol failure until native owners release cleanup", async () => {
   expect((await completedMockWorker("whole-retention")).ok).toBe(false);
+});
+it("retires genuine worker closure with zero unavailable resource facts without approving processing or resource authority", async () => {
+  expect((await completedMockWorker("zero-resources")).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",
