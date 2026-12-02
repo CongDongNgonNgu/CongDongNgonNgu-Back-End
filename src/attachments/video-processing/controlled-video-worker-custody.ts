@@ -378,6 +378,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         status = Buffer.alloc(0),
         errors = Buffer.alloc(0),
         terminal: any;
+      let statusBytes = 0;
       let inputError = false;
       let originalGate: Promise<void> | undefined;
       let challengeNonce: string | undefined;
@@ -439,10 +440,12 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         if (chunk.length) throw unavailable();
       });
       collect(child.stdout!, 65536, (chunk) => {
+        statusBytes += chunk.length;
+        if (statusBytes > 65536 || chunk.some(byte => byte > 127)) throw unavailable();
         status = Buffer.concat([status, chunk]);
-        if (status.length > 65536) throw unavailable();
         let end: number;
         while ((end = status.indexOf(10)) >= 0) {
+          if (end > 2048) throw unavailable();
           const line = status.subarray(0, end).toString("ascii");
           status = status.subarray(end + 1);
           const record = JSON.parse(line);
@@ -537,6 +540,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             terminal = record;
           } else throw unavailable();
         }
+        if (status.length > 2048) throw unavailable();
       });
       // Same original descriptors have been inherited. Their actual close acknowledgements remain joined.
       const closing = Promise.all([...f.handles].map((h) => close(f, h)));

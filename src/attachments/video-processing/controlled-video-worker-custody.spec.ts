@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -284,6 +284,10 @@ async function completedMockWorker(
             done();
             if (chunk.toString().startsWith("PERMIT"))
               Promise.resolve().then(() => {
+                if (stage === "batched-resources") {
+                  const batch = Buffer.from(Array.from({length:20},(_,i)=>JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:(100+i)*1024,rootPeakBytes:(1024+i)*1024})+"\n").join(""));
+                  expect(batch.length).toBeGreaterThan(2048); status.write(batch);
+                }
                 output.end(
                   JSON.stringify({
                     state: "SOURCE_VALIDATED_PENDING_NATIVE",
@@ -378,6 +382,9 @@ it("retains whole-job scratch and original receipt after worker protocol failure
 });
 it("retires genuine worker closure with zero unavailable resource facts without approving processing or resource authority", async () => {
   expect((await completedMockWorker("zero-resources")).ok).toBe(false);
+});
+it("accepts a valid >2048byte batch of bounded monotone original resource samples before genuine final closure", async () => {
+  expect((await completedMockWorker("batched-resources")).ok).toBe(true);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",
