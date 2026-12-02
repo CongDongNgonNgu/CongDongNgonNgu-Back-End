@@ -19,7 +19,7 @@ const roles = Object.freeze([
 ]);
 const members = Object.freeze([
  'video-processing/whole-video-job.js','video-processing/whole-video-worker.js','video-processing/whole-video-worker-session.js','video-processing/whole-video-worker-protocol.js','video-processing/controlled-video-worker-custody.js',
- 'video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
+ 'video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
  'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
 ]);
 const modes = Object.freeze(['whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown']);
