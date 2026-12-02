@@ -92,8 +92,9 @@ int main(int argc, char **argv) {
   int subreaper=0;
   if(prctl(PR_GET_CHILD_SUBREAPER,&subreaper) || subreaper!=1)unknown("SUBREAPER_VERIFY");
   if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) unknown("SIGPIPE");
-  struct stat node, script, graph, input;
+  struct stat node, script, graph, input, requests, thumbnail;
   if (fstat(3, &node) || !S_ISREG(node.st_mode) || fstat(4, &script) || !S_ISREG(script.st_mode) || fstat(7, &graph) || !S_ISDIR(graph.st_mode) || fstat(8, &input) || !S_ISREG(input.st_mode) || input.st_size < 1 || input.st_size > 3145728) unknown("FD_LAYOUT");
+  if (fstat(10, &requests) || !S_ISSOCK(requests.st_mode) || fstat(11, &thumbnail) || !S_ISSOCK(thumbnail.st_mode)) unknown("SESSION_FD_LAYOUT");
   for (int fd = 3; fd <= 8; fd++) {
     if (fd == 5 || fd == 6) continue;
     int access = fcntl(fd, F_GETFL);
@@ -163,13 +164,15 @@ int main(int argc, char **argv) {
     int empty = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (empty < 0 || dup2(empty, 0) < 0) _exit(126);
     if (fcntl(3, F_SETFD, FD_CLOEXEC) || fcntl(4, F_SETFD, 0) || fcntl(7, F_SETFD, 0) || fcntl(8, F_SETFD, 0)) _exit(126);
-    if (syscall(SYS_close_range, 5u, 6u, 0u) || syscall(SYS_close_range, 9u, UINT_MAX, 0u)) _exit(126);
+    if (fcntl(10, F_SETFD, 0) || fcntl(11, F_SETFD, 0)) _exit(126);
+    if (syscall(SYS_close_range, 5u, 6u, 0u) || close(9) || syscall(SYS_close_range, 12u, UINT_MAX, 0u)) _exit(126);
     char *const args[] = {"node", "--max-old-space-size=64", "--max-semi-space-size=4", "--preserve-symlinks-main", "/proc/self/fd/4", NULL};
     char *const env[] = {"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "UV_THREADPOOL_SIZE=1", NULL};
     fexecve(3, args, env);
     _exit(126);
   }
   add(pid);
+  if (close(10) || close(11)) unknown("SESSION_PARENT_CLOSE");
   if (close(output[1]) || close(error[1])) unknown("PIPE_PARENT_CLOSE");
   nonblock(output[0]); nonblock(error[0]);
   size_t output_size = 0, error_size = 0;
@@ -181,7 +184,7 @@ int main(int argc, char **argv) {
     if (!n || n > 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) stopped = true;
     discover(); reap();
     if (stopped) stop_original();
-    pump(output[0], 5, &output_size, 4096, &out_eof);
+    pump(output[0], 5, &output_size, 16384, &out_eof);
     pump(error[0], 6, &error_size, 8192, &err_eof);
     if (root_reaped && no_children() && out_eof && err_eof) {
       uint64_t completion_now = clock_us();

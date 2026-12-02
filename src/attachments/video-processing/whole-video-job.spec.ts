@@ -1,0 +1,65 @@
+import { createHash } from "node:crypto";
+import { createWholeVideoJob, type WholeVideoJobPreparation } from "./whole-video-job";
+import * as workers from "./controlled-video-worker-custody";
+import * as natives from "./time-version-admission";
+jest.mock("./controlled-video-worker-custody", () => ({ createWholeVideoWorkerCustody: jest.fn() }));
+jest.mock("./time-version-admission", () => ({ createVideoNativeChecksAdmission: jest.fn() }));
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+function deferred<T>() { let resolve!: (value: T) => void, reject!: (error: Error) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); void promise.catch(() => {}); return { promise, resolve, reject }; }
+function fixture(heldCommand = false) {
+  // Synthetic original ports prove coordinator composition; Linux harness proves actual processes.
+  const log: string[] = [], source = Buffer.from("source"), normalized = Buffer.from("normalized"), thumbnail = Buffer.from("thumbnail");
+  const structure = { width: 128, height: 72, frameRate: 4, durationSeconds: 1 };
+  const workerResult = deferred<any>(), workerOriginal = deferred<any>(), commandOriginal = deferred<any>();
+  let command = 0, nativeOptions: any;
+  const worker = { prepare: jest.fn(() => ({})), run: jest.fn(() => workerResult.promise),
+    sourceValidated: jest.fn(async () => { log.push("SOURCE"); return { sha256: hash(source), bytes: source.length, metadata: structure }; }),
+    validateNormalized: jest.fn(async (_h, bytes: Buffer) => { log.push("NORMALIZED"); return { sha256: hash(bytes), metadata: structure }; }),
+    validateThumbnail: jest.fn(async (_h, bytes: Buffer) => { log.push("THUMBNAIL"); return { record: { sha256: hash(bytes), metadata: { width: 128, height: 72 } }, thumbnail: Buffer.from(bytes) }; }),
+    finish: jest.fn(async () => { log.push("FINISH"); workerResult.resolve({}); workerOriginal.resolve({}); }),
+    releaseCleanup: jest.fn(),
+    retire: jest.fn(() => { workerResult.reject(Error("CANCELLED")); workerOriginal.resolve({}); }),
+    observeOriginal: jest.fn(() => workerOriginal.promise), inspectClosure: jest.fn(() => "OWNED_WORKER_REAPED"), hasUnsettled: jest.fn(() => false) };
+  const results = Array.from({ length: 10 }, (_, sequence) => sequence < 3 ? { version: "pinned" } : sequence === 5 ?
+    { normalized, normalizedBytes: normalized.length, normalizedSha256: hash(normalized), structure } : sequence === 8 ?
+    { thumbnail, thumbnailBytes: thumbnail.length, thumbnailSha256: hash(thumbnail), width: 128, height: 72 } :
+    { sourceSha256: sequence === 9 ? hash(thumbnail) : hash(source), probe: sequence === 3 ? structure : null });
+  const native = { offerNextCommand: jest.fn(() => { const sequence = command++; log.push("NATIVE" + sequence); return { ticket: { sequence }, request: { sequence } }; }),
+    request: jest.fn(async () => {}), result: jest.fn(async (ticket: any) => results[ticket.sequence]),
+    observeOriginal: jest.fn((ticket: any) => heldCommand && ticket.sequence === 0 ? commandOriginal.promise : Promise.resolve({})),
+    inspectClosure: jest.fn(() => "COMMAND_CLOSED"), hasUnsettled: jest.fn(() => false), seal: jest.fn(), get nativeChecksComplete() { return command === 10; } };
+  jest.mocked(workers.createWholeVideoWorkerCustody).mockReturnValue(worker as any);
+  jest.mocked(natives.createVideoNativeChecksAdmission).mockImplementation((options: any) => { nativeOptions = options; return native as any; });
+  const pins = Object.fromEntries(["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "normalizeBrokerSha256", "normalizeAudioBrokerSha256", "outputProbeBrokerSha256", "outputDecodeBrokerSha256", "thumbnailBrokerSha256", "thumbnailDecodeBrokerSha256"].map(key => [key, "a".repeat(64)]));
+  const manager = createWholeVideoJob({ worker: {} as any, native: pins as any }), controller = new AbortController();
+  const deadline = performance.now() + 5000;
+  const options: WholeVideoJobPreparation = { owner: {}, signal: controller.signal, deadline, admitWorkerBroker: async () => deadline, admitWorker: async () => deadline,
+    admitNativeBroker: async () => deadline, admitNativeCommand: async () => deadline };
+  return { manager, options, source, controller, log, worker, native, commandOriginal, nativeOptions: () => nativeOptions };
+}
+afterEach(() => jest.clearAllMocks());
+it("connects one original worker to all ten ordered commands and exact poststrip thumbnail", async () => {
+  const f = fixture(), h = f.manager.prepare(f.source, f.options);
+  const result = await f.manager.run(h), receipt = await f.manager.observeOriginal(h);
+  expect(f.log).toEqual(["SOURCE", "NATIVE0", "NATIVE1", "NATIVE2", "NATIVE3", "NATIVE4", "NATIVE5", "NORMALIZED", "NATIVE6", "NATIVE7", "NATIVE8", "THUMBNAIL", "NATIVE9", "FINISH"]);
+  expect(result.thumbnailSha256).toBe(hash(result.thumbnail)); expect(result.resourceAcceptance).toBe("PENDING");
+  expect(f.manager.inspectClosure(h, receipt)).toBe("OWNED_JOB_CLOSED"); expect(f.manager.hasUnsettled(h)).toBe(false);
+  expect(f.worker.prepare).toHaveBeenCalledTimes(1); expect(f.worker.run).toHaveBeenCalledTimes(1);
+  expect(f.nativeOptions().configuration.source).not.toBe(f.source);
+});
+it("rejects promptly on cancellation but retains busy ownership until the original command receipt", async () => {
+  const f = fixture(true), h = f.manager.prepare(f.source, f.options), outcome = f.manager.run(h);
+  await new Promise<void>(resolve => setImmediate(resolve)); f.controller.abort();
+  await expect(outcome).rejects.toThrow("CONTROLLED_VIDEO_JOB_UNAVAILABLE");
+  expect(f.manager.hasUnsettled(h)).toBe(true); expect(f.native.seal).toHaveBeenCalled(); expect(f.worker.retire).toHaveBeenCalled();
+  expect(f.worker.releaseCleanup).not.toHaveBeenCalled();
+  expect(() => f.manager.prepare(f.source, { ...f.options, signal: new AbortController().signal })).toThrow();
+  f.commandOriginal.resolve({}); await f.manager.observeOriginal(h);
+  expect(f.manager.hasUnsettled(h)).toBe(false); expect(f.native.offerNextCommand).toHaveBeenCalledTimes(1);
+  expect(f.worker.releaseCleanup).toHaveBeenCalledTimes(1);
+});
+it("retires an unrun job without invoking either original process port", async () => {
+  const f = fixture(), h = f.manager.prepare(f.source, f.options); f.manager.retire(h);
+  await f.manager.observeOriginal(h); await expect(f.manager.run(h)).rejects.toThrow();
+  expect(f.worker.prepare).not.toHaveBeenCalled(); expect(f.native.offerNextCommand).not.toHaveBeenCalled();
+});
