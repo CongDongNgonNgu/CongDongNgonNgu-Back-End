@@ -100,6 +100,20 @@ it("requires actual SOURCE_GET body closure and matching source hash before prep
   await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow();expect(f.job.prepare).not.toHaveBeenCalled();
   const quiet=f.scope.seal(async()=>{});body.destroy();await quiet;f.scope.release();
 });
+it("requires actual SOURCE_GET EOF rather than a destroyed body plus separately supplied matching bytes",async()=>{
+  const f=fixture();f.scope.activate();await read(f,"SOURCE_PREFLIGHT_HEAD",f.source);
+  const body=new Readable({read(){}}),observation=await proof.admitProcessingRead(f.scope.readTicket("SOURCE_GET"),"GET",f.source.locator);
+  proof.startProcessingRead(observation);proof.processingReadResponse(observation,body);proof.validateProcessingRead(observation,f.source);body.destroy();await tick();
+  await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow();expect(f.job.prepare).not.toHaveBeenCalled();
+  const quiet=await f.scope.seal(async()=>{});expect(proof.verifyProcessingQuiescence(quiet,f.scope,f.owner,"RETIREMENT")).toBe(true);f.scope.release();
+});
+it("waits for actual source close after genuine EOF before preparing the VIDEO adapter",async()=>{
+  const f=fixture();f.scope.activate();await read(f,"SOURCE_PREFLIGHT_HEAD",f.source);
+  const body=new Readable({autoDestroy:false,read(){this.push(f.bytes);this.push(null);}}),observation=await proof.admitProcessingRead(f.scope.readTicket("SOURCE_GET"),"GET",f.source.locator);
+  proof.startProcessingRead(observation);proof.processingReadResponse(observation,body);proof.validateProcessingRead(observation,f.source);body.resume();await new Promise<void>(resolve=>body.once("end",resolve));
+  await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow();expect(f.job.prepare).not.toHaveBeenCalled();
+  const quiet=f.scope.seal(async()=>{});body.destroy();await quiet;f.scope.release();
+});
 it("retains a late moderation callback after native success and cancellation until actual settlement",async()=>{
   const f=fixture();await source(f);await f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"});
   let release!:()=>void;const pending=new Promise<"ALLOW">(resolve=>{release=()=>resolve("ALLOW");});const moderation=f.scope.observeModeration(()=>pending);

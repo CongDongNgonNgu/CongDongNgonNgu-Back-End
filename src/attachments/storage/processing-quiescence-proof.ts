@@ -142,6 +142,8 @@ interface Entry {
   response: boolean;
   bodySeen: boolean;
   bodyClosed: boolean;
+  bodyEnded?: boolean;
+  bodyFailed?: boolean;
   successful: boolean;
   expected: Readonly<AttachmentStoredObject>;
 }
@@ -635,6 +637,7 @@ function createScope(
                 !get.successful ||
                 !get.bodySeen ||
                 !get.bodyClosed ||
+                (profile === "VIDEO" && (!get.bodyEnded || get.bodyFailed)) ||
                 !Buffer.isBuffer(bytes) ||
                 bytes.length !== f.source.sizeBytes ||
                 createHash("sha256").update(bytes).digest("hex") !==
@@ -875,6 +878,14 @@ export function processingReadResponse(
     e.bodySeen = true;
     e.bodyClosed = false;
     if (body instanceof Readable) {
+      if (e.scope.profile === "VIDEO" && e.slot === "SOURCE_GET") {
+        const ended = () => { e.bodyEnded = true; changed(e.scope); };
+        const failed = () => { e.bodyFailed = true; changed(e.scope); };
+        // Registered on the exact original response before consumer iteration.
+        // Existing getter state or destroy/close does not supply a past EOF.
+        body.once("end", ended); body.once("error", failed);
+        body.once("close", () => { body.removeListener("end", ended); body.removeListener("error", failed); });
+      }
       if (body.closed) e.bodyClosed = true;
       else
         body.once("close", () => {
