@@ -40,6 +40,7 @@ function syntheticObserver() {
     retire: () => { foreground.reject(Error("PROCESSING_CANCELLED")); if (!started) close("NO_BROKER_DISPATCH"); },
     observeOriginal: () => original.promise,
     inspectClosure: (value: object, receipt: object) => { if (value !== invocation || !receipts.has(receipt)) throw Error("FOREIGN"); return receipts.get(receipt); },
+    resourceObservation:():Readonly<{selfPeakBytes:number;rootPeakBytes:number}>=>Object.freeze({selfPeakBytes:1024,rootPeakBytes:2048}),
     hasUnsettled: () => !closed,
     state: () => closed ? "CLOSED" : "ISSUED",
   };
@@ -111,3 +112,6 @@ it("cancels an unused real original without creating any next invocation", async
   expect(manager.inspectClosure(offer.ticket, receipt)).toBe("NO_BROKER_DISPATCH"); expect(manager.hasUnsettled(offer.ticket)).toBe(false);
   expect(manager.state).toBe("SEALED_CLOSED"); expect(() => manager.offerNextVersion()).toThrow(); expect(input.admitBroker).not.toHaveBeenCalled();
 });
+
+it("consumes only original receipt metrics and refuses the next invocation on observed resource excess",async()=>{const f=syntheticSequence(),offer=f.manager.offerNextVersion();f.ports[0].port.resourceObservation=()=>({selfPeakBytes:201326592,rootPeakBytes:1});await f.manager.request(f.input.channel,offer.request);f.ports[0].succeed();f.ports[0].close();await f.manager.result(offer.ticket);await f.manager.observeOriginal(offer.ticket);expect(()=>f.manager.offerNextVersion()).toThrow();expect(f.ports[1].port.prepare).not.toHaveBeenCalled();expect(f.manager.resourceSnapshot()).toEqual({closedCommands:0,maximumCommandBytes:0});});
+it("records detached original command resources before exposing the next offer",async()=>{const f=syntheticSequence(),offer=f.manager.offerNextVersion();await f.manager.request(f.input.channel,offer.request);f.ports[0].succeed();f.ports[0].close();await f.manager.result(offer.ticket);await f.manager.observeOriginal(offer.ticket);expect(f.manager.resourceSnapshot()).toEqual({closedCommands:1,maximumCommandBytes:3072});expect(Object.isFrozen(f.manager.resourceSnapshot())).toBe(true);f.manager.seal();});

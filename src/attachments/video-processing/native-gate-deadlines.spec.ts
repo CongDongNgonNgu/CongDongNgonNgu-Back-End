@@ -14,7 +14,11 @@ type Scenario =
   | "expired-before-command"
   | "late-validation"
   | "late-close"
-  | "pending-gate";
+  | "pending-gate"
+  | "missing-resources"
+  | "duplicate-resources"
+  | "foreign-resources"
+  | "zero-resources";
 /** Mock callbacks exercise the REAL exported observer APIs; no kernel/OS proof. */
 async function fixture(sourceMode: boolean, scenario: Scenario) {
   jest.useFakeTimers();
@@ -146,6 +150,11 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       ports[6].end();
       if (sourceMode) ports[12].end(started ? "PHASE30_RSS_KIB=2048\n" : "");
       errors.end();
+      if(started && scenario!=="missing-resources"){
+        const resourceFrame={kind,sequence:0,nonce:scenario==="foreign-resources"?"b".repeat(64):"a".repeat(64),status:"RESOURCES",selfPeakBytes:scenario==="zero-resources"?0:1024,rootPeakBytes:2048};
+        status.write(JSON.stringify(resourceFrame)+"\n");
+        if(scenario==="duplicate-resources")status.write(JSON.stringify(resourceFrame)+"\n");
+      }
       status.end(
         JSON.stringify(
           started
@@ -297,8 +306,10 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       await flush();
     }
     await foreground;
+    if(scenario==="duplicate-resources"||scenario==="foreign-resources"){expect(observer.hasUnsettled(h)).toBe(true);return {result,permits,commandCalls:command.mock.calls.length,closure:"UNKNOWN"};}
     const receipt = await observer.observeOriginal(h);
     expect(observer.hasUnsettled(h)).toBe(false);
+    if(scenario!=="missing-resources"&&scenario!=="zero-resources"&&observer.inspectClosure(h,receipt)==="COMMAND_CLOSED"){expect(observer.resourceObservation(h,receipt)).toEqual({selfPeakBytes:1024,rootPeakBytes:2048});expect(()=>observer.resourceObservation(h,{...receipt})).toThrow();}
     return {
       result,
       permits,
@@ -359,3 +370,7 @@ for (const sourceMode of [false, true])
         });
     },
   );
+
+for(const sourceMode of [false,true])for(const scenario of ["missing-resources","duplicate-resources","foreign-resources"] as const)it(`resource frame ${scenario} cannot grant ${sourceMode?"source":"version"} success`,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.closure).toBe(scenario==="missing-resources"?"COMMAND_CLOSED":"UNKNOWN");});
+
+for(const sourceMode of [false,true])it(`actual zero owner RSS cannot grant ${sourceMode?"source":"version"} success but preserves authenticated closure`,async()=>{const r=await fixture(sourceMode,"zero-resources");expect(r.result.ok).toBe(false);expect(r.closure).toBe("COMMAND_CLOSED");});

@@ -1,0 +1,83 @@
+export interface NativeResourceObservation {
+  readonly selfPeakBytes: number;
+  readonly rootPeakBytes: number;
+}
+const maximum = 201326592;
+function unavailable(): never {
+  throw Error("PROCESSING_UNAVAILABLE");
+}
+export function strictNativeResourceObservation(
+  raw: unknown,
+  allowZero = false,
+): Readonly<NativeResourceObservation> {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(raw)) ||
+    Reflect.ownKeys(raw).length !== 2
+  )
+    return unavailable();
+  const out: Record<string, number> = {};
+  for (const key of ["selfPeakBytes", "rootPeakBytes"]) {
+    const d = Object.getOwnPropertyDescriptor(raw, key);
+    if (
+      !d?.enumerable ||
+      !("value" in d) ||
+      !Number.isSafeInteger(d.value) ||
+      d.value < (allowZero ? 0 : 1)
+    )
+      return unavailable();
+    out[key] = d.value;
+  }
+  return Object.freeze(out) as unknown as Readonly<NativeResourceObservation>;
+}
+/** Trusted original-owner data only. Does not attest OS truth, scratch, worker RSS or headroom. */
+export function createSerializedNativeResourceAccount() {
+  const tickets = new WeakSet<object>();
+  let count = 0,
+    peak = 0,
+    failed = false;
+  return Object.freeze({
+    recordClosedCommand(
+      ticket: object,
+      raw: unknown,
+      nativePeakBytes: number | null,
+    ) {
+      if (
+        failed ||
+        !ticket ||
+        typeof ticket !== "object" ||
+        tickets.has(ticket) ||
+        count >= 10
+      )
+        return unavailable();
+      try {
+        const data = strictNativeResourceObservation(raw);
+        if (
+          nativePeakBytes !== null &&
+          (!Number.isSafeInteger(nativePeakBytes) || nativePeakBytes < 1)
+        )
+          return unavailable();
+        const sum =
+          data.selfPeakBytes + data.rootPeakBytes + (nativePeakBytes ?? 0);
+        if (!Number.isSafeInteger(sum)) return unavailable();
+        if (sum > maximum) {
+          failed = true;
+          throw Error("PROCESSING_MEMORY_LIMIT");
+        }
+        tickets.add(ticket);
+        count++;
+        peak = Math.max(peak, sum);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    },
+    snapshot() {
+      return Object.freeze({
+        closedCommands: count,
+        maximumCommandBytes: peak,
+      });
+    },
+  });
+}
