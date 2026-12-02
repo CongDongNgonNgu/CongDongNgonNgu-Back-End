@@ -18,11 +18,11 @@ const roles = Object.freeze([
   ['THUMBNAIL_DECODE','PHASE30_THUMBNAIL_DECODE_BROKER_SHA256','thumbnailDecodeBrokerSha256'],
 ]);
 const members = Object.freeze([
- 'video-processing/whole-video-job.js','video-processing/whole-video-worker.js','video-processing/whole-video-worker-session.js','video-processing/whole-video-worker-protocol.js','video-processing/controlled-video-worker-custody.js',
+ 'video-processing/controlled-video-processor.js','video-processing/whole-video-job.js','video-processing/whole-video-worker.js','video-processing/whole-video-worker-session.js','video-processing/whole-video-worker-protocol.js','video-processing/controlled-video-worker-custody.js',
  'video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
  'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
 ]);
-const modes = Object.freeze(['whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown']);
+const modes = Object.freeze(['adapter-sei','adapter-audio','adapter-denied-native','adapter-abort','adapter-source-mutation','adapter-native-unknown','adapter-worker-memory','adapter-worker-proc-failure','adapter-source-inode','whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
 async function init(args) {
   let finished=false;
   const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(timer);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
@@ -33,32 +33,55 @@ async function init(args) {
     if(fs.realpathSync(root)!==root||path.dirname(root)!==fs.realpathSync(os.tmpdir())||!path.basename(root).startsWith('phase30-whole-video-'))throw Error('OWN_ROOT');
     const wire=fs.readFileSync(path.join(root,'fixture.json'));if(sha(wire)!==pin)throw Error('FIXTURE_PIN');const fixture=JSON.parse(wire);
     for(const [file,hash]of Object.entries(fixture.members)){const p=path.join(root,file);if(fs.realpathSync(p)!==p||sha(fs.readFileSync(p))!==hash||(fs.statSync(p).mode&0o222))throw Error('COMPILED_PIN');}
+    // Each namespace case owns a distinct scratch root. An earlier UNKNOWN
+    // deliberately retains its own directory and must not contaminate later cases.
+    const scratchRoot=fs.mkdtempSync(path.join(root,'owned-job-'+mode+'-'));
+    fs.chmodSync(scratchRoot,0o700);
+    if(fs.realpathSync(scratchRoot)!==scratchRoot||path.dirname(scratchRoot)!==root)throw Error('OWNED_CASE_ROOT');
+    const adapterMode=mode.startsWith('adapter-'),caseMode=adapterMode?mode.replace('adapter-','whole-'):mode;
+    if(caseMode==='whole-source-inode'){
+      const promises=require('node:fs/promises'),originalOpen=promises.open;
+      promises.open=async(file,flags,...rest)=>{
+        if(typeof file==='string'&&path.basename(file)==='source.mp4'&&path.dirname(path.dirname(file))===scratchRoot&&flags===(fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)){
+          fs.renameSync(file,file+'.original');fs.writeFileSync(file,fs.readFileSync(file+'.original'),{flag:'wx',mode:0o400});
+        }
+        return originalOpen(file,flags,...rest);
+      };
+    }
     const graph=path.join(root,'compiled'),{createWholeVideoJob}=require(path.join(graph,'video-processing/whole-video-job.js'));
     const {WHOLE_VIDEO_WORKER_GRAPH}=require(path.join(graph,'video-processing/controlled-video-worker-custody.js'));
     const controller=new AbortController(),calls=[],deadline=performance.now()+15000;
-    const input=fs.readFileSync(path.join(root,mode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
-    const manager=createWholeVideoJob({worker:{workerRoot:graph,brokerDirectory:path.join(root,'brokers'),temporaryRoot:root,
-      nodeSha256:fixture.nodeSha256,workerSha256:fixture.members['compiled/video-processing/whole-video-worker.js'],brokerSha256:fixture.workerPin,
+    const input=fs.readFileSync(path.join(root,caseMode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
+    const workerFault=Object.hasOwn(fixture.workerFaults,caseMode);
+    const startup={worker:{workerRoot:graph,brokerDirectory:path.join(root,workerFault?caseMode:'brokers'),temporaryRoot:scratchRoot,
+      nodeSha256:fixture.nodeSha256,workerSha256:fixture.members['compiled/video-processing/whole-video-worker.js'],brokerSha256:workerFault?fixture.workerFaults[caseMode]:fixture.workerPin,
       graphSha256:Object.fromEntries(WHOLE_VIDEO_WORKER_GRAPH.map(file=>[file,fixture.members['compiled/'+file]]))},
-      native:{processorsDirectory:fixture.processors,brokerDirectory:path.join(root,mode==='whole-native-unknown'?'unknown-brokers':'brokers'),...fixture.nativePins,
-        ...(mode==='whole-native-unknown'?{sourceDecodeBrokerSha256:fixture.unknownPin}:{})}});
+      native:{processorsDirectory:fixture.processors,brokerDirectory:path.join(root,caseMode==='whole-native-unknown'?'unknown-brokers':'brokers'),...fixture.nativePins,
+        ...(caseMode==='whole-native-unknown'?{sourceDecodeBrokerSha256:fixture.unknownPin}:{})}};
+    const owner={},processor=adapterMode?new(require(path.join(graph,'video-processing/controlled-video-processor.js')).ControlledVideoProcessor)(startup):undefined;
+    const manager=adapterMode?{prepare:(bytes,options)=>processor.prepareObserved(bytes,{filename:'source.mp4',mime:'video/mp4'},options),run:processor.runObserved.bind(processor),observeOriginal:processor.observeOriginal.bind(processor),inspectClosure:(handle,receipt)=>{if(processor.inspectClosure(handle,receipt)!=='OWNED_VIDEO_CLOSED')throw Error('ADAPTER_CLOSURE');return 'OWNED_JOB_CLOSED';},hasUnsettled:handle=>!processor.verifyObserved(handle,owner,'RETIREMENT')}:createWholeVideoJob(startup);
     const gate=async phase=>{calls.push(phase);return deadline;};
-    const h=manager.prepare(input,{owner:{},signal:controller.signal,deadline,admitWorkerBroker:()=>gate('WORKER_BROKER'),admitWorker:()=>gate('WORKER'),
+    const h=manager.prepare(input,{owner,signal:controller.signal,deadline,admitWorkerBroker:()=>gate('WORKER_BROKER'),admitWorker:()=>gate('WORKER'),
       admitNativeBroker:async(ticket,request,limit)=>{calls.push('BROKER_'+request.sequence);return limit;},
-      admitNativeCommand:async(ticket,request,limit)=>{calls.push('COMMAND_'+request.sequence);if(mode==='whole-denied-native'&&request.sequence===8)throw Error('DENIED');if(mode==='whole-abort'&&request.sequence===4)controller.abort();return limit;}});
-    if(mode==='whole-source-mutation')input.fill(0);
+      admitNativeCommand:async(ticket,request,limit)=>{calls.push('COMMAND_'+request.sequence);if(caseMode==='whole-denied-native'&&request.sequence===8)throw Error('DENIED');if(caseMode==='whole-abort'&&request.sequence===4)controller.abort();return limit;}});
+    if(caseMode==='whole-source-mutation')input.fill(0);
     const result=await manager.run(h).then(value=>({ok:true,value}),error=>({ok:false,error:error.message}));
-    if(mode==='whole-native-unknown'){
+    if(caseMode==='whole-native-unknown'){
       await new Promise(resolve=>setTimeout(resolve,40));
-      if(result.ok||!manager.hasUnsettled(h)||!fs.readdirSync(root).some(name=>name.startsWith('phase30-worker-')))throw Error('UNKNOWN_RELEASED');
+      if(result.ok||!manager.hasUnsettled(h)||!fs.readdirSync(scratchRoot).some(name=>name.startsWith('phase30-worker-')))throw Error('UNKNOWN_RELEASED');
       let busy=false;try{manager.prepare(input,{owner:{},signal:new AbortController().signal,deadline,admitWorkerBroker:()=>gate('REPLAY'),admitWorker:()=>gate('REPLAY'),admitNativeBroker:async()=>deadline,admitNativeCommand:async()=>deadline});}catch{busy=true;}
       if(!busy)throw Error('UNKNOWN_BUSY_RELEASED');
       return finish(true,{mode,ok:false,retained:true,calls,namespaceTeardown:true,resourceAcceptance:'PENDING'});
     }
     const receipt=await manager.observeOriginal(h);
     if(manager.inspectClosure(h,receipt)!=='OWNED_JOB_CLOSED'||manager.hasUnsettled(h))throw Error('ORIGINAL_JOB');
-    if(result.ok){const r=result.value;if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='PENDING'||calls.length!==22)throw Error('RESULT_IDENTITY');}
-    const scratch=fs.readdirSync(root).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
+    if(result.ok){const r=result.value;
+      if(adapterMode){if(!processor.verifyObserved(h,owner,'SUCCESS',r)||processor.verifyObserved({...h},owner,'SUCCESS',r)||processor.verifyObserved(h,{},'SUCCESS',r)||processor.verifyObserved(h,owner,'SUCCESS',{...r})||r.nativeRssObserved!==true||!(r.peakRssBytes>0&&r.peakRssBytes<=201326592)||calls.length!==22)throw Error('ADAPTER_RESULT_IDENTITY');let copied=false;try{processor.inspectClosure(h,{...receipt});}catch{copied=true;}if(!copied)throw Error('ADAPTER_COPIED_CLOSURE');r.thumbnail.fill(0);if(processor.verifyObserved(h,owner,'SUCCESS',r)||!processor.verifyObserved(h,owner,'RETIREMENT'))throw Error('ADAPTER_MUTATED_RESULT');}
+      else{const proof=manager.inspectResult(h,receipt,r);if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='OBSERVED_LIMITS_VERIFIED'||!(r.observedPeakRssBytes>0&&r.observedPeakRssBytes<=201326592)||!(proof.scratchReservationBytes>0&&proof.scratchReservationBytes<=67108864)||calls.length!==22)throw Error('RESULT_IDENTITY');}
+    }
+    if(workerFault&&calls.some(call=>call.startsWith('BROKER_')))throw Error('DISPATCH_AFTER_WORKER_RESOURCE_FAILURE');
+    if(caseMode==='whole-source-inode'&&calls.length)throw Error('DISPATCH_AFTER_SOURCE_REPLACEMENT');
+    const scratch=fs.readdirSync(scratchRoot).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
     finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING'});
   }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
 }
@@ -82,19 +105,26 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
     fs.unlinkSync(path.join(root,'unknown-brokers/native-source-decode-broker'));
     const unknownBytes=fs.readFileSync(unknownPath);put('unknown-brokers/native-source-decode-broker',unknownBytes,0o555);fs.unlinkSync(unknownPath);
     put('brokers/phase30-worker-custodian',fs.readFileSync(worker.binaryPath),0o555);
+    const workerFaults={};
+    for(const[mode,macro]of [['whole-worker-memory','WORKER_RESOURCE_TEST_EXCESS'],['whole-worker-proc-failure','WORKER_RESOURCE_TEST_PROC_FAILURE']]){
+      const binary=path.join(root,'worker-fault-temp');
+      const result=spawnSync('/usr/bin/cc',['-std=c11','-D_FORTIFY_SOURCE=2','-O2','-Wall','-Wextra','-Werror','-Wpedantic','-D'+macro,path.join(__dirname,'worker-custodian.c'),'-o',binary],{env,shell:false,encoding:'utf8',timeout:10000,maxBuffer:16384,killSignal:'SIGKILL'});
+      assert.equal(result.error,undefined);assert.equal(result.status,0,result.stderr);
+      const bytes=fs.readFileSync(binary);put(mode+'/phase30-worker-custodian',bytes,0o555);workerFaults[mode]=sha(bytes);fs.unlinkSync(binary);
+    }
     const sei=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../../src/attachments/video-processing/fixtures/sei-fixture.json'))),audio=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../../src/attachments/video-processing/fixtures/aac-dispatch-fixtures.json')));
     const seiBytes=Buffer.from(sei.base64,'base64'),audioBytes=Buffer.from(audio.cases.lc_positive.base64,'base64');
     assert.equal(sha(seiBytes),sei.sha256);assert.equal(sha(audioBytes),'90c1e51c956e7c943a0e184523627ad17d139648482ec6b758f47da114de6d43');
     put('sei.mp4',seiBytes);put('audio.mp4',audioBytes);
-    const wire=Buffer.from(JSON.stringify({processors,nativePins,unknownPin:sha(unknownBytes),workerPin:process.env.PHASE30_WORKER_BROKER_SHA256,nodeSha256:sha(fs.readFileSync(process.execPath)),members:sri}));
+    const wire=Buffer.from(JSON.stringify({processors,nativePins,workerFaults,unknownPin:sha(unknownBytes),workerPin:process.env.PHASE30_WORKER_BROKER_SHA256,nodeSha256:sha(fs.readFileSync(process.execPath)),members:sri}));
     fs.writeFileSync(path.join(root,'fixture.json'),wire,{flag:'wx',mode:0o444});fixturePin=sha(wire);
   });
   for(const mode of modes)test('actual connected original whole video '+mode,()=>{
     const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,path.join(root,'harness.cjs'),'--namespace-init',root,hostNs,mode,fixturePin],{env,shell:false,encoding:'utf8',timeout:19000,maxBuffer:32768,killSignal:'SIGKILL'});
     if(r.error||r.status!==0||r.signal||r.stderr)failed=true;
     assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.equal(r.stdout.trim().split('\n').length,1);
-    const result=JSON.parse(r.stdout);assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown'].includes(mode));
-    if(mode==='whole-native-unknown'){assert.equal(result.retained,true);assert.equal(result.namespaceTeardown,true);}else assert.equal(result.closed,true);
+    const result=JSON.parse(r.stdout),caseMode=mode.startsWith('adapter-')?mode.replace('adapter-','whole-'):mode;assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(caseMode));
+    if(caseMode==='whole-native-unknown'){assert.equal(result.retained,true);assert.equal(result.namespaceTeardown,true);}else assert.equal(result.closed,true);
   });
   after(()=>{if(!root||failed)return;assert.equal(fs.realpathSync(root),root);assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));assert.ok(path.basename(root).startsWith('phase30-whole-video-'));fs.rmSync(root,{recursive:true});});
 }

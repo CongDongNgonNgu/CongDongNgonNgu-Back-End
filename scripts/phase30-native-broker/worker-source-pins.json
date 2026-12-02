@@ -1,8 +1,8 @@
 [
   {
     "file": "worker-custodian.c",
-    "bytes": 9211,
-    "sha256": "0de7ce73e7f380183950204f9f4eb44db79454b77bd6aa23ff5145585acf8575"
+    "bytes": 9385,
+    "sha256": "b4a7192dfc8220c17266b567e5828b51531fb819e4b5999cf718333495ebb188"
   },
   {
     "file": "owned-child-core.h",
@@ -13,5 +13,10 @@
     "file": "resource-observation.h",
     "bytes": 628,
     "sha256": "2a55d32c6ad8288b15aba0043602a9578976a5ea5a8d488db4bda54d118a6bda"
+  },
+  {
+    "file": "worker-resource-observation.h",
+    "bytes": 5896,
+    "sha256": "aaf9285e7aba6dc540f8f1a8ed0f78a95dd9df5f9db6c5c5c60f7d990f01a18b"
   }
 ]

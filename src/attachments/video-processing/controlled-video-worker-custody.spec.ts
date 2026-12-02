@@ -34,6 +34,13 @@ it("exports a closed original worker custody primitive", () =>
   expect(typeof (boundary as any).createControlledVideoWorkerCustody).toBe(
     "function",
   ));
+it("exposes resource observations only through original owner/capability and receipt accessors", () => {
+  const manager = create(config());
+  expect(typeof manager.resourceSnapshot).toBe("function");
+  expect(typeof manager.resourceObservation).toBe("function");
+  expect(() => manager.resourceSnapshot({})).toThrow();
+  expect(() => manager.resourceObservation({}, {})).toThrow();
+});
 it("retires an unrun original prepared worker without I/O or invoking gates", async () => {
   const manager = create(config()),
     o = opts(),
@@ -138,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -162,7 +169,10 @@ async function completedMockWorker(
   c.nodeSha256 = digest(nodeBytes);
   c.workerSha256 = digest(entryBytes);
   c.brokerSha256 = digest(brokerBytes);
-  const whole = stage === "whole-retention";
+  const readiness = stage.startsWith("resource-");
+  const whole = stage === "whole-retention" || readiness;
+  const controller = new AbortController();
+  let releaseResource!: () => void, closeOriginal!: () => void;
   c.graphSha256 = Object.fromEntries((whole ? boundary.WHOLE_VIDEO_WORKER_GRAPH : names).map((n) => [n, digest(graphBytes)]));
   const descriptors = Object.fromEntries(
     ["platform", "getuid", "getgid"].map((k) => [
@@ -173,6 +183,7 @@ async function completedMockWorker(
   let clock = 100,
     fd = 100,
     spawned = 0;
+  let sourceWritten = false, sourceReadOnly = false;
   Object.defineProperty(process, "platform", {
     value: "linux",
     configurable: true,
@@ -188,10 +199,17 @@ async function completedMockWorker(
   const now = jest.spyOn(performance, "now").mockImplementation(() => clock);
   const spies: jest.SpyInstance[] = [now];
   try {
+    if (stage === "resource-abort-independent") {
+      // Foreground abort must settle its own resource wait independently of
+      // the session's transport-retirement callback (whose I/O remains owned).
+      const { WholeVideoWorkerSession } = require("./whole-video-worker-session");
+      spies.push(jest.spyOn(WholeVideoWorkerSession.prototype, "fail").mockImplementation(() => {}));
+    }
     spies.push(
       jest.spyOn(promises, "open").mockImplementation(async (file: any) => {
+        const sourceFile = file === path.join(c.temporaryRoot, "phase30-worker-original", "source.mp4");
         const data =
-          file === process.execPath
+          sourceFile ? input : file === process.execPath
             ? nodeBytes
             : file === path.join(c.brokerDirectory, "phase30-worker-custodian")
               ? brokerBytes
@@ -204,7 +222,10 @@ async function completedMockWorker(
                 : graphBytes;
         return {
           fd: fd++,
-          stat: async () => ({
+          stat: async (options?: { bigint?: boolean }) => options?.bigint ? ({
+            size: BigInt(sourceFile && sourceWritten ? input.length : 0), dev: 1n, ino: stage === "source-alias" && sourceReadOnly ? 78n : 77n, nlink: 1n,
+            mode: sourceReadOnly ? 0o400n : 0o600n, isFile: () => true,
+          }) : ({
             size: data.length,
             mode: 0o100555,
             isFile: () => true,
@@ -223,7 +244,8 @@ async function completedMockWorker(
             ),
           }),
           close: async () => {},
-          writeFile: async () => {},
+          writeFile: async () => { if (sourceFile) sourceWritten = true; },
+          chmod: async () => { if (sourceFile) sourceReadOnly = true; },
           sync: async () => {},
         };
       }),
@@ -265,18 +287,31 @@ async function completedMockWorker(
     spies.push(
       jest.spyOn(processes, "spawn").mockImplementation(() => {
         spawned++;
+        let sourceHeader: any, permitted = false, acknowledged = false;
         const child = new EventEmitter(),
           status = new PassThrough(),
           stderr = new PassThrough(),
           output = new PassThrough(),
           errors = new PassThrough(),
           thumbnail = new PassThrough(),
-          requests = new Writable({ write(_chunk: any, _encoding: any, done: any) { done(); } });
+          requests = new Writable({ write(chunk: any, _encoding: any, done: any) {
+            done();
+            if (readiness) { sourceHeader = JSON.parse(chunk.toString()); acknowledge(); }
+          } });
+        function acknowledge() {
+          if (!sourceHeader || !permitted || acknowledged) return; acknowledged = true;
+          output.write(JSON.stringify({ ...sourceHeader, metadata: structure }) + "\n");
+        }
         const control = new Writable({
           write(chunk: any, _encoding: any, done: any) {
             done();
             if (chunk.toString().startsWith("PERMIT"))
               Promise.resolve().then(() => {
+                if (readiness) { permitted = true; acknowledge(); return; }
+                if (stage === "batched-resources") {
+                  const batch = Buffer.from(Array.from({length:20},(_,i)=>JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:(100+i)*1024,rootPeakBytes:(1024+i)*1024})+"\n").join(""));
+                  expect(batch.length).toBeGreaterThan(2048); status.write(batch);
+                }
                 output.end(
                   JSON.stringify({
                     state: "SOURCE_VALIDATED_PENDING_NATIVE",
@@ -289,6 +324,7 @@ async function completedMockWorker(
                 errors.end();
                 thumbnail.end();
                 stderr.end();
+                status.write(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"RESOURCES",selfPeakBytes:stage==="zero-resources"?0:1048576,rootPeakBytes:stage==="zero-resources"?0:32*1048576})+"\n");
                 status.end(
                   JSON.stringify({
                     kind: "NODE_WORKER",
@@ -305,6 +341,13 @@ async function completedMockWorker(
               });
           },
         });
+        releaseResource = () => status.write(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:1048576,rootPeakBytes:32*1048576})+"\n");
+        closeOriginal = () => {
+          output.end(); errors.end(); thumbnail.end(); stderr.end(); requests.destroy();
+          status.end(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"RESOURCES",selfPeakBytes:1048576,rootPeakBytes:32*1048576})+"\n"+
+            JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_CLOSED",ok:false,code:2,signal:0})+"\n");
+          control.destroy(); child.emit("close",0,null);
+        };
         Object.assign(child, {
           stdin: control,
           stdout: status,
@@ -332,24 +375,51 @@ async function completedMockWorker(
     const manager = whole ? boundary.createWholeVideoWorkerCustody(c) : create(c),
       h = manager.prepare(input, {
         ...opts(),
+        signal: controller.signal,
         deadline: 10000,
         admitBroker: async () => (stage === "broker-cleanup" ? 200 : 1000),
         admitWorker: async () => (stage === "on-time" ? 900 : 200),
       });
-    const result = await manager.run(h).then(
+    const foreground = manager.run(h).then(
       (value: any) => ({ ok: true, value }),
       () => ({ ok: false }),
     );
+    if (readiness) {
+      const source = manager.sourceValidated(h); let sourceSettled = false, foregroundSettled = false, assertionError: unknown;
+      void source.then(() => { sourceSettled = true; }, () => { sourceSettled = true; });
+      void foreground.then(() => { foregroundSettled = true; });
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(sourceSettled).toBe(false); expect(foregroundSettled).toBe(false);
+        if (stage.startsWith("resource-abort")) {
+          controller.abort(); await foreground;
+          await new Promise<void>(resolve => setImmediate(resolve)); expect(sourceSettled).toBe(true);
+          await expect(source).rejects.toThrow();
+          expect(manager.hasUnsettled(h)).toBe(true); expect(promises.rm).not.toHaveBeenCalled();
+        } else {
+          releaseResource(); const record = await source; expect(record.sha256).toBe(digest(input));
+          expect(foregroundSettled).toBe(false);
+        }
+      } catch (error) { assertionError = error; }
+      manager.retire(h); manager.releaseCleanup(h); closeOriginal();
+      await foreground; await manager.observeOriginal(h);
+      if (assertionError) throw assertionError;
+    }
+    const result = await foreground;
     if (whole) {
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(manager.hasUnsettled(h)).toBe(true);
-      expect(promises.rm).not.toHaveBeenCalled();
+      if (!readiness) { expect(manager.hasUnsettled(h)).toBe(true); expect(promises.rm).not.toHaveBeenCalled(); }
       manager.releaseCleanup(h);
     }
     const receipt = await manager.observeOriginal(h);
-    expect(manager.inspectClosure(h, receipt)).toBe("OWNED_WORKER_REAPED");
+    expect(manager.inspectClosure(h, receipt)).toBe(stage === "source-alias" ? "NO_BROKER_DISPATCH" : "OWNED_WORKER_REAPED");
     expect(manager.hasUnsettled(h)).toBe(false);
-    expect(spawned).toBe(1);
+    if (stage === "source-alias") expect(() => manager.scratchSnapshot(h)).toThrow();
+    else expect(manager.scratchSnapshot(h)).toEqual({ sourceBytes: input.length, uniqueFiles: 1 });
+    if (stage === "zero-resources" || stage === "source-alias") expect(() => manager.resourceObservation(h, receipt)).toThrow();
+    else expect(manager.resourceObservation(h, receipt)).toEqual({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 });
+    expect(() => manager.resourceObservation(h, { ...receipt })).toThrow();
+    expect(spawned).toBe(stage === "source-alias" ? 0 : 1);
     return result;
   } finally {
     for (const spy of spies.reverse()) spy.mockRestore();
@@ -364,6 +434,18 @@ it("accepts an on-time original completed worker with the same mock lifecycle", 
 });
 it("retains whole-job scratch and original receipt after worker protocol failure until native owners release cleanup", async () => {
   expect((await completedMockWorker("whole-retention")).ok).toBe(false);
+});
+it("retires genuine worker closure with zero unavailable resource facts without approving processing or resource authority", async () => {
+  expect((await completedMockWorker("zero-resources")).ok).toBe(false);
+});
+it("accepts a valid >2048byte batch of bounded monotone original resource samples before genuine final closure", async () => {
+  expect((await completedMockWorker("batched-resources")).ok).toBe(true);
+});
+it("rejects a changed source reader inode before any broker dispatch instead of double-counting or trusting an alias", async () => {
+  expect((await completedMockWorker("source-alias")).ok).toBe(false);
+});
+it.each(["resource-ready", "resource-abort", "resource-abort-independent"] as const)("joins SOURCE acknowledgment with the original delayed authenticated resource channel: %s", async stage => {
+  expect((await completedMockWorker(stage)).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",
