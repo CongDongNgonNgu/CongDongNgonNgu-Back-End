@@ -260,16 +260,18 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
         } else observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: probe && Object.freeze(probe) });
       } catch { /* Native failure still permits only genuine original retirement. */ }
     }
-    // Original foreground freshness must survive all synchronous output validation too.
-    if (observed && (f.sealed || f.signal.aborted || performance.now() >= f.deadline || f.nativeLimit === undefined || performance.now() >= f.nativeLimit)) observed = undefined;
+    // Synchronous validation/copies and original async output closure must all
+    // finish within the original overall AND native-gate command lifetime.
+    const completedAt = performance.now();
+    const expired = completedAt >= f.deadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
     if (!known(f, terminal.kind)) return;
-    if (observed && !f.rejected) {
+    if (observed && !f.rejected && !f.sealed && !f.signal.aborted && !expired) {
       if (normalizing && normalizedRecord) normalizedResults.set(observed, normalizedRecord);
       if (kind === "OUTPUT_PROBE" && parentArtifact) parentArtifact.outputProbeSucceeded = true;
       if (kind === "OUTPUT_DECODE" && parentArtifact) parentArtifact.outputDecodeSucceeded = true;
       f.result.resolve(observed);
     }
-    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : expired ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
   async function commandGate(f: Facts) {
     if (!f.challenge || !f.auditEnd || !f.timeAuditEnd || !f.sourceAuditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;

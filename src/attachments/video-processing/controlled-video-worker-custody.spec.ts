@@ -135,3 +135,226 @@ it("closes a prepared never-dispatched original when cancelled before run withou
   const next = manager.prepare(bytes(), opts());
   manager.retire(next);
 });
+
+/** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
+async function completedMockWorker(
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup",
+) {
+  const promises = require("node:fs/promises"),
+    processes = require("node:child_process"),
+    mp4 = require("../video/mp4");
+  const { PassThrough, Writable } = require("node:stream"),
+    { EventEmitter } = require("node:events");
+  const { createHash } = require("node:crypto"),
+    path = require("node:path");
+  const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+  const input = bytes(),
+    structure = mp4.validateMp4Structure(input, {
+      filename: "source.mp4",
+      mime: "video/mp4",
+    });
+  const originalValidate = mp4.validateMp4Structure;
+  const nodeBytes = Buffer.from("node-original"),
+    entryBytes = Buffer.from("entry-original"),
+    brokerBytes = Buffer.from("broker-original"),
+    graphBytes = Buffer.from("graph-original");
+  const c = config();
+  c.nodeSha256 = digest(nodeBytes);
+  c.workerSha256 = digest(entryBytes);
+  c.brokerSha256 = digest(brokerBytes);
+  c.graphSha256 = Object.fromEntries(names.map((n) => [n, digest(graphBytes)]));
+  const descriptors = Object.fromEntries(
+    ["platform", "getuid", "getgid"].map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(process, k),
+    ]),
+  );
+  let clock = 100,
+    fd = 100,
+    spawned = 0;
+  Object.defineProperty(process, "platform", {
+    value: "linux",
+    configurable: true,
+  });
+  Object.defineProperty(process, "getuid", {
+    value: () => 0,
+    configurable: true,
+  });
+  Object.defineProperty(process, "getgid", {
+    value: () => 0,
+    configurable: true,
+  });
+  const now = jest.spyOn(performance, "now").mockImplementation(() => clock);
+  const spies: jest.SpyInstance[] = [now];
+  try {
+    spies.push(
+      jest.spyOn(promises, "open").mockImplementation(async (file: any) => {
+        const data =
+          file === process.execPath
+            ? nodeBytes
+            : file === path.join(c.brokerDirectory, "phase30-worker-custodian")
+              ? brokerBytes
+              : file ===
+                  path.join(
+                    c.workerRoot,
+                    "video-processing/controlled-video-worker.js",
+                  )
+                ? entryBytes
+                : graphBytes;
+        return {
+          fd: fd++,
+          stat: async () => ({
+            size: data.length,
+            mode: 0o100555,
+            isFile: () => true,
+          }),
+          read: async (
+            b: Buffer,
+            offset: number,
+            length: number,
+            position: number,
+          ) => ({
+            bytesRead: data.copy(
+              b,
+              offset,
+              position,
+              Math.min(data.length, position + length),
+            ),
+          }),
+          close: async () => {},
+          writeFile: async () => {},
+          sync: async () => {},
+        };
+      }),
+    );
+    spies.push(
+      jest
+        .spyOn(promises, "realpath")
+        .mockImplementation(async (value: any) => value),
+    );
+    spies.push(
+      jest
+        .spyOn(promises, "lstat")
+        .mockImplementation(async () => ({
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+        })),
+    );
+    spies.push(
+      jest
+        .spyOn(promises, "mkdtemp")
+        .mockImplementation(async () =>
+          path.join(c.temporaryRoot, "phase30-worker-original"),
+        ),
+    );
+    spies.push(
+      jest.spyOn(promises, "rm").mockImplementation(async () => {
+        if (stage === "cleanup" || stage === "broker-cleanup") clock = 300;
+      }),
+    );
+    spies.push(
+      jest
+        .spyOn(mp4, "validateMp4Structure")
+        .mockImplementation((...args: any[]) => {
+          const value = originalValidate(...args);
+          if (stage === "validation") clock = 300;
+          return value;
+        }),
+    );
+    spies.push(
+      jest.spyOn(processes, "spawn").mockImplementation(() => {
+        spawned++;
+        const child = new EventEmitter(),
+          status = new PassThrough(),
+          stderr = new PassThrough(),
+          output = new PassThrough(),
+          errors = new PassThrough();
+        const control = new Writable({
+          write(chunk: any, _encoding: any, done: any) {
+            done();
+            if (chunk.toString().startsWith("PERMIT"))
+              Promise.resolve().then(() => {
+                output.end(
+                  JSON.stringify({
+                    state: "SOURCE_VALIDATED_PENDING_NATIVE",
+                    next: "SOURCE_PROBE",
+                    sourceSha256: digest(input),
+                    sourceBytes: input.length,
+                    structure,
+                  }) + "\n",
+                );
+                errors.end();
+                stderr.end();
+                status.end(
+                  JSON.stringify({
+                    kind: "NODE_WORKER",
+                    sequence: 0,
+                    nonce: "a".repeat(64),
+                    status: "WORKER_CLOSED",
+                    ok: true,
+                    code: 0,
+                    signal: 0,
+                  }) + "\n",
+                );
+                control.destroy();
+                child.emit("close", 0, null);
+              });
+          },
+        });
+        Object.assign(child, {
+          stdin: control,
+          stdout: status,
+          stderr,
+          stdio: [control, status, stderr, null, null, output, errors],
+        });
+        Promise.resolve().then(() =>
+          status.write(
+            JSON.stringify({
+              kind: "NODE_WORKER",
+              sequence: 0,
+              nonce: "a".repeat(64),
+              status: "CHALLENGE",
+              clockUs: 1000000,
+              guardUs: 16000000,
+              uid: 0,
+              gid: 0,
+              parentPid: process.pid,
+            }) + "\n",
+          ),
+        );
+        return child;
+      }),
+    );
+    const manager = create(c),
+      h = manager.prepare(input, {
+        ...opts(),
+        deadline: 10000,
+        admitBroker: async () => (stage === "broker-cleanup" ? 200 : 1000),
+        admitWorker: async () => (stage === "on-time" ? 900 : 200),
+      });
+    const result = await manager.run(h).then(
+      (value: any) => ({ ok: true, value }),
+      () => ({ ok: false }),
+    );
+    const receipt = await manager.observeOriginal(h);
+    expect(manager.inspectClosure(h, receipt)).toBe("OWNED_WORKER_REAPED");
+    expect(manager.hasUnsettled(h)).toBe(false);
+    expect(spawned).toBe(1);
+    return result;
+  } finally {
+    for (const spy of spies.reverse()) spy.mockRestore();
+    for (const [key, value] of Object.entries(descriptors)) {
+      if (value) Object.defineProperty(process, key, value);
+      else delete (process as any)[key];
+    }
+  }
+}
+it("accepts an on-time original completed worker with the same mock lifecycle", async () => {
+  expect((await completedMockWorker("on-time")).ok).toBe(true);
+});
+it.each(["validation", "cleanup", "broker-cleanup"] as const)(
+  "denies late %s after the original shorter admitted deadline while preserving genuine closure",
+  async (stage) => {
+    expect((await completedMockWorker(stage)).ok).toBe(false);
+  },
+);
