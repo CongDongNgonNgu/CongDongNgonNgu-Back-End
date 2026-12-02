@@ -28,7 +28,8 @@ function fixture(mode = "success") {
     });
   let close!: () => void;
   const original = new Promise<any>((resolve) => {
-      close = () => resolve(receipt);
+      close = () =>
+        resolve(mode === "foreign-receipt" ? Object.freeze({}) : receipt);
     }),
     receipt = Object.freeze({}),
     invocation = Object.freeze({});
@@ -257,4 +258,12 @@ it("rejects startup preparation accessors without executing them", () => {
   expect(() => f.prepare()).toThrow();
   expect(calls).toBe(0);
   expect(f.job.prepare).not.toHaveBeenCalled();
+});
+
+it("never accepts a forged original job closure as adapter retirement", async () => {
+  const f = fixture("foreign-receipt"),
+    h = f.prepare();
+  await expect(f.processor.runObserved(h)).rejects.toThrow("FOREIGN_RECEIPT");
+  expect(f.processor.verifyObserved(h, f.owner, "RETIREMENT")).toBe(false);
+  expect(() => f.prepare()).toThrow();
 });
