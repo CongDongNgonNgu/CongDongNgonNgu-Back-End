@@ -81,3 +81,28 @@ it.each(["WORKER_BROKER","WORKER","NATIVE_BROKER","NATIVE_COMMAND"])("denial at 
   await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow("REVOKED");expect(f.scope.hasUnsettled).toBe(true);
   const quiet=f.scope.seal(async()=>{});f.close();await tick();f.scope.retryNativeRetirement();await quiet;f.scope.release();
 });
+it.each(Array.from({length:22},(_,index)=>index))("revocation at original gate %i prevents every later gate without fabricating quiet",async denied=>{
+  let checked=0;const f=fixture("success",async gate=>{if(checked++===denied)throw Error("REVOKED_AT_GATE");return gate.deadline;});await source(f);
+  await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow("REVOKED_AT_GATE");
+  expect(f.gates).toHaveLength(denied+1);expect(f.scope.hasUnsettled).toBe(true);
+  let closed=false;const quiet=f.scope.seal(async()=>{}).then(receipt=>{closed=true;return receipt;});await tick();expect(closed).toBe(false);
+  f.close();await tick();f.scope.retryNativeRetirement();await quiet;f.scope.release();
+});
+it.each(["extended","string","expired"])("rejects a %s admission deadline before allowing the worker to advance",async mode=>{
+  const f=fixture("success",async gate=>mode==="extended"?gate.deadline+1:mode==="expired"?performance.now()-1:(String(gate.deadline) as any));await source(f);
+  await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow();expect(f.gates).toHaveLength(1);
+  const quiet=f.scope.seal(async()=>{});f.close();await tick();f.scope.retryNativeRetirement();await quiet;f.scope.release();
+});
+it("requires actual SOURCE_GET body closure and matching source hash before preparing the original processor",async()=>{
+  const f=fixture();f.scope.activate();await read(f,"SOURCE_PREFLIGHT_HEAD",f.source);
+  const body=new Readable({read(){}}),observation=await proof.admitProcessingRead(f.scope.readTicket("SOURCE_GET"),"GET",f.source.locator);
+  proof.startProcessingRead(observation);proof.processingReadResponse(observation,body);proof.validateProcessingRead(observation,f.source);
+  await expect(f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"})).rejects.toThrow();expect(f.job.prepare).not.toHaveBeenCalled();
+  const quiet=f.scope.seal(async()=>{});body.destroy();await quiet;f.scope.release();
+});
+it("retains a late moderation callback after native success and cancellation until actual settlement",async()=>{
+  const f=fixture();await source(f);await f.scope.runVideo(f.bytes,{filename:"source.mp4",mime:"video/mp4"});
+  let release!:()=>void;const pending=new Promise<"ALLOW">(resolve=>{release=()=>resolve("ALLOW");});const moderation=f.scope.observeModeration(()=>pending);
+  await tick();f.controller.abort();let settled=false;const quiet=f.scope.seal(async()=>{}).then(receipt=>{settled=true;return receipt;});await tick();expect(settled).toBe(false);
+  release();await moderation;const receipt=await quiet;expect(proof.verifyProcessingQuiescence(receipt,f.scope,f.owner,"RETIREMENT")).toBe(true);expect(proof.verifyProcessingQuiescence(receipt,f.scope,f.owner,"SUCCESS")).toBe(false);f.scope.release();
+});

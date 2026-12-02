@@ -932,7 +932,7 @@ class ControlledFinalizationContinuation<
             (media
               ? planned.kind === "thumbnail"
                 ? 262144
-                : 4194304
+                : media.format === "VIDEO" ? 3145728 : 4194304
               : 65536) ||
           supervisionIdentity(handle, claim.manifest.locator) !==
             planned.supervisionId

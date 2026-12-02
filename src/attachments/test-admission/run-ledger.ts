@@ -2,7 +2,8 @@ import {ControlledCompletedUploadReplays} from './controlled-completed-upload-re
 import {ControlledFinalizeStatuses} from './controlled-finalize-status';
 import type {PinnedDeclarations} from './pinned-declarations';
 import type {LoweredRequestPlan} from './request-plan-lowering';
-import {ControlledTextFinalizations,ControlledImageFinalizations} from './controlled-text-finalize';
+import {ControlledTextFinalizations,ControlledImageFinalizations,ControlledVideoFinalizations} from './controlled-text-finalize';
+import type {ControlledVideoProcessor} from '../video-processing/controlled-video-processor';
 import type {ImageProcessor} from '../processing/image-processor';
 import {parseCleanupPreparation,validateCleanupPreparation} from './internal-cleanup-preparation';
 import {ControlledSourceUploads} from './controlled-source-upload';
@@ -114,6 +115,12 @@ export class RunLedger {
   this.statusExecutor={declarations,lowered,executor};return executor;
  }
  private imageFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ImageProcessor;executor:ControlledImageFinalizations};
+ private videoFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ControlledVideoProcessor;executor:ControlledVideoFinalizations};
+ controlledVideoFinalizations(declarations:PinnedDeclarations,lowered:LoweredRequestPlan,processor:ControlledVideoProcessor):ControlledVideoFinalizations{
+  if(this.videoFinalizationExecutor){const c=this.videoFinalizationExecutor;if(c.declarations!==declarations||c.lowered!==lowered||c.processor!==processor)return fail();return c.executor;}
+  const executor=new ControlledVideoFinalizations(this.pool,declarations,lowered,processor,this.controlledSourceUploads(),handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});
+  this.videoFinalizationExecutor={declarations,lowered,processor,executor};return executor;
+ }
  controlledImageFinalizations(declarations:PinnedDeclarations,lowered:LoweredRequestPlan,processor:ImageProcessor):ControlledImageFinalizations{
   if(this.imageFinalizationExecutor){const c=this.imageFinalizationExecutor;if(c.declarations!==declarations||c.lowered!==lowered||c.processor!==processor)return fail();return c.executor;}
   const executor=new ControlledImageFinalizations(this.pool,declarations,lowered,processor,this.controlledSourceUploads(),handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});
