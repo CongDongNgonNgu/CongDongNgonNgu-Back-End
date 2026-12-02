@@ -47,3 +47,16 @@ it("has a genuine no-dispatch receipt on actual unsupported host/missing artifac
   await expect(observer.run(invocation)).rejects.toThrow(); const receipt = await observer.observeOriginal(invocation);
   expect(observer.inspectClosure(invocation, receipt)).toBe("NO_BROKER_DISPATCH"); expect(preparation.admitBroker).not.toHaveBeenCalled(); expect(preparation.admitCommand).not.toHaveBeenCalled();
 });
+
+it.each([Infinity, "999999999999999"])("rejects raw global deadline %s before any command factory", deadline => {
+  const boundary = require("./time-version-admission") as typeof import("./time-version-admission");
+  const versions = require("./native-time-observer") as typeof import("./native-time-observer");
+  const factories = [jest.spyOn(versions, "createNativeTimeObserver"), jest.spyOn(versions, "createFfmpegVersionObserver"), jest.spyOn(versions, "createFfprobeVersionObserver"), jest.spyOn(native, "createSourceProbeObserver"), jest.spyOn(native, "createSourceDecodeObserver")];
+  const original = config(), gate = jest.fn(async () => performance.now() + 100);
+  try {
+    expect(() => boundary.createVideoSourceChecksAdmission({ owner: {}, channel: {}, signal: new AbortController().signal, deadline: deadline as number,
+      configuration: { processorsDirectory: original.processorsDirectory, brokerDirectory: original.brokerDirectory, timeBrokerSha256: original.brokerSha256, ffmpegVersionBrokerSha256: original.brokerSha256, ffprobeVersionBrokerSha256: original.brokerSha256, sourceProbeBrokerSha256: original.brokerSha256, sourceDecodeBrokerSha256: original.brokerSha256, source: original.source, sourceSha256: original.sourceSha256 }, admitBroker: gate, admitCommand: gate })).toThrow("VIDEO_COMMAND_ADMISSION_UNAVAILABLE");
+    for (const factory of factories) expect(factory).not.toHaveBeenCalled();
+    expect(gate).not.toHaveBeenCalled();
+  } finally { for (const factory of factories) factory.mockRestore(); }
+});

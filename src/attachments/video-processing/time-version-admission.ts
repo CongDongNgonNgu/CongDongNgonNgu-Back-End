@@ -66,7 +66,9 @@ export type VideoSourceChecksResult = Readonly<{ version: string }> | Readonly<N
 export function createVideoSourceChecksAdmission(input: VideoSourceChecksOptions) {
   const originalBegan = performance.now();
   const { createSourceProbeObserver, createSourceDecodeObserver } = require("./native-source-observer") as typeof import("./native-source-observer");
-  const own = options(input), config = record(own.configuration, ["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "source", "sourceSha256"]);
+  const own = options(input);
+  if (typeof own.deadline !== "number" || !Number.isFinite(own.deadline) || own.deadline <= originalBegan) return unavailable();
+  const config = record(own.configuration, ["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "source", "sourceSha256"]);
   const version = (hash: unknown) => ({ processorsDirectory: config.processorsDirectory, brokerDirectory: config.brokerDirectory, brokerSha256: hash }) as NativeTimeObserverConfiguration;
   const source = (hash: unknown) => ({ ...version(hash), source: config.source as Buffer, sourceSha256: config.sourceSha256 as string });
   const binding = bindVersions<VideoSourceChecksResult>({ ...own, deadline: Math.min(own.deadline, originalBegan + 15000) }, [
