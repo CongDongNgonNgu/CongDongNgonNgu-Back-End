@@ -109,3 +109,16 @@ Final correction verification: worker package13 + existing broker guards14 =
 27/27 pass195.3585ms; custody17/17 pass10.992s; tsc and actual Nest build PASS;
 both Node syntax checks, workflow YAML parse, canonical C pins and diff checks
 PASS. The corrected runner/sudo split still requires actual full CI evidence.
+
+Shorter admitted-window correction: API regression RED3 fail /18 pass /21
+(6.016s) showed final validation or owned cleanup could overrun an original
+shorter broker/worker admission window yet return success under the overall
+limit. Store only the minimum admitted absolute deadline and recheck it after
+validation and after cleanup/before returning. GREEN21/21 (5.282s), tsc and actual
+Nest build PASS. The four new semantic tests use explicit synthetic original
+I/O/stream callbacks with a positive on-time control; they do not claim kernel
+proof. Late rejection preserves the same genuine original closure classification.
+Ownership-repair CI46788881215 remains IN_PROGRESS at SQL when recorded here;
+its full CI is not inferred green, and the earlier actual Build failures remain
+distinct historical receipts. This source patch grants no full VIDEO/runtime or
+Production acceptance.
