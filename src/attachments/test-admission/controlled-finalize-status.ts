@@ -32,7 +32,7 @@ export interface ControlledFinalizeStatusContext {
   readonly [statusContext]: true;
 }
 interface Entry {
-  readonly format: "TEXT" | "IMAGE";
+  readonly format: "TEXT" | "IMAGE" | "VIDEO";
   readonly operationKey: string;
   readonly policyKey: string;
   readonly policyAttemptKey: string;
@@ -168,7 +168,7 @@ export class ControlledFinalizeStatuses {
   >();
   private readonly formats = new WeakMap<
     ControlledFinalizeStatusContext,
-    "TEXT" | "IMAGE"
+    "TEXT" | "IMAGE" | "VIDEO"
   >();
   private readonly anchor!: Omit<ControlledActiveRun, "mode" | "bootId">;
   private readonly quotas = new AttachmentQuotaLedger();
@@ -207,15 +207,15 @@ export class ControlledFinalizeStatuses {
         if (
           op.principal.kind !== "ACTOR" ||
           (fixture?.initiation.format !== "TEXT" &&
-            fixture?.initiation.format !== "IMAGE") ||
+            fixture?.initiation.format !== "IMAGE" && fixture?.initiation.format !== "VIDEO") ||
           !family ||
           family.instances.length !== op.attemptKeys.length
         )
           return fail();
-        const format = fixture!.initiation.format as "TEXT" | "IMAGE";
+        const format = fixture!.initiation.format as "TEXT" | "IMAGE" | "VIDEO";
         // Lowering proves the complete configured IMAGE graph; STATUS owns none
         // of its producer resources or source-custody facts.
-        if (format === "IMAGE") {
+        if (format !== "TEXT") {
           const producer = family.instances.filter(
             (i) => i.finalizationMode === "PRODUCER",
           );
@@ -228,7 +228,7 @@ export class ControlledFinalizeStatuses {
           const cleanup = p.prepared.internalCleanup ?? [];
           if (
             !operation ||
-            operation.finalizationFormat !== "IMAGE" ||
+            operation.finalizationFormat !== format ||
             operation.finalizationMode !== "PRODUCER" ||
             operation.slotKeys.length !== 8 ||
             cleanup.filter(
@@ -242,7 +242,7 @@ export class ControlledFinalizeStatuses {
               (e) =>
                 "kind" in e &&
                 e.kind === "NORMALIZED" &&
-                e.format === "IMAGE" &&
+                e.format === format &&
                 e.creatorOperationKey === operation.key &&
                 e.attachmentId === op.attachmentId,
             ).length !== 1 ||
@@ -250,7 +250,7 @@ export class ControlledFinalizeStatuses {
               (e) =>
                 "kind" in e &&
                 e.kind === "THUMBNAIL" &&
-                e.format === "IMAGE" &&
+                e.format === format &&
                 e.creatorOperationKey === operation.key &&
                 e.attachmentId === op.attachmentId,
             ).length !== 1
@@ -270,7 +270,7 @@ export class ControlledFinalizeStatuses {
             operation.policyKey !== op.key ||
             operation.finalizationMode !== "STATUS_ONLY" ||
             operation.finalizationFormat !==
-              (format === "IMAGE" ? "IMAGE" : undefined) ||
+              (format !== "TEXT" ? format : undefined) ||
             operation.policyAttemptKey !== instance.policyAttemptKey ||
             operation.attachmentId !== op.attachmentId ||
             operation.slotKeys.length !== 0 ||
@@ -315,7 +315,7 @@ export class ControlledFinalizeStatuses {
   }
   /** Read-only original-context correlation, including consumed originals.
    * Format is never accepted from a request or a copied context. */
-  format(context: ControlledFinalizeStatusContext): "TEXT" | "IMAGE" {
+  format(context: ControlledFinalizeStatusContext): "TEXT" | "IMAGE" | "VIDEO" {
     const format = this.formats.get(context);
     return format ?? fail();
   }
@@ -508,7 +508,7 @@ export class ControlledFinalizeStatuses {
           op.slot_count !== 0 ||
           op.processing_attempts !== 0 ||
           op.finalization_mode !== "STATUS_ONLY" ||
-          op.finalization_format !== (e.format === "IMAGE" ? "IMAGE" : null) ||
+          op.finalization_format !== (e.format !== "TEXT" ? e.format : null) ||
           String(op.ingress_bytes) !== "0" ||
           String(op.egress_bytes) !== "0"
         )

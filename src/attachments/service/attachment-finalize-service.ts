@@ -1,6 +1,6 @@
 import type {ControlledFinalizeStatuses,ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import {SessionFailure} from '../../auth/session/session.service';
-import type {ControlledTextFinalizations,ControlledTextFinalizationContext,TextFinalizationAccess,ControlledImageFinalizations,ControlledImageFinalizationContext,ImageFinalizationAccess} from '../test-admission/controlled-text-finalize';
+import type {ControlledTextFinalizations,ControlledTextFinalizationContext,TextFinalizationAccess,ControlledImageFinalizations,ControlledImageFinalizationContext,ImageFinalizationAccess,ControlledVideoFinalizations,ControlledVideoFinalizationContext,VideoFinalizationAccess} from '../test-admission/controlled-text-finalize';
 import type {ObservedAttachmentStorage} from '../storage/attachment-storage.port';
 import {createPutLocalClosure,originalPutState} from '../storage/put-supervision-proof';
 import type {ProcessingQuiescence} from '../storage/processing-quiescence-proof';
@@ -27,7 +27,7 @@ export interface AttachmentModerationPolicy {
  review(input:{attachmentId:string;format:AttachmentFormat;artifacts:readonly ProcessorArtifact[]},signal?:AbortSignal):Promise<'ALLOW'|'REJECT'|'QUARANTINE'>;
 }
 export const localValidatedMediaPolicy:AttachmentModerationPolicy={review:async()=> 'ALLOW'};
-interface Options {controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+interface Options {controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 interface Request {actorId:string;attachmentId:string;reauthorize:()=>Promise<void>;signal?:AbortSignal;}
 const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b.sizeBytes&&a.sha256===b.sha256&&a.version===b.version&&Object.entries(a.locator).every(([k,v])=>b.locator[k as keyof typeof a.locator]===v);
 /** Shared internal orchestration. All I/O/native work runs outside SQL locks;
@@ -39,9 +39,9 @@ const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b
 export class AttachmentFinalizeService {
  /** Explicit original-observer retry only; no database scan or replacement producer. */
  async retryControlledRetirements():Promise<{remaining:number}>{
-  if(!this.options.controlled&&!this.options.controlledImages)throw new AttachmentInitiationUnavailable();
+  if(!this.options.controlled&&!this.options.controlledImages&&!this.options.controlledVideos)throw new AttachmentInitiationUnavailable();
   let remaining=0;
-  for(const manager of [this.options.controlled,this.options.controlledImages]){
+  for(const manager of [this.options.controlled,this.options.controlledImages,this.options.controlledVideos]){
    if(manager)remaining+=(await manager.retryRetirements()).remaining;
   }
   return {remaining};
@@ -54,9 +54,9 @@ export class AttachmentFinalizeService {
  private readonly controlledReview?:AttachmentModerationPolicy["review"];
  private readonly moderationMs:number;
  constructor(private readonly pool:Pool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={}){
-  if(options.controlledStatuses&&!options.controlled&&!options.controlledImages)throw new AttachmentInitiationUnavailable();
+  if(options.controlledStatuses&&!options.controlled&&!options.controlledImages&&!options.controlledVideos)throw new AttachmentInitiationUnavailable();
   this.moderation=options.moderation??localValidatedMediaPolicy;
-  if(options.controlled||options.controlledImages){const descriptor=Object.getOwnPropertyDescriptor(this.moderation,'review');if(!descriptor||!('value'in descriptor)||typeof descriptor.value!=='function')throw new AttachmentInitiationUnavailable();this.controlledReview=descriptor.value.bind(this.moderation);}
+  if(options.controlled||options.controlledImages||options.controlledVideos){const descriptor=Object.getOwnPropertyDescriptor(this.moderation,'review');if(!descriptor||!('value'in descriptor)||typeof descriptor.value!=='function')throw new AttachmentInitiationUnavailable();this.controlledReview=descriptor.value.bind(this.moderation);}
  this.moderationMs=options.moderationTimeoutMs??L.storageCallMs;
   if(!Number.isInteger(this.moderationMs)||this.moderationMs<1||this.moderationMs>L.storageCallMs)throw new AttachmentInitiationUnavailable();
  }
@@ -77,22 +77,23 @@ export class AttachmentFinalizeService {
   try{return await Promise.race([task,new Promise<never>((_resolve,reject)=>{const stop=()=>{controller.abort();reject(new AttachmentInitiationUnavailable());};cancel=stop;timer=setTimeout(stop,this.moderationMs);signal?.addEventListener('abort',stop,{once:true});if(signal?.aborted)stop();})]);}
   finally{if(timer)clearTimeout(timer);signal?.removeEventListener('abort',cancel);controller.abort();}
  }
- async finalize(request:Request,context?:ControlledTextFinalizationContext|ControlledImageFinalizationContext|ControlledFinalizeStatusContext):Promise<AttachmentDraftStatus>{
-  if(this.options.controlledStatuses?.owns(context)){const format=this.options.controlledStatuses.format(context);if(!this.capabilities.enabled||!this.capabilities[format==='IMAGE'?'image':'text'])throw new AttachmentInitiationUnavailable();return this.options.controlledStatuses.run(context,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,request.signal);}
+ async finalize(request:Request,context?:ControlledTextFinalizationContext|ControlledImageFinalizationContext|ControlledVideoFinalizationContext|ControlledFinalizeStatusContext):Promise<AttachmentDraftStatus>{
+  if(this.options.controlledStatuses?.owns(context)){const format=this.options.controlledStatuses.format(context);if(!this.capabilities.enabled||!this.capabilities[format==='IMAGE'?'image':format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();return this.options.controlledStatuses.run(context,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,request.signal);}
+  if(this.options.controlledVideos?.owns(context))return this.options.controlledVideos.run(context as ControlledVideoFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));
   if(this.options.controlledImages?.owns(context))return this.options.controlledImages.run(context as ControlledImageFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));
   if(this.options.controlled?.owns(context))return this.options.controlled.run(context as ControlledTextFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));
-  if(this.options.controlled||this.options.controlledImages)throw new AttachmentInitiationUnavailable();
+  if(this.options.controlled||this.options.controlledImages||this.options.controlledVideos)throw new AttachmentInitiationUnavailable();
   if(arguments.length>=2)throw new AttachmentInitiationUnavailable();return this.execute(request);
  }
- private async execute(request:Request,controlled?:TextFinalizationAccess|ImageFinalizationAccess):Promise<AttachmentDraftStatus>{
-  const image=controlled&&'format' in controlled&&controlled.format==='IMAGE'?controlled as ImageFinalizationAccess:undefined;
+ private async execute(request:Request,controlled?:TextFinalizationAccess|ImageFinalizationAccess|VideoFinalizationAccess):Promise<AttachmentDraftStatus>{
+  const media=controlled&&'format' in controlled&&(controlled.format==='IMAGE'||controlled.format==='VIDEO')?controlled as ImageFinalizationAccess|VideoFinalizationAccess:undefined;
   const tx=<T>(work:(c:import('pg').PoolClient)=>Promise<T>)=>controlled?controlled.stage(work):transaction(this.pool,work);
   const {actorId:actor,attachmentId:id,signal}=request;await request.reauthorize();this.live(signal);
   if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
   await tx(c=>this.quotas.consumeRead(c,actor));
   const admit=async(c:import('pg').PoolClient)=>{
    const row=await lockAuthorizedDraft(c,actor,id);if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
-   if(controlled&&(row.format!==(image?'IMAGE':'TEXT')||row.state!=='PENDING'))throw new AttachmentFinalizationError();
+   if(controlled&&(row.format!==(media?.format??'TEXT')||row.state!=='PENDING'))throw new AttachmentFinalizationError();
    if(row.state==='READY'||row.state==='REJECTED')return {status:projectDraft(row)};
    if(row.state!=='PENDING')throw new AttachmentFinalizationError();
    const declaration=(await c.query<{declared_mime:string;lease_owner:string|null}>('SELECT declared_mime,lease_owner FROM attachments WHERE id=$1',[id])).rows[0];
@@ -108,8 +109,8 @@ export class AttachmentFinalizeService {
   try{
    const bytes=await this.source(fence.source,signal,controlled),declaration=admitted.declaration!;let completed:Parameters<typeof createProcessorProof>[2];
    if(admitted.format==='TEXT')completed={format:'TEXT'};
-   else if(admitted.format==='IMAGE'){if(image)completed={format:'IMAGE',result:await image.scope.runImage(bytes,declaration)};else{if(!this.options.imageProcessor)throw new ImageProcessingError('PROCESSING_UNAVAILABLE');completed={format:'IMAGE',result:await this.options.imageProcessor.process(bytes,declaration,signal)};}}
-   else{if(!this.options.videoProcessor)throw new VideoProcessingError('PROCESSING_UNAVAILABLE');completed={format:'VIDEO',result:await this.options.videoProcessor.process(bytes,declaration,signal)};}
+   else if(admitted.format==='IMAGE'){if(media?.format==='IMAGE')completed={format:'IMAGE',result:await media.scope.runImage(bytes,declaration)};else{if(!this.options.imageProcessor)throw new ImageProcessingError('PROCESSING_UNAVAILABLE');completed={format:'IMAGE',result:await this.options.imageProcessor.process(bytes,declaration,signal)};}}
+   else{if(media?.format==='VIDEO')completed={format:'VIDEO',result:await media.scope.runVideo(bytes,declaration)};else{if(!this.options.videoProcessor)throw new VideoProcessingError('PROCESSING_UNAVAILABLE');completed={format:'VIDEO',result:await this.options.videoProcessor.process(bytes,declaration,signal)};}}
    const inspected=inspectProcessorResult(bytes,declaration,completed);
    this.live(signal);moderationSettled=false;const decision=await this.review({attachmentId:id,format:admitted.format!,artifacts:inspected.artifacts},signal,()=>{moderationSettled=true;},controlled);
    if(decision!=='ALLOW'&&controlled){rejection=decision==='REJECT'?'MODERATION_REJECTED':'MODERATION_PENDING';throw new AttachmentInitiationUnavailable();}
@@ -123,34 +124,34 @@ export class AttachmentFinalizeService {
    await request.reauthorize();this.live(signal);
    const prepare=async(c:import('pg').PoolClient)=>this.ledger.prepareArtifacts(c,actor,fence,proof,async claim=>{
     const variant=claim.manifest.locator.kind;
-    if(image&&variant!=='normalized'&&variant!=='thumbnail')throw new AttachmentInitiationUnavailable();
-    const supervision=image?image.artifacts[variant as 'normalized'|'thumbnail'].supervisionIdentity:controlled?.supervisionIdentity;
+    if(media&&variant!=='normalized'&&variant!=='thumbnail')throw new AttachmentInitiationUnavailable();
+    const supervision=media?media.artifacts[variant as 'normalized'|'thumbnail'].supervisionIdentity:controlled?.supervisionIdentity;
     const bound=await writes.bind(c,claim,supervision);
     controlled?.registerClaim(bound,writes.originalHandle(bound));
     writesClaims.push(bound);return bound;
-   },...(image?[{
-    format:'IMAGE' as const,attemptId:image.ids.attemptId,
+   },...(media?[{
+    format:media.format,attemptId:media.ids.attemptId,
     artifacts:{
-     normalized:{objectId:image.artifacts.normalized.objectId,claimId:image.artifacts.normalized.claimId},
-     thumbnail:{objectId:image.artifacts.thumbnail.objectId,claimId:image.artifacts.thumbnail.claimId},
+     normalized:{objectId:media.artifacts.normalized.objectId,claimId:media.artifacts.normalized.claimId},
+     thumbnail:{objectId:media.artifacts.thumbnail.objectId,claimId:media.artifacts.thumbnail.claimId},
     },
    }] as const:controlled?[{objectId:controlled.ids.objectId,attemptId:controlled.ids.attemptId,claimId:controlled.ids.claimId}] as const:[]));
    const plan=controlled?await controlled.stage(prepare,()=>writes.markCommitAttempt()):await transaction(this.pool,prepare);
    writes.committed();
    const artifacts=processorProofArtifacts(proof);
    for(const claim of plan.claims){
-    if(controlled){if(image){const variant=claim.manifest.locator.kind;if(variant!=='normalized'&&variant!=='thumbnail')throw new AttachmentInitiationUnavailable();await image.admitPut(variant);}else await controlled.admitPut();}
+    if(controlled){if(media){const variant=claim.manifest.locator.kind;if(variant!=='normalized'&&variant!=='thumbnail')throw new AttachmentInitiationUnavailable();await media.admitPut(variant);}else await controlled.admitPut();}
     this.live(signal);const artifact=artifacts.find(a=>a.variant===claim.manifest.locator.kind);if(!artifact)throw new AttachmentStorageError('INTEGRITY');
     const body=Readable.from([artifact.bytes]);
     let receipt:AttachmentStoredObject;
     try{receipt=await writes.put(claim,{...claim.manifest,body,signal});}finally{const closed=finished(body,{cleanup:true}).catch(()=>undefined);body.destroy();await closed;}
     await tx(c=>this.lifecycle.recordPutResult(c,claim,receipt,controlled?{ensure:async()=>{throw new AttachmentInitiationUnavailable();}}:undefined));
-    if(controlled){const handle=writes.originalHandle(claim),closure=await createPutLocalClosure(claim,handle,async()=>{});if(image&&claim.manifest.locator.kind==='thumbnail')image.scope.bindThumbnail(claim,handle,closure);else controlled.scope.bindNormalized(claim,handle,closure);}
+    if(controlled){const handle=writes.originalHandle(claim),closure=await createPutLocalClosure(claim,handle,async()=>{});if(media&&claim.manifest.locator.kind==='thumbnail')media.scope.bindThumbnail(claim,handle,closure);else controlled.scope.bindNormalized(claim,handle,closure);}
     writes.acknowledged(claim);
    }
    await request.reauthorize();this.live(signal);
    const heads:AttachmentStoredObject[]=[];for(const locator of [fence.source.locator,...plan.claims.map(c=>c.manifest.locator)]){const head=controlled?await (this.storage as ObservedAttachmentStorage).headObserved(locator,controlled.scope.readTicket(locator.kind==='source'?'SOURCE_PUBLICATION_HEAD':locator.kind==='thumbnail'?'THUMBNAIL_PUBLICATION_HEAD':'NORMALIZED_PUBLICATION_HEAD'),signal):await this.storage.head(locator);if(!head)throw new AttachmentStorageError('NOT_FOUND');heads.push(head);}
-   await request.reauthorize();this.live(signal);if(controlled){const quiet=image?await image.scope.sealSuccess(async()=>{}):await controlled.scope.seal(async()=>{});await controlled.publish(quiet,(c,ensureSource)=>this.ledger.publishReady(c,actor,plan,heads,{ensureSource}));}else await transaction(this.pool,c=>this.ledger.publishReady(c,actor,plan,heads));
+   await request.reauthorize();this.live(signal);if(controlled){const quiet=media?await media.scope.sealSuccess(async()=>{}):await controlled.scope.seal(async()=>{});await controlled.publish(quiet,(c,ensureSource)=>this.ledger.publishReady(c,actor,plan,heads,{ensureSource}));}else await transaction(this.pool,c=>this.ledger.publishReady(c,actor,plan,heads));
    if(controlled){await request.reauthorize();this.live(signal);}
    return tx(c=>readDraftStatus(c,actor,id));
   }catch(error){

@@ -5,6 +5,10 @@ import {
   type ImageFinalizationProfile,
   type ResolvedImageFinalizationProfiles,
 } from "./image-finalization-profile";
+import { resolveVideoFinalizationProfiles, type VideoFinalizationProfile, type ResolvedVideoFinalizationProfiles } from "./video-finalization-profile";
+import type { ControlledVideoProcessor } from "../video-processing/controlled-video-processor";
+import type { VideoProcessingObservationScope } from "../storage/processing-quiescence-proof";
+import { createVideoProcessingObservationScope } from "../storage/processing-quiescence-proof";
 import type { PinnedDeclarations } from "./pinned-declarations";
 import type { LoweredRequestPlan } from "./request-plan-lowering";
 import type { ImageProcessor } from "../processing/image-processor";
@@ -63,6 +67,8 @@ declare const imageBrand: unique symbol;
 export interface ControlledImageFinalizationContext {
   readonly [imageBrand]: true;
 }
+declare const videoBrand: unique symbol;
+export interface ControlledVideoFinalizationContext { readonly [videoBrand]: true }
 export interface TextFinalizationAccess {
   readonly ids: Readonly<{
     processingOwner: string;
@@ -124,11 +130,15 @@ export interface ImageFinalizationAccess extends TextFinalizationAccess {
     }>;
   }>;
 }
+export interface VideoFinalizationAccess extends Omit<ImageFinalizationAccess, "format" | "scope"> {
+  readonly format: "VIDEO"; readonly scope: VideoProcessingObservationScope;
+}
+type MediaProfiles = ResolvedImageFinalizationProfiles | ResolvedVideoFinalizationProfiles;
 const fail = (): never => {
   throw new AttachmentInitiationUnavailable();
 };
 interface Facts {
-  image?: ImageFinalizationProfile;
+  media?: ImageFinalizationProfile | VideoFinalizationProfile;
   handle: MatchedBoundOperation;
   active: ControlledActiveRun;
   actorId: string;
@@ -213,7 +223,7 @@ class ControlledFinalizationContinuation<
       handle: MatchedBoundOperation;
       active: ControlledActiveRun;
     },
-    private readonly imageProfiles?: ResolvedImageFinalizationProfiles,
+    private readonly mediaProfiles?: MediaProfiles,
   ) {}
   issue(
     input: BoundOperation,
@@ -237,12 +247,12 @@ class ControlledFinalizationContinuation<
       signal.aborted
     )
       return fail();
-    const image = this.imageProfiles?.entries.find(
+    const media = this.mediaProfiles?.entries.find(
       (e) => e.operationKey === handle.operationKey,
     );
-    if (this.imageProfiles) {
-      if (!image) return fail();
-      const a = this.imageProfiles.anchor;
+    if (this.mediaProfiles) {
+      if (!media) return fail();
+      const a = this.mediaProfiles.anchor;
       const tuple = parseControlTuple({
         runId: active.runId,
         activationId: active.activationId,
@@ -256,14 +266,14 @@ class ControlledFinalizationContinuation<
         expiresAt: active.expiresAt,
       });
       const expected = [
-        ["PROCESSING_OWNER", image.processingOwner],
-        ["DERIVATIVE_ATTEMPT", image.attemptId],
-        ["NORMALIZED_OBJECT", image.normalized.objectId],
-        ["THUMBNAIL_OBJECT", image.thumbnail.objectId],
-        ["PUT_CLAIM", image.normalized.claimId],
-        ["PUT_CLAIM", image.thumbnail.claimId],
-        ["PUT_SUPERVISION", image.normalized.supervisionId],
-        ["PUT_SUPERVISION", image.thumbnail.supervisionId],
+        ["PROCESSING_OWNER", media.processingOwner],
+        ["DERIVATIVE_ATTEMPT", media.attemptId],
+        ["NORMALIZED_OBJECT", media.normalized.objectId],
+        ["THUMBNAIL_OBJECT", media.thumbnail.objectId],
+        ["PUT_CLAIM", media.normalized.claimId],
+        ["PUT_CLAIM", media.thumbnail.claimId],
+        ["PUT_SUPERVISION", media.normalized.supervisionId],
+        ["PUT_SUPERVISION", media.thumbnail.supervisionId],
       ]
         .map(([role, id]) => JSON.stringify([role, id]))
         .sort();
@@ -273,19 +283,19 @@ class ControlledFinalizationContinuation<
           (k) => tuple[k as keyof typeof tuple] !== a[k as keyof typeof a],
         ) ||
         handle.runId !== a.runId ||
-        handle.policyKey !== image.policyKey ||
-        handle.policyAttemptKey !== image.policyAttemptKey ||
-        handle.attachmentId !== image.attachmentId ||
-        !image.requestAttemptKeys.includes(handle.attemptKey) ||
-        handle.candidateKey !== image.candidate.key ||
-        !isDeepStrictEqual(handle.candidate, image.candidate) ||
-        f.actorId !== image.actorId ||
-        f.sessionId !== image.sessionId ||
-        f.initiationFingerprint !== image.initiationFingerprint ||
+        handle.policyKey !== media.policyKey ||
+        handle.policyAttemptKey !== media.policyAttemptKey ||
+        handle.attachmentId !== media.attachmentId ||
+        !media.requestAttemptKeys.includes(handle.attemptKey) ||
+        handle.candidateKey !== media.candidate.key ||
+        !isDeepStrictEqual(handle.candidate, media.candidate) ||
+        f.actorId !== media.actorId ||
+        f.sessionId !== media.sessionId ||
+        f.initiationFingerprint !== media.initiationFingerprint ||
         handle.slots.some(
           (s) =>
-            s.operationKey !== image.operationKey ||
-            s.attachmentId !== image.attachmentId,
+            s.operationKey !== media.operationKey ||
+            s.attachmentId !== media.attachmentId,
         ) ||
         !isDeepStrictEqual(
           handle.slots.map((s) => JSON.stringify([s.role, s.id])).sort(),
@@ -294,19 +304,19 @@ class ControlledFinalizationContinuation<
       )
         return fail();
     }
-    const custody = image
+    const custody = media
       ? this.sourceUploads.reserveFinalization(handle, {
           normalized: {
-            objectId: image.normalized.objectId,
-            attemptId: image.attemptId,
-            claimId: image.normalized.claimId,
-            supervisionId: image.normalized.supervisionId,
+            objectId: media.normalized.objectId,
+            attemptId: media.attemptId,
+            claimId: media.normalized.claimId,
+            supervisionId: media.normalized.supervisionId,
           },
           thumbnail: {
-            objectId: image.thumbnail.objectId,
-            attemptId: image.attemptId,
-            claimId: image.thumbnail.claimId,
-            supervisionId: image.thumbnail.supervisionId,
+            objectId: media.thumbnail.objectId,
+            attemptId: media.attemptId,
+            claimId: media.thumbnail.claimId,
+            supervisionId: media.thumbnail.supervisionId,
           },
         })
       : this.sourceUploads.reserveFinalization(handle);
@@ -314,13 +324,13 @@ class ControlledFinalizationContinuation<
     try {
       source = this.sourceUploads.finalizationSource(custody);
       if (
-        image
-          ? source.locator.attachmentId !== image.attachmentId ||
+        media
+          ? source.locator.attachmentId !== media.attachmentId ||
             source.locator.kind !== "source" ||
-            source.locator.objectId !== image.source.objectId ||
-            source.locator.attemptId !== image.source.attemptId ||
-            source.sha256 !== image.source.sha256 ||
-            source.sizeBytes !== image.source.sizeBytes
+            source.locator.objectId !== media.source.objectId ||
+            source.locator.attemptId !== media.source.attemptId ||
+            source.sha256 !== media.source.sha256 ||
+            source.sizeBytes !== media.source.sizeBytes
           : source.sizeBytes > 65536
       )
         return fail();
@@ -338,7 +348,7 @@ class ControlledFinalizationContinuation<
     signal.addEventListener("abort", stop, { once: true });
     this.owned.add(ctx);
     this.contexts.set(ctx, {
-      image,
+      media,
       handle,
       active,
       actorId: f.actorId as string,
@@ -379,8 +389,8 @@ class ControlledFinalizationContinuation<
       this.sourceUploads.markFinalization(f.custody, "ROLLBACK");
       return fail();
     }
-    const image = f.image;
-    const format = image ? "IMAGE" : "TEXT";
+    const media = f.media;
+    const format = media?.format ?? "TEXT";
     const h = f.handle,
       owner = Object.freeze({}),
       id = (role: string) => h.slots.find((s) => s.role === role)!.id,
@@ -388,8 +398,8 @@ class ControlledFinalizationContinuation<
         processingOwner: id("PROCESSING_OWNER"),
         objectId: id("NORMALIZED_OBJECT"),
         attemptId: id("DERIVATIVE_ATTEMPT"),
-        claimId: image?.normalized.claimId ?? id("PUT_CLAIM"),
-        supervisionId: image?.normalized.supervisionId ?? id("PUT_SUPERVISION"),
+        claimId: media?.normalized.claimId ?? id("PUT_CLAIM"),
+        supervisionId: media?.normalized.supervisionId ?? id("PUT_SUPERVISION"),
       }),
       abort = new AbortController(),
       signal = AbortSignal.any([f.signal, abort.signal]);
@@ -413,10 +423,10 @@ class ControlledFinalizationContinuation<
       };
     };
     const registered = new Map<"normalized" | "thumbnail", Registration>();
-    const artifactIds = image
+    const artifactIds = media
       ? [
-          { kind: "normalized" as const, ...image.normalized },
-          { kind: "thumbnail" as const, ...image.thumbnail },
+          { kind: "normalized" as const, ...media.normalized },
+          { kind: "thumbnail" as const, ...media.thumbnail },
         ]
       : [{ kind: "normalized" as const, ...ids }];
     const check = () => {
@@ -433,7 +443,7 @@ class ControlledFinalizationContinuation<
         )
       ).rows[0];
       if (!r) return fail();
-      if (image) {
+      if (media) {
         const a = f.active;
         const date = (v: unknown, s: string) =>
           v instanceof Date &&
@@ -482,9 +492,9 @@ class ControlledFinalizationContinuation<
           request.state !== "BOUND" ||
           request.bound_operation_key !== h.operationKey ||
           request.boot_id !== a.bootId ||
-          request.candidate_key !== image.candidate.key ||
-          request.method !== image.candidate.method ||
-          request.path !== image.candidate.path ||
+          request.candidate_key !== media.candidate.key ||
+          request.method !== media.candidate.method ||
+          request.path !== media.candidate.path ||
           request.auth_class !== "AUTH" ||
           Number(request.ingress_bytes) !== 0 ||
           Number(request.egress_bytes) !== 0
@@ -506,7 +516,7 @@ class ControlledFinalizationContinuation<
           operation.slot_count !== 8 ||
           operation.processing_attempts !== 1 ||
           operation.finalization_mode !== "PRODUCER" ||
-          operation.finalization_format !== "IMAGE" ||
+          operation.finalization_format !== format ||
           operation.source_upload_mode !== null ||
           Number(operation.ingress_bytes) !== 0 ||
           Number(operation.egress_bytes) !== 0
@@ -570,7 +580,7 @@ class ControlledFinalizationContinuation<
         normalized = rows.find((r) => r.kind === "NORMALIZED"),
         thumbnail = rows.find((r) => r.kind === "THUMBNAIL");
       if (
-        rows.length !== (image ? 3 : 2) ||
+        rows.length !== (media ? 3 : 2) ||
         !source ||
         !normalized ||
         source.retirement_operation_key !== h.operationKey ||
@@ -582,22 +592,22 @@ class ControlledFinalizationContinuation<
         normalized.attempt_id !== ids.attemptId ||
         normalized.claim_id !== ids.claimId ||
         normalized.supervision_id !== ids.supervisionId ||
-        (image &&
-          (normalized.format !== "IMAGE" ||
-            source.creator_operation_key !== image.source.creatorOperationKey ||
-            source.attempt_id !== image.source.attemptId ||
-            source.claim_id !== image.source.claimId ||
-            source.supervision_id !== image.source.supervisionId ||
-            source.sha256 !== image.source.sha256 ||
-            Number(source.byte_count) !== image.source.sizeBytes ||
+        (media &&
+          (normalized.format !== format ||
+            source.creator_operation_key !== media.source.creatorOperationKey ||
+            source.attempt_id !== media.source.attemptId ||
+            source.claim_id !== media.source.claimId ||
+            source.supervision_id !== media.source.supervisionId ||
+            source.sha256 !== media.source.sha256 ||
+            Number(source.byte_count) !== media.source.sizeBytes ||
             !thumbnail ||
-            thumbnail.format !== "IMAGE" ||
+            thumbnail.format !== format ||
             thumbnail.creator_operation_key !== h.operationKey ||
             thumbnail.attachment_id !== h.attachmentId ||
-            thumbnail.object_id !== image.thumbnail.objectId ||
-            thumbnail.attempt_id !== image.attemptId ||
-            thumbnail.claim_id !== image.thumbnail.claimId ||
-            thumbnail.supervision_id !== image.thumbnail.supervisionId))
+            thumbnail.object_id !== media.thumbnail.objectId ||
+            thumbnail.attempt_id !== media.attemptId ||
+            thumbnail.claim_id !== media.thumbnail.claimId ||
+            thumbnail.supervision_id !== media.thumbnail.supervisionId))
       )
         return fail();
       return { source, normalized, thumbnail };
@@ -728,16 +738,13 @@ class ControlledFinalizationContinuation<
       signal,
       admit: admitForward,
     };
-    scope = image
-      ? createImageProcessingObservationScope({
-          ...scopeOptions,
-          processor: this.imageProfiles!.processor,
-          admitNative: async () => {
-            await admitForward();
-            return deadline;
-          },
-        })
-      : createProcessingObservationScope(scopeOptions);
+    scope = media?.format === "VIDEO"
+      ? createVideoProcessingObservationScope({ ...scopeOptions, processor: (this.mediaProfiles as ResolvedVideoFinalizationProfiles).processor,
+          admitNative: async gate => { await admitForward(); return Math.min(deadline, gate.deadline); } })
+      : media
+        ? createImageProcessingObservationScope({ ...scopeOptions, processor: (this.mediaProfiles as ResolvedImageFinalizationProfiles).processor,
+            admitNative: async () => { await admitForward(); return deadline; } })
+        : createProcessingObservationScope(scopeOptions);
     const object = async (c: PoolClient, objectId: string) =>
       (
         await c.query(
@@ -785,18 +792,18 @@ class ControlledFinalizationContinuation<
     );
     const access: TextFinalizationAccess = Object.freeze({
       ids,
-      ...(image
+      ...(media
         ? {
-            format: "IMAGE" as const,
+            format: media.format,
             artifacts: Object.freeze({
               normalized: Object.freeze({
-                ...image.normalized,
+                ...media.normalized,
                 supervisionIdentity: normalizedIdentity,
               }),
               thumbnail: Object.freeze({
-                ...image.thumbnail,
+                ...media.thumbnail,
                 supervisionIdentity: createPlannedPutSupervisionIdentity(
-                  image.thumbnail.supervisionId,
+                  media.thumbnail.supervisionId,
                 ),
               }),
             }),
@@ -842,7 +849,7 @@ class ControlledFinalizationContinuation<
         const e = {
           retry: async () => {
             if (
-              image &&
+              media &&
               !(
                 scope as ImageProcessingObservationScope
               ).retryNativeRetirement()
@@ -922,7 +929,7 @@ class ControlledFinalizationContinuation<
           claim.manifest.locator.attemptId !== planned.attemptId ||
           claim.manifest.sizeBytes < 1 ||
           claim.manifest.sizeBytes >
-            (image
+            (media
               ? planned.kind === "thumbnail"
                 ? 262144
                 : 4194304
@@ -967,7 +974,7 @@ class ControlledFinalizationContinuation<
             row.state !== "READY" ||
             row.source_object_id !== f.source.locator.objectId ||
             row.normalized_object_id !== ids.objectId ||
-            row.thumbnail_object_id !== (image?.thumbnail.objectId ?? null) ||
+            row.thumbnail_object_id !== (media?.thumbnail.objectId ?? null) ||
             row.pending_slot_held ||
             row.upload_slot_held ||
             row.lease_owner !== null
@@ -1039,7 +1046,7 @@ class ControlledFinalizationContinuation<
               a.init_fingerprint !== f.fingerprint ||
               a.source_object_id !== f.source.locator.objectId ||
               a.normalized_object_id !== ids.objectId ||
-              a.thumbnail_object_id !== (image?.thumbnail.objectId ?? null) ||
+              a.thumbnail_object_id !== (media?.thumbnail.objectId ?? null) ||
               a.pending_slot_held ||
               a.upload_slot_held ||
               a.lease_owner !== null ||
@@ -1048,7 +1055,7 @@ class ControlledFinalizationContinuation<
               planned.source.retirement_purpose !== "FINALIZE_SOURCE_ORPHAN" ||
               planned.source.executing_operation_key !== h.operationKey ||
               planned.normalized.state !== "AVAILABLE" ||
-              (image && planned.thumbnail.state !== "AVAILABLE")
+              (media && planned.thumbnail.state !== "AVAILABLE")
             )
               return fail();
             const source = await object(c, f.source.locator.objectId),
@@ -1319,5 +1326,12 @@ export class ControlledImageFinalizations extends ControlledFinalizationContinua
       original,
       resolveImageFinalizationProfiles(declarations, lowered, processor),
     );
+  }
+}
+
+/** Configured VIDEO facade; resolved full tuple and artifact plan select the format. */
+export class ControlledVideoFinalizations extends ControlledFinalizationContinuation<ControlledVideoFinalizationContext, VideoFinalizationAccess> {
+  constructor(pool: Pool, declarations: PinnedDeclarations, lowered: LoweredRequestPlan, processor: ControlledVideoProcessor, source: ControlledSourceUploads, original: (h: BoundOperation) => { handle: MatchedBoundOperation; active: ControlledActiveRun }) {
+    super(pool, source, original, resolveVideoFinalizationProfiles(declarations, lowered, processor));
   }
 }
