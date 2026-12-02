@@ -4,6 +4,9 @@
 #define LIMIT 32u
 #define PIDFD_KIND ((idtype_t)3)
 _Noreturn static void unknown(const char *reason);
+#ifdef PHASE30_RESOURCE_OBSERVATION
+#include "resource-observation.h"
+#endif
 struct child_record {
   pid_t pid;
   int fd;
@@ -66,7 +69,14 @@ static void reap(void) {
     memset(&info, 0, sizeof info);
     int r;
     do {
+#ifdef PHASE30_RESOURCE_OBSERVATION
+      struct rusage usage;
+      memset(&usage, 0, sizeof usage);
+      r = (int)syscall(SYS_waitid, PIDFD_KIND, (id_t)children[i].fd, &info, WEXITED | WNOHANG | __WALL, &usage);
+      if (r == 0 && info.si_pid && i == 0) root_peak_rss_bytes = resource_bytes(usage.ru_maxrss);
+#else
       r = waitid(PIDFD_KIND, (id_t)children[i].fd, &info, WEXITED | WNOHANG | __WALL);
+#endif
     } while (r < 0 && errno == EINTR);
     if (r < 0) unknown("PIDFD_WAIT");
     if (info.si_pid) {

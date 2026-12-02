@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#define PHASE30_RESOURCE_OBSERVATION 1
 #include "owned-child-core.h"
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
@@ -508,6 +509,14 @@ int main(int argc, char **argv) {
 #else
       const char prefix[] = BROKER_VERSION_PREFIX;
       bool ok = !stopped && root_ok && err_size == 0 && out_size >= sizeof prefix - 1 && memcmp(out, prefix, sizeof prefix - 1) == 0;
+#endif
+      uint64_t self_peak = observed_self_peak_bytes();
+#ifdef NATIVE_RESOURCE_TEST_ZERO_ROOT
+      root_peak_rss_bytes = 0;
+#endif
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
+#ifdef NATIVE_RESOURCE_TEST_DUPLICATE
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
 #endif
       printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
       fflush(stdout);
