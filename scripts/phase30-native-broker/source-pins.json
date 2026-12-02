@@ -19,13 +19,23 @@
     },
     {
       "file": "native-version-core.h",
-      "bytes": 14385,
-      "sha256": "92ba0bac189d3ee4375843341c39ff49eb4dc70fceb67215c50c535042afe941"
+      "bytes": 17683,
+      "sha256": "85b6da6b62eae1c6eb3ec4a7ee39c940a11e9d6f2bc7cde6a9f0ab215aee5bcb"
     },
     {
       "file": "owned-child-core.h",
       "bytes": 3781,
       "sha256": "df13a18f1f54a8fd16ddaf61df15fc884ca7a83f670c2c5ca23bf92fdbc084d1"
+    },
+    {
+      "file": "native-source-probe.c",
+      "bytes": 476,
+      "sha256": "ce3f9c455af393619748684bccecf4318fe8a277b7ce01b086e12c97e332eba5"
+    },
+    {
+      "file": "native-source-decode.c",
+      "bytes": 628,
+      "sha256": "4ee65ccb4ac4a5051824e0ed67d2e45c157fb0a90455d391901b2fdf9d6dd25a"
     }
   ]
 }

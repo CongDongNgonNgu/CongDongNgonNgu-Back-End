@@ -94,7 +94,7 @@ jobs:
           const fs = require('node:fs');
           const { packageBroker } = require('./scripts/package-phase30-native-broker.cjs');
           (async () => {
-            for (const [kind, variable] of [['TIME_VERSION', 'PHASE30_BROKER_SHA256'], ['FFMPEG_VERSION', 'PHASE30_FFMPEG_VERSION_BROKER_SHA256'], ['FFPROBE_VERSION', 'PHASE30_FFPROBE_VERSION_BROKER_SHA256']]) {
+            for (const [kind, variable] of [['TIME_VERSION', 'PHASE30_BROKER_SHA256'], ['FFMPEG_VERSION', 'PHASE30_FFMPEG_VERSION_BROKER_SHA256'], ['FFPROBE_VERSION', 'PHASE30_FFPROBE_VERSION_BROKER_SHA256'], ['SOURCE_PROBE', 'PHASE30_SOURCE_PROBE_BROKER_SHA256'], ['SOURCE_DECODE', 'PHASE30_SOURCE_DECODE_BROKER_SHA256']]) {
               const result = await packageBroker({ kind });
               console.log('BROKER_PACKAGE_OBSERVATION=' + JSON.stringify(result.manifest));
               fs.appendFileSync(process.env.GITHUB_ENV, variable + '=' + result.brokerSha256 + '\n');
@@ -120,6 +120,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256" PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-parent.node-spec.cjs
+
+      - name: Original GNUtime source probe and decode custody
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256" PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256" PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256" PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-source-parent.node-spec.cjs
 
       - name: Pinned native proc FD seek and reopen compatibility
         timeout-minutes: 3
