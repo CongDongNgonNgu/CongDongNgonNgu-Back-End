@@ -50,11 +50,15 @@ Build/proof (reviewed Linux x86-64, compiler and existing application build need
 
 ```sh
 npm run build
-sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/worker-custodian.node-spec.cjs
+node scripts/package-phase30-worker-custodian.cjs
+# Pass the separately captured CI artifact SHA from the runner package receipt:
+sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256" "$(command -v node)" --test scripts/phase30-native-broker/worker-custodian.node-spec.cjs
 ```
 
-The harness explicitly builds a separate worker-only role, checks source pins,
-ELF/ABI and compiler receipt, stages a read-only hashed compiled graph and runs each
+The normal CI runner explicitly builds the separate worker-only role and records
+its source pins, ELF/ABI/compiler receipt and actual binary SHA. The root harness
+only verifies the existing readonly package against that separate required SHA;
+it never compiles or writes into dist. It stages a read-only hashed compiled graph and runs each
 fixture in an owned fresh PID namespace. Only the original unshare holder is
 SIGKILLed on containment timeout. The actual C EOF-barrier fault is compile-time
 only and never included in the packaged runtime binary. Modified descendant,
@@ -79,4 +83,29 @@ gate/handle-close timeouts). The fixture now counts only actual generated job
 directories and uses an exclusive, separately pinned setid broker copy; no shared
 mode mutation/restore is needed. The final C completion clock also rejects an
 unknown zero clock rather than reporting command success. The initial failed CI
-receipt remains valid history; corrected 13-case Linux acceptance is pending.
+receipt remains valid history; the corrected 13-case worker step later passed,
+while full CI remained blocked by the ownership failure recorded below.
+
+CI ownership correction: PR131 CI46684881624 / job142776002967 executed the
+corrected worker step 13/13 successfully, then the FULL CI failed at Build:
+EACCES unlink dist/attachments/processors/worker/phase30-worker-custodian.
+The sudo harness had built a root-owned package directory in the runner checkout.
+PR132 CI46686161631 / job142780583607 hit the same build failure after its
+source-native step also passed. These full CI runs remain FAILED, not green.
+The corrected workflow builds once as the ordinary runner before sudo and logs
+PHASE30_WORKER_BROKER_SHA256 through GITHUB_ENV. The root harness requires that
+external job pin and verifies exact role, sources, fixed ABI/flags/compiler
+metadata and readonly binary/manifest/source bytes. Test-only fault compilation
+remains inside its exact private /tmp fixture root. No checkout chmod/chown or
+build bypass is introduced. Runtime pin approval remains independent of manifest
+self-declaration and this diagnostic CI receipt.
+Verifier TDD: 11 fail / 1 pass / 12 (missing verifier,179.8028ms) to
+12/12 pass168.6709ms; subsequent readonly-metadata case and final checks recorded
+with the correction commit. Windows synthetic package tests normalize only the
+fixture executable stat mode because Windows cannot represent Linux execute
+bits; they do not claim a Linux executable/ABI observation.
+
+Final correction verification: worker package13 + existing broker guards14 =
+27/27 pass195.3585ms; custody17/17 pass10.992s; tsc and actual Nest build PASS;
+both Node syntax checks, workflow YAML parse, canonical C pins and diff checks
+PASS. The corrected runner/sudo split still requires actual full CI evidence.

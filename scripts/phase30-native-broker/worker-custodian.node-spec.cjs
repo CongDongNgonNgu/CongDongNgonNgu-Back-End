@@ -363,10 +363,14 @@ else {
       "NOT_RUN_ROOT: invoke whole reviewed harness using sudo/env-cleared",
     );
     const {
-      packageWorker,
+      verifyWorkerPackage,
     } = require("../package-phase30-worker-custodian.cjs");
-    await packageWorker();
     const dist = path.resolve(__dirname, "../../dist/attachments");
+    const artifact = await verifyWorkerPackage(
+      path.join(dist, "processors", "worker"),
+      process.env.PHASE30_WORKER_BROKER_SHA256,
+    );
+    console.log("WORKER_PACKAGE_VERIFIED=" + JSON.stringify(artifact.manifest));
     root = fs.mkdtempSync(
       path.join(os.tmpdir(), "phase30-worker-observation-"),
     );
@@ -381,9 +385,7 @@ else {
     }
     put(
       "phase30-worker-custodian",
-      fs.readFileSync(
-        path.join(dist, "processors/worker/phase30-worker-custodian"),
-      ),
+      fs.readFileSync(artifact.binaryPath),
       0o555,
     );
     // Exclusive setid fixture: failure cannot mutate the shared approved broker.
