@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -169,7 +169,10 @@ async function completedMockWorker(
   c.nodeSha256 = digest(nodeBytes);
   c.workerSha256 = digest(entryBytes);
   c.brokerSha256 = digest(brokerBytes);
-  const whole = stage === "whole-retention";
+  const readiness = stage === "resource-ready" || stage === "resource-abort";
+  const whole = stage === "whole-retention" || readiness;
+  const controller = new AbortController();
+  let releaseResource!: () => void, closeOriginal!: () => void;
   c.graphSha256 = Object.fromEntries((whole ? boundary.WHOLE_VIDEO_WORKER_GRAPH : names).map((n) => [n, digest(graphBytes)]));
   const descriptors = Object.fromEntries(
     ["platform", "getuid", "getgid"].map((k) => [
@@ -278,18 +281,27 @@ async function completedMockWorker(
     spies.push(
       jest.spyOn(processes, "spawn").mockImplementation(() => {
         spawned++;
+        let sourceHeader: any, permitted = false, acknowledged = false;
         const child = new EventEmitter(),
           status = new PassThrough(),
           stderr = new PassThrough(),
           output = new PassThrough(),
           errors = new PassThrough(),
           thumbnail = new PassThrough(),
-          requests = new Writable({ write(_chunk: any, _encoding: any, done: any) { done(); } });
+          requests = new Writable({ write(chunk: any, _encoding: any, done: any) {
+            done();
+            if (readiness) { sourceHeader = JSON.parse(chunk.toString()); acknowledge(); }
+          } });
+        function acknowledge() {
+          if (!sourceHeader || !permitted || acknowledged) return; acknowledged = true;
+          output.write(JSON.stringify({ ...sourceHeader, metadata: structure }) + "\n");
+        }
         const control = new Writable({
           write(chunk: any, _encoding: any, done: any) {
             done();
             if (chunk.toString().startsWith("PERMIT"))
               Promise.resolve().then(() => {
+                if (readiness) { permitted = true; acknowledge(); return; }
                 if (stage === "batched-resources") {
                   const batch = Buffer.from(Array.from({length:20},(_,i)=>JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:(100+i)*1024,rootPeakBytes:(1024+i)*1024})+"\n").join(""));
                   expect(batch.length).toBeGreaterThan(2048); status.write(batch);
@@ -323,6 +335,13 @@ async function completedMockWorker(
               });
           },
         });
+        releaseResource = () => status.write(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:1048576,rootPeakBytes:32*1048576})+"\n");
+        closeOriginal = () => {
+          output.end(); errors.end(); thumbnail.end(); stderr.end(); requests.destroy();
+          status.end(JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"RESOURCES",selfPeakBytes:1048576,rootPeakBytes:32*1048576})+"\n"+
+            JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_CLOSED",ok:false,code:2,signal:0})+"\n");
+          control.destroy(); child.emit("close",0,null);
+        };
         Object.assign(child, {
           stdin: control,
           stdout: status,
@@ -350,18 +369,38 @@ async function completedMockWorker(
     const manager = whole ? boundary.createWholeVideoWorkerCustody(c) : create(c),
       h = manager.prepare(input, {
         ...opts(),
+        signal: controller.signal,
         deadline: 10000,
         admitBroker: async () => (stage === "broker-cleanup" ? 200 : 1000),
         admitWorker: async () => (stage === "on-time" ? 900 : 200),
       });
-    const result = await manager.run(h).then(
+    const foreground = manager.run(h).then(
       (value: any) => ({ ok: true, value }),
       () => ({ ok: false }),
     );
+    if (readiness) {
+      const source = manager.sourceValidated(h); let sourceSettled = false, foregroundSettled = false, assertionError: unknown;
+      void source.then(() => { sourceSettled = true; }, () => { sourceSettled = true; });
+      void foreground.then(() => { foregroundSettled = true; });
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(sourceSettled).toBe(false); expect(foregroundSettled).toBe(false);
+        if (stage === "resource-abort") {
+          controller.abort(); await expect(source).rejects.toThrow(); await foreground;
+          expect(manager.hasUnsettled(h)).toBe(true); expect(promises.rm).not.toHaveBeenCalled();
+        } else {
+          releaseResource(); const record = await source; expect(record.sha256).toBe(digest(input));
+          expect(foregroundSettled).toBe(false);
+        }
+      } catch (error) { assertionError = error; }
+      manager.retire(h); manager.releaseCleanup(h); closeOriginal();
+      await foreground; await manager.observeOriginal(h);
+      if (assertionError) throw assertionError;
+    }
+    const result = await foreground;
     if (whole) {
       await new Promise<void>(resolve => setImmediate(resolve));
-      expect(manager.hasUnsettled(h)).toBe(true);
-      expect(promises.rm).not.toHaveBeenCalled();
+      if (!readiness) { expect(manager.hasUnsettled(h)).toBe(true); expect(promises.rm).not.toHaveBeenCalled(); }
       manager.releaseCleanup(h);
     }
     const receipt = await manager.observeOriginal(h);
@@ -396,6 +435,9 @@ it("accepts a valid >2048byte batch of bounded monotone original resource sample
 });
 it("rejects a changed source reader inode before any broker dispatch instead of double-counting or trusting an alias", async () => {
   expect((await completedMockWorker("source-alias")).ok).toBe(false);
+});
+it.each(["resource-ready", "resource-abort"] as const)("joins SOURCE acknowledgment with the original delayed authenticated resource channel: %s", async stage => {
+  expect((await completedMockWorker(stage)).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(
   "denies late %s after the original shorter admitted deadline while preserving genuine closure",

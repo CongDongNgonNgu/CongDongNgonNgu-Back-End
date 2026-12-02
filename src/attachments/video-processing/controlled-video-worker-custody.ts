@@ -112,6 +112,7 @@ interface Facts {
   resources?: Readonly<NativeResourceObservation>;
   resourceSample?: Readonly<NativeResourceObservation>;
   resourceSamples: number;
+  resourceReady?: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void };
   scratch?: Readonly<{ sourceBytes: number; uniqueFiles: 1 }>;
 }
 /** Source-validation cut only. Original FDs do NOT establish host/app-code immutability or a VIDEO grant. */
@@ -260,7 +261,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     }
   }
   async function execute(f: Facts, rejectForeground: () => void) {
-    const failure = () => { f.session?.fail(); rejectForeground(); };
+    const failure = () => { f.retired = true; f.resourceReady?.reject(unavailable()); f.session?.fail(); rejectForeground(); };
     f.ioPending = true;
     let safe = false;
     let resultValue: ControlledSourceValidation | undefined;
@@ -471,6 +472,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             else if (++f.resourceSamples > 128) throw unavailable();
             f.resourceSample = observation;
             if (observation.selfPeakBytes + observation.rootPeakBytes > 201326592) { stop(); failure(); }
+            else if (observation.selfPeakBytes > 0 && observation.rootPeakBytes > 0) f.resourceReady?.resolve();
           } else if (record.status === "CHALLENGE") {
             data(record, [
               "kind",
@@ -551,6 +553,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             )
               throw unavailable();
             terminal = record;
+            if (record.status === "STOPPED_NO_FORK" || !record.ok || record.code !== 0 || record.signal !== 0 || !f.resources || !f.resources.selfPeakBytes || !f.resources.rootPeakBytes) failure();
           } else throw unavailable();
         }
         if (status.length > 2048) throw unavailable();
@@ -679,6 +682,10 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         f.session = new WholeVideoWorkerSession(f.input);
         let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; });
         f.cleanupGate = { promise, resolve };
+        let resourceResolve!: () => void, resourceReject!: (error: Error) => void;
+        const resourcePromise = new Promise<void>((yes, no) => { resourceResolve = yes; resourceReject = no; });
+        void resourcePromise.catch(() => {});
+        f.resourceReady = { promise: resourcePromise, resolve: resourceResolve, reject: resourceReject };
       }
       entries.set(handle, f);
       busy = f;
@@ -696,6 +703,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       } catch {
         if (f && !f.task && f.started && !f.ioPending) {
           f.retired = true;
+          f.resourceReady?.reject(unavailable());
           complete(f);
         }
         return Promise.reject(unavailable());
@@ -751,7 +759,14 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         );
       });
     },
-    sourceValidated(handle: ControlledWorkerInvocation) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.sourceValidated(); },
+    async sourceValidated(handle: ControlledWorkerInvocation) {
+      const f = facts(handle); if (!f.session || !f.resourceReady) throw unavailable();
+      // These original channels can be delivered in either JS event order.
+      // Neither a worker acknowledgment nor C write/flush order supplies the
+      // other's facts. Keep both under the same original deadline/cancellation.
+      const [source] = await Promise.all([f.session.sourceValidated(), f.resourceReady.promise]);
+      check(f); return source;
+    },
     validateNormalized(handle: ControlledWorkerInvocation, bytes: Buffer) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.validateNormalized(bytes); },
     validateThumbnail(handle: ControlledWorkerInvocation, bytes: Buffer) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.validateThumbnail(bytes); },
     finish(handle: ControlledWorkerInvocation) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.finish(); },
@@ -774,6 +789,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     retire(handle: ControlledWorkerInvocation) {
       const f = facts(handle);
       f.retired = true;
+      f.resourceReady?.reject(unavailable());
       f.session?.fail();
       f.fail?.();
       f.stop?.();
