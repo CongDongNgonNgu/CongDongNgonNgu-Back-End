@@ -210,9 +210,13 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
         observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: probe && Object.freeze(probe) });
       } catch { /* Native failure still permits only genuine original retirement. */ }
     }
+    // Synchronous probe validation can consume the remaining command lifetime;
+    // the timer cannot run until this stack returns. Closure is still genuine.
+    const completedAt = performance.now();
+    const expired = completedAt >= f.deadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
     if (!known(f, terminal.kind)) return;
-    if (observed && !f.rejected) f.result.resolve(observed);
-    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+    if (observed && !f.rejected && !f.sealed && !f.signal.aborted && !expired) f.result.resolve(observed);
+    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : expired ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
   async function commandGate(f: Facts) {
     if (!f.challenge || !f.auditEnd || !f.timeAuditEnd || !f.sourceAuditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
