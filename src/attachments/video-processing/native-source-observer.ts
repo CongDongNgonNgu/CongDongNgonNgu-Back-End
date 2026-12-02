@@ -9,6 +9,8 @@ import { open as openOriginalFile, type FileHandle } from "node:fs/promises";
 import { NATIVE_TIME, NATIVE_TIME_DISTRIBUTION, assertNativeTimeHost, assertNativeTimeManifest } from "./native-time";
 import { validateMp4Structure } from "../video/mp4";
 import { Mp4Reader } from "../video/binary";
+import { validateImageStructure } from "../validation/image";
+import { stripImageMetadata } from "../processing/strip-image-metadata";
 import { inspectProbe } from "./probe";
 import { parseCompletedNativePeak } from "./native-memory";
 
@@ -46,8 +48,23 @@ export interface NativeNormalizeConfiguration extends Omit<NativeSourceObserverC
   readonly normalizeAudioBrokerSha256: string;
 }
 export interface NativeOutputConfiguration extends Omit<NativeSourceObserverConfiguration, "source" | "sourceSha256"> { readonly normalization: NativeNormalizeResult }
-interface NormalizedRecord { bytes: Buffer; hash: string; deadline: number; usedProbe: boolean; usedDecode: boolean; outputProbeSucceeded: boolean; outputDecodeSucceeded: boolean }
+interface ArtifactRecord { bytes: Buffer; hash: string; deadline: number }
+interface ThumbnailRecord extends ArtifactRecord { usedDecode: boolean }
+interface NormalizedRecord extends ArtifactRecord { usedThumbnail: boolean; usedProbe: boolean; usedDecode: boolean; outputProbeSucceeded: boolean; outputDecodeSucceeded: boolean }
 const normalizedResults = new WeakMap<object, NormalizedRecord>();
+const thumbnailResults = new WeakMap<object, ThumbnailRecord>();
+declare const thumbnailResultBrand: unique symbol;
+export interface NativeThumbnailResult extends NativeSourceResult {
+  readonly [thumbnailResultBrand]: true;
+  readonly thumbnail: Buffer;
+  readonly thumbnailSha256: string;
+  readonly thumbnailBytes: number;
+  readonly width: number;
+  readonly height: number;
+}
+export interface NativeThumbnailObserver extends Omit<NativeSourceObserver, "run"> { run(invocation: NativeSourceInvocation): Promise<Readonly<NativeThumbnailResult>> }
+export interface NativeThumbnailDecodeConfiguration extends Omit<NativeSourceObserverConfiguration, "source" | "sourceSha256"> { readonly thumbnail: NativeThumbnailResult }
+
 export interface NativeSourceResult { readonly peakRssBytes: number; readonly sourceSha256: string; readonly probe: Readonly<ReturnType<typeof inspectProbe>> | null }
 export interface NativeSourceObserver {
   prepare(options: NativeSourcePreparation): NativeSourceInvocation;
@@ -84,6 +101,7 @@ interface Facts {
   state: NativeSourceState;
   signal: AbortSignal;
   deadline: number;
+  admittedDeadline: number;
   admitBroker: () => Promise<number>;
   admitCommand: () => Promise<number>;
   closure: ReturnType<typeof deferred<NativeSourceClosure>>;
@@ -149,6 +167,26 @@ export function createNormalizeObserver(configuration: NativeNormalizeConfigurat
 }
 export function createOutputProbeObserver(configuration: NativeOutputConfiguration): NativeSourceObserver { return outputObserver(configuration, "OUTPUT_PROBE"); }
 export function createOutputDecodeObserver(configuration: NativeOutputConfiguration): NativeSourceObserver { return outputObserver(configuration, "OUTPUT_DECODE"); }
+/** Only the original successful normalized/probed/decoded artifact can reach command8. */
+export function createThumbnailObserver(configuration: NativeOutputConfiguration): NativeThumbnailObserver {
+  const raw = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256", "normalization"]);
+  const record = raw.normalization && typeof raw.normalization === "object" ? normalizedResults.get(raw.normalization) : undefined;
+  if (!record || record.usedThumbnail || !record.outputDecodeSucceeded || performance.now() >= record.deadline) return unavailable();
+  const observer = createFixedSourceObserver({ processorsDirectory: raw.processorsDirectory as string, brokerDirectory: raw.brokerDirectory as string,
+    brokerSha256: raw.brokerSha256 as string, source: record.bytes, sourceSha256: record.hash }, "THUMBNAIL", record) as NativeThumbnailObserver;
+  record.usedThumbnail = true;
+  return observer;
+}
+/** Command9 consumes only this owner's exact private POSTSTRIP JPEG snapshot. */
+export function createThumbnailDecodeObserver(configuration: NativeThumbnailDecodeConfiguration): NativeSourceObserver {
+  const raw = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256", "thumbnail"]);
+  const record = raw.thumbnail && typeof raw.thumbnail === "object" ? thumbnailResults.get(raw.thumbnail) : undefined;
+  if (!record || record.usedDecode || performance.now() >= record.deadline) return unavailable();
+  const observer = createFixedSourceObserver({ processorsDirectory: raw.processorsDirectory as string, brokerDirectory: raw.brokerDirectory as string,
+    brokerSha256: raw.brokerSha256 as string, source: record.bytes, sourceSha256: record.hash }, "THUMBNAIL_DECODE", record);
+  record.usedDecode = true;
+  return observer;
+}
 function outputObserver(configuration: NativeOutputConfiguration, kind: "OUTPUT_PROBE" | "OUTPUT_DECODE"): NativeSourceObserver {
   const raw = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256", "normalization"]);
   const record = raw.normalization && typeof raw.normalization === "object" ? normalizedResults.get(raw.normalization) : undefined;
@@ -158,20 +196,22 @@ function outputObserver(configuration: NativeOutputConfiguration, kind: "OUTPUT_
   if (kind === "OUTPUT_PROBE") record.usedProbe = true; else record.usedDecode = true;
   return observer;
 }
-function createFixedSourceObserver(configuration: NativeSourceObserverConfiguration, kind: "SOURCE_PROBE" | "SOURCE_DECODE" | "NORMALIZE" | "OUTPUT_PROBE" | "OUTPUT_DECODE", parentArtifact?: NormalizedRecord): NativeSourceObserver {
+function createFixedSourceObserver(configuration: NativeSourceObserverConfiguration, kind: "SOURCE_PROBE" | "SOURCE_DECODE" | "NORMALIZE" | "OUTPUT_PROBE" | "OUTPUT_DECODE" | "THUMBNAIL" | "THUMBNAIL_DECODE", parentArtifact?: NormalizedRecord | ThumbnailRecord): NativeSourceObserver {
   const tool = kind === "SOURCE_PROBE" || kind === "OUTPUT_PROBE" ? "ffprobe" : "ffmpeg", nativePin = MINIMAL_NATIVE[tool];
-  const normalizing = kind === "NORMALIZE";
+  const normalizing = kind === "NORMALIZE", thumbnailing = kind === "THUMBNAIL", jpegInput = kind === "THUMBNAIL_DECODE";
+  const outputBound = thumbnailing ? 262144 : 3145728, writesOutput = normalizing || thumbnailing;
   let artifactInvocation = false;
   const config = own(configuration, ["processorsDirectory", "brokerDirectory", "brokerSha256", "source", "sourceSha256"]);
   if (typeof config.processorsDirectory !== "string" || typeof config.brokerDirectory !== "string" ||
       !isAbsolute(config.processorsDirectory) || !isAbsolute(config.brokerDirectory) ||
       resolve(config.processorsDirectory) !== config.processorsDirectory || resolve(config.brokerDirectory) !== config.brokerDirectory ||
       typeof config.brokerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.brokerSha256) ||
-      !Buffer.isBuffer(config.source) || config.source.length < 1 || config.source.length > 3145728 || typeof config.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.sourceSha256)) return unavailable();
+      !Buffer.isBuffer(config.source) || config.source.length < 1 || config.source.length > (jpegInput ? 262144 : 3145728) || typeof config.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.sourceSha256)) return unavailable();
   const source = Buffer.from(config.source), sourceHash = config.sourceSha256;
   if (sha(source) !== sourceHash) return unavailable();
-  const structure = validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
-  const brokerName = normalizing ? structure.audioSamples > 0 ? "native-normalize-audio-broker" : "native-normalize-video-broker" : "native-" + kind.toLowerCase().replace("_", "-") + "-broker";
+  const structure = jpegInput ? null : validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
+  if (jpegInput) { const image = validateImageStructure(source, { filename: "thumbnail.jpg", mime: "image/jpeg" }); if (image.metadataBytes !== 0 || Math.max(image.width, image.height) > 320) return unavailable(); }
+  const brokerName = normalizing ? structure!.audioSamples > 0 ? "native-normalize-audio-broker" : "native-normalize-video-broker" : "native-" + kind.toLowerCase().replace("_", "-") + "-broker";
   const processors = config.processorsDirectory, broker = join(config.brokerDirectory, brokerName), brokerHash = config.brokerSha256;
   const invocations = new WeakMap<object, Facts>();
   const receipts = new WeakMap<object, { facts: Facts; kind: NativeSourceClosureKind }>();
@@ -227,11 +267,17 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
-    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+    if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
-    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
+    // Each original admission can only narrow this invocation, including foreground lifetime.
+    if (value < f.admittedDeadline) {
+      f.admittedDeadline = value;
+      clearTimeout(f.timer);
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+    }
     return value;
   }
   function finalize(f: Facts) {
@@ -240,35 +286,46 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     if (f.partial || f.diagnosticBytes || ((!f.auditValid || !f.timeAuditValid || !f.sourceAuditValid) && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
-      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
+      performance.now() < f.admittedDeadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
       f.stderr.length === 0;
-    let observed: NativeSourceResult | undefined, normalizedRecord: NormalizedRecord | undefined;
+    let observed: NativeSourceResult | undefined, normalizedRecord: NormalizedRecord | undefined, thumbnailRecord: ThumbnailRecord | undefined;
     if (canSucceed) {
       try {
         const peakRssBytes = parseCompletedNativePeak(f.metric);
         const probe = kind === "SOURCE_PROBE" || kind === "OUTPUT_PROBE" ? inspectProbe(JSON.parse(f.stdout.toString("utf8")), kind === "OUTPUT_PROBE") : null;
-        if (probe ? probe.width !== structure.width || probe.height !== structure.height || probe.frameRate !== structure.frameRate : f.stdout.length !== 0) throw error("PROCESSING_INVALID");
+        if (probe ? !structure || probe.width !== structure.width || probe.height !== structure.height || probe.frameRate !== structure.frameRate : f.stdout.length !== 0) throw error("PROCESSING_INVALID");
         if (normalizing) {
           const normalized = Buffer.concat(f.normalizedChunks, f.normalizedBytes);
           if (!normalized.length || normalized.length > 3145728) throw error("PROCESSING_INVALID");
           const parsed = validateMp4Structure(normalized, { filename: "normalized.mp4", mime: "video/mp4" });
-          if (parsed.seiUnits !== 0 || ["width", "height", "durationSeconds", "frameRate", "videoSamples", "audioSamples", "audioChannels", "audioSampleRate"].some(key => parsed[key as keyof typeof parsed] !== structure[key as keyof typeof structure])) throw error("PROCESSING_INVALID");
+          if (parsed.seiUnits !== 0 || ["width", "height", "durationSeconds", "frameRate", "videoSamples", "audioSamples", "audioChannels", "audioSampleRate"].some(key => parsed[key as keyof typeof parsed] !== structure![key as keyof NonNullable<typeof structure>])) throw error("PROCESSING_INVALID");
           const boxes = new Mp4Reader(normalized).boxes(0, normalized.length, 0, ["ftyp", "moov", "mdat", "free"]);
           if (boxes.findIndex(box => box.type === "moov") >= boxes.findIndex(box => box.type === "mdat")) throw error("PROCESSING_INVALID");
           observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: null, normalized: Buffer.from(normalized), normalizedSha256: sha(normalized), normalizedBytes: normalized.length, structure: Object.freeze(parsed) }) as NativeNormalizeResult;
-          normalizedRecord = { bytes: normalized, hash: (observed as NativeNormalizeResult).normalizedSha256, deadline: f.deadline, usedProbe: false, usedDecode: false, outputProbeSucceeded: false, outputDecodeSucceeded: false };
+          normalizedRecord = { bytes: normalized, hash: (observed as NativeNormalizeResult).normalizedSha256, deadline: f.deadline, usedThumbnail: false, usedProbe: false, usedDecode: false, outputProbeSucceeded: false, outputDecodeSucceeded: false };
+        } else if (thumbnailing) {
+          const raw = Buffer.concat(f.normalizedChunks, f.normalizedBytes);
+          if (!raw.length || raw.length > outputBound) throw error("PROCESSING_INVALID");
+          validateImageStructure(raw, { filename: "thumbnail.jpg", mime: "image/jpeg" });
+          const stripped = stripImageMetadata(raw, "jpeg").bytes;
+          const image = validateImageStructure(stripped, { filename: "thumbnail.jpg", mime: "image/jpeg" });
+          if (!stripped.length || stripped.length > outputBound || image.metadataBytes !== 0 || Math.max(image.width, image.height) > 320) throw error("PROCESSING_INVALID");
+          const hash = sha(stripped);
+          observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: null, thumbnail: Buffer.from(stripped), thumbnailSha256: hash, thumbnailBytes: stripped.length, width: image.width, height: image.height }) as NativeThumbnailResult;
+          thumbnailRecord = { bytes: stripped, hash, deadline: f.deadline, usedDecode: false };
         } else observed = Object.freeze({ peakRssBytes, sourceSha256: sourceHash, probe: probe && Object.freeze(probe) });
       } catch { /* Native failure still permits only genuine original retirement. */ }
     }
     // Synchronous validation/copies and original async output closure must all
     // finish within the original overall AND native-gate command lifetime.
     const completedAt = performance.now();
-    const expired = completedAt >= f.deadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
+    const expired = completedAt >= f.admittedDeadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
     if (!known(f, terminal.kind)) return;
     if (observed && !f.rejected && !f.sealed && !f.signal.aborted && !expired) {
       if (normalizing && normalizedRecord) normalizedResults.set(observed, normalizedRecord);
-      if (kind === "OUTPUT_PROBE" && parentArtifact) parentArtifact.outputProbeSucceeded = true;
-      if (kind === "OUTPUT_DECODE" && parentArtifact) parentArtifact.outputDecodeSucceeded = true;
+      if (thumbnailing && thumbnailRecord) thumbnailResults.set(observed, thumbnailRecord);
+      if (kind === "OUTPUT_PROBE" && parentArtifact && "outputProbeSucceeded" in parentArtifact) parentArtifact.outputProbeSucceeded = true;
+      if (kind === "OUTPUT_DECODE" && parentArtifact && "outputDecodeSucceeded" in parentArtifact) parentArtifact.outputDecodeSucceeded = true;
       f.result.resolve(observed);
     }
     else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : expired ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
@@ -392,11 +449,11 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     observe(9, "timeAuditEnd", chunk => { f.timeAuditBytes += chunk.length; if (f.timeAuditBytes > NATIVE_TIME.bytes) return unavailable(); f.timeAuditHash.update(chunk); });
     observe(11, "sourceAuditEnd", chunk => { f.sourceAuditBytes += chunk.length; if (f.sourceAuditBytes > source.length) return unavailable(); f.sourceAuditHash.update(chunk); });
     observe(12, "metricEnd", chunk => { if (f.metric.length + chunk.length > 128) return unavailable(); f.metric = Buffer.concat([f.metric, chunk]); });
-    if (normalizing) {
+    if (writesOutput) {
       const output = stream(13) as Readable;
       output.once("close", () => { f.normalizedClosed = true; finalize(f); });
       observe(13, "normalizedEnd", chunk => {
-        f.normalizedBytes += chunk.length; if (f.normalizedBytes > 3145728) return unavailable(); f.normalizedChunks.push(chunk);
+        f.normalizedBytes += chunk.length; if (f.normalizedBytes > outputBound) return unavailable(); f.normalizedChunks.push(chunk);
       });
     }
     observe(5, "outEnd", chunk => { if (f.stdout.length + chunk.length > 131072) return unavailable(); f.stdout = Buffer.concat([f.stdout, chunk]); });
@@ -500,7 +557,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (performance.now() >= limit) return unavailable();
       f.spawnIntent = true;
       const descriptors: (number | "pipe")[] = ["pipe", "pipe", "pipe", nativeImage.fd, "pipe", "pipe", "pipe", f.brokerHandle.fd, timeImage.fd, "pipe", "pipe", "pipe", "pipe"];
-      if (normalizing) descriptors.push("pipe");
+      if (writesOutput) descriptors.push("pipe");
       const child: ChildProcess = spawn("/proc/self/fd/7", [], { cwd: processors, env: environment, shell: false, windowsHide: true, stdio: descriptors });
       f.child = child; f.state = "BROKER_STARTED";
       attach(f, child);
@@ -528,6 +585,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       artifactInvocation = true;
       const f: Facts = {
         state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
+        admittedDeadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admitBroker: raw.admitBroker as NativeSourcePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeSourcePreparation["admitCommand"],
         closure: deferred<NativeSourceClosure>(), result: deferred<Readonly<NativeSourceResult>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
@@ -537,7 +595,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
         partial: "", statusBytes: 0, diagnosticBytes: 0, auditBytes: 0, auditHash: createHash("sha256"), auditValid: false,
         timeAuditEnd: false, sourceAuditEnd: false, metricEnd: false, timeAuditBytes: 0, sourceAuditBytes: 0,
         timeAuditHash: createHash("sha256"), sourceAuditHash: createHash("sha256"), timeAuditValid: false, sourceAuditValid: false, metric: Buffer.alloc(0),
-        normalizedEnd: !normalizing, normalizedClosed: !normalizing, normalizedBytes: 0, normalizedChunks: [],
+        normalizedEnd: !writesOutput, normalizedClosed: !writesOutput, normalizedBytes: 0, normalizedChunks: [],
         stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
       };
       f.abort = () => retire(f, "PROCESSING_CANCELLED");
