@@ -61,6 +61,7 @@ interface Facts {
   state: NativeTimeState;
   signal: AbortSignal;
   deadline: number;
+  admittedDeadline: number;
   admitBroker: () => Promise<number>;
   admitCommand: () => Promise<number>;
   closure: ReturnType<typeof deferred<NativeTimeClosure>>;
@@ -177,11 +178,17 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
-    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+    if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
-    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
+    // Each original admission can only narrow this invocation, including foreground lifetime.
+    if (value < f.admittedDeadline) {
+      f.admittedDeadline = value;
+      clearTimeout(f.timer);
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+    }
     return value;
   }
   function finalize(f: Facts) {
@@ -189,12 +196,15 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         f.gatePending || f.preflightPending || f.sourceFiles.size !== 0 || f.brokerHandle || f.brokerClosing || !f.inputClosed || !f.controlClosed || !f.statusEnd || !f.diagnosticEnd || !f.auditEnd || !f.outEnd || !f.errEnd) return;
     if (f.partial || f.diagnosticBytes || (!f.auditValid && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
+    const version = f.stdout.toString("utf8");
+    const valid = validVersion(version);
+    // Validation/string capture cannot renew the original accepted admission.
+    const completedAt = performance.now();
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
-      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
-      validVersion(f.stdout.toString("utf8")) && f.stderr.length === 0;
+      completedAt < f.admittedDeadline && f.nativeLimit !== undefined && completedAt < f.nativeLimit && valid && f.stderr.length === 0;
     if (!known(f, terminal.kind)) return;
-    if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version: f.stdout.toString("utf8") }));
-    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.deadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
+    if (canSucceed && !f.rejected) f.result.resolve(Object.freeze({ version }));
+    else reject(f, f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.admittedDeadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
   async function commandGate(f: Facts) {
     if (!f.challenge || !f.auditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
@@ -422,6 +432,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
           typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
       const f: Facts = {
         state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
+        admittedDeadline: Math.min(raw.deadline, now + 1000),
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},

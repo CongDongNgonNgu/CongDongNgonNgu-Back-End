@@ -101,6 +101,7 @@ interface Facts {
   state: NativeSourceState;
   signal: AbortSignal;
   deadline: number;
+  admittedDeadline: number;
   admitBroker: () => Promise<number>;
   admitCommand: () => Promise<number>;
   closure: ReturnType<typeof deferred<NativeSourceClosure>>;
@@ -266,11 +267,17 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
   }
   function live(f: Facts) {
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
-    if (performance.now() >= f.deadline) throw error("PROCESSING_TIMEOUT");
+    if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
-    if (typeof value !== "number" || !Number.isFinite(value) || value > f.deadline || performance.now() >= value) return unavailable();
+    if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
+    // Each original admission can only narrow this invocation, including foreground lifetime.
+    if (value < f.admittedDeadline) {
+      f.admittedDeadline = value;
+      clearTimeout(f.timer);
+      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+    }
     return value;
   }
   function finalize(f: Facts) {
@@ -279,7 +286,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     if (f.partial || f.diagnosticBytes || ((!f.auditValid || !f.timeAuditValid || !f.sourceAuditValid) && f.terminal.kind === "COMMAND_CLOSED")) { uncertain(f); return; }
     const terminal = f.terminal;
     const canSucceed = terminal.kind === "COMMAND_CLOSED" && terminal.ok && !f.sealed && !f.signal.aborted &&
-      performance.now() < f.deadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
+      performance.now() < f.admittedDeadline && f.nativeLimit !== undefined && performance.now() < f.nativeLimit &&
       f.stderr.length === 0;
     let observed: NativeSourceResult | undefined, normalizedRecord: NormalizedRecord | undefined, thumbnailRecord: ThumbnailRecord | undefined;
     if (canSucceed) {
@@ -312,7 +319,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     // Synchronous validation/copies and original async output closure must all
     // finish within the original overall AND native-gate command lifetime.
     const completedAt = performance.now();
-    const expired = completedAt >= f.deadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
+    const expired = completedAt >= f.admittedDeadline || f.nativeLimit !== undefined && completedAt >= f.nativeLimit;
     if (!known(f, terminal.kind)) return;
     if (observed && !f.rejected && !f.sealed && !f.signal.aborted && !expired) {
       if (normalizing && normalizedRecord) normalizedResults.set(observed, normalizedRecord);
@@ -578,6 +585,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       artifactInvocation = true;
       const f: Facts = {
         state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
+        admittedDeadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admitBroker: raw.admitBroker as NativeSourcePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeSourcePreparation["admitCommand"],
         closure: deferred<NativeSourceClosure>(), result: deferred<Readonly<NativeSourceResult>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
