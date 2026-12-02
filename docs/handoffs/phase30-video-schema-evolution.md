@@ -1,4 +1,4 @@
-﻿# Explicit owned TEST VIDEO schema evolution
+# Explicit owned TEST VIDEO schema evolution
 
 Source tooling only. No ordinary bootstrap imports/calls this helper, starts a connection, installs DDL automatically, changes a product schema, activates VIDEO, or grants provider/Production authority.
 
@@ -20,3 +20,5 @@ Prepared actual PostgreSQL18 suite: test/phase30/attachment-video-schema-evoluti
 
 Actual SQL NOT_RUN locally. Runner allowlist remains unchanged pending root review. No deployed migration success, seven-day evidence, private TEST resource acceptance, or full Phase30 completion is claimed. Root owns review, actual PostgreSQL, publication and lifecycle.
 Final local receipt:25tests/2suites PASS5.896s (17 new boundary/preflight/reconstruction tests plus8 existing ledger units); tsc noEmit and standard Nest build PASS (session63756 exit0). SQL12-case suite typechecks but is NOT_RUN. Only five new scoped source/test/handoff files are included; no DDL was applied and no runner/CI/startup file was modified.
+
+Root source review checked exact TEST transport, transactional scope, reference ownership/catalog comparison, four CHECK/two function changes, rollback/unknown COMMIT semantics and existing history preservation intent. Root integrated current TEST dev370c8f5 and explicitly added only this new owned-schema suite to the existing finite SQL runner allowlist for actual PostgreSQL18 CI. No local SQL/deployed migration was executed; catalog/history success remains unproven until actual CI.
