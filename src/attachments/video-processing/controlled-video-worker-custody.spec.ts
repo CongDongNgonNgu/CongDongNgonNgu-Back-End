@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort",
+  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -169,7 +169,7 @@ async function completedMockWorker(
   c.nodeSha256 = digest(nodeBytes);
   c.workerSha256 = digest(entryBytes);
   c.brokerSha256 = digest(brokerBytes);
-  const readiness = stage === "resource-ready" || stage === "resource-abort";
+  const readiness = stage.startsWith("resource-");
   const whole = stage === "whole-retention" || readiness;
   const controller = new AbortController();
   let releaseResource!: () => void, closeOriginal!: () => void;
@@ -199,6 +199,12 @@ async function completedMockWorker(
   const now = jest.spyOn(performance, "now").mockImplementation(() => clock);
   const spies: jest.SpyInstance[] = [now];
   try {
+    if (stage === "resource-abort-independent") {
+      // Foreground abort must settle its own resource wait independently of
+      // the session's transport-retirement callback (whose I/O remains owned).
+      const { WholeVideoWorkerSession } = require("./whole-video-worker-session");
+      spies.push(jest.spyOn(WholeVideoWorkerSession.prototype, "fail").mockImplementation(() => {}));
+    }
     spies.push(
       jest.spyOn(promises, "open").mockImplementation(async (file: any) => {
         const sourceFile = file === path.join(c.temporaryRoot, "phase30-worker-original", "source.mp4");
@@ -385,8 +391,10 @@ async function completedMockWorker(
       try {
         await new Promise<void>(resolve => setImmediate(resolve));
         expect(sourceSettled).toBe(false); expect(foregroundSettled).toBe(false);
-        if (stage === "resource-abort") {
-          controller.abort(); await expect(source).rejects.toThrow(); await foreground;
+        if (stage.startsWith("resource-abort")) {
+          controller.abort(); await foreground;
+          await new Promise<void>(resolve => setImmediate(resolve)); expect(sourceSettled).toBe(true);
+          await expect(source).rejects.toThrow();
           expect(manager.hasUnsettled(h)).toBe(true); expect(promises.rm).not.toHaveBeenCalled();
         } else {
           releaseResource(); const record = await source; expect(record.sha256).toBe(digest(input));
@@ -436,7 +444,7 @@ it("accepts a valid >2048byte batch of bounded monotone original resource sample
 it("rejects a changed source reader inode before any broker dispatch instead of double-counting or trusting an alias", async () => {
   expect((await completedMockWorker("source-alias")).ok).toBe(false);
 });
-it.each(["resource-ready", "resource-abort"] as const)("joins SOURCE acknowledgment with the original delayed authenticated resource channel: %s", async stage => {
+it.each(["resource-ready", "resource-abort", "resource-abort-independent"] as const)("joins SOURCE acknowledgment with the original delayed authenticated resource channel: %s", async stage => {
   expect((await completedMockWorker(stage)).ok).toBe(false);
 });
 it.each(["validation", "cleanup", "broker-cleanup"] as const)(

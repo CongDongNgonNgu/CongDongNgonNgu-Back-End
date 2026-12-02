@@ -711,6 +711,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       return new Promise((resolve, reject) => {
         let settled = false;
         const fail = () => {
+          f.resourceReady?.reject(unavailable());
           if (settled) return;
           settled = true;
           clearTimeout(timer);
