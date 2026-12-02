@@ -171,7 +171,7 @@ async function namespaceInit(args, supervisor = false) {
     }
     if (mode === "late-original") retainedAfterForeground = !originalSettled && observer.hasUnsettled(invocation);
     const closure = await original;
-    let resources;if(result.ok){resources=observer.resourceObservation(invocation,closure);if(resources.selfPeakBytes<1||resources.rootPeakBytes<1)throw Error("RESOURCE_POSITIVE");}
+    let resources;if(result.ok){resources=observer.resourceObservation(invocation,closure);const scratch=observer.scratchObservation(invocation,closure);if(scratch.nativeBytes<1||Object.values(scratch).reduce((a,b)=>a+b,0)>67108864)throw Error("SCRATCH_OBSERVATION");if(resources.selfPeakBytes<1||resources.rootPeakBytes<1)throw Error("RESOURCE_POSITIVE");}
     finish(true, { resources, result, kind: observer.inspectClosure(invocation, closure), retainedAfterForeground, brokerCalls, commandCalls, unsettled: observer.hasUnsettled(invocation), uid: process.getuid(), parentPid: process.pid });
   } catch (e) {
     finish(false, { harnessError: typeof e?.message === "string" && /^STATE_[A-Z_]+$/.test(e.message) ? e.message : "ORIGINAL_PARENT_OBSERVER" });
