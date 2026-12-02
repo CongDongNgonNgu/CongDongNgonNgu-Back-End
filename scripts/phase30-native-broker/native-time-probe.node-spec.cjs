@@ -38,11 +38,11 @@ function namespaceInit(args,supervisor=false){
   }
   const original=pinnedBytes(timeFile),originalDeadline=performance.now()+(['expired-permit','late-permit'].includes(mode)?200:800);
   const child=spawn(executable,[],{cwd:directory,env,shell:false,...(mode==='unprivileged-version'?{uid:65534,gid:65534}:{}),stdio:['pipe','pipe','pipe','pipe','pipe','pipe','pipe']});
-  let frames='',total=0,diagnostic='',c,p1,auditEnd=false,auditHash=false,auditSize=0,started=false,resourceFrame,terminal,nativeOutEnd=false,nativeErrEnd=false,nativeOut=Buffer.alloc(0),nativeErr=Buffer.alloc(0),gateCalls=0,permitSent=false,aborted=false;
+  let frames='',total=0,diagnostic='',c,p1,auditEnd=false,auditHash=false,auditSize=0,started=false,resourceFrame,scratchFrame,terminal,nativeOutEnd=false,nativeErrEnd=false,nativeOut=Buffer.alloc(0),nativeErr=Buffer.alloc(0),gateCalls=0,permitSent=false,aborted=false;
   const audit=crypto.createHash('sha256');
-  const summary=()=>({resources:resourceFrame,terminal,brokerUid:c?.uid,brokerGid:c?.gid,brokerParentPid:c?.parentPid,started,auditEnd,auditHash,auditSize,nativeOutEnd,nativeErrEnd,nativeOut:nativeOut.toString('utf8'),nativeErr:nativeErr.toString('utf8'),gateCalls,permitSent});
+  const summary=()=>({scratch:scratchFrame,resources:resourceFrame,terminal,brokerUid:c?.uid,brokerGid:c?.gid,brokerParentPid:c?.parentPid,started,auditEnd,auditHash,auditSize,nativeOutEnd,nativeErrEnd,nativeOut:nativeOut.toString('utf8'),nativeErr:nativeErr.toString('utf8'),gateCalls,permitSent});
   function maybePermit(){
-   if(!c||!auditEnd||permitSent||terminal||aborted)return;
+   if(!c||!scratchFrame||!auditEnd||permitSent||terminal||aborted)return;
    if(!auditHash||performance.now()>=originalDeadline){child.stdin.end();return;}
    gateCalls++; // Trusted synthetic fresh-gate boundary, NOT actual SQL/native authorization.
    if(mode==='gate-denied'){aborted=true;child.stdin.end();return;}
@@ -67,6 +67,7 @@ function namespaceInit(args,supervisor=false){
    while((at=frames.indexOf('\n'))>=0){const line=frames.slice(0,at);frames=frames.slice(at+1);if(line.length>511)throw Error('FRAME');const value=JSON.parse(line);
     if(value.status==='CHALLENGE'){if(c)throw Error('DUP_CHALLENGE');p1=performance.now();c=challenge(value);if(c.uid!==(mode==='unprivileged-version'?65534:process.getuid())||c.gid!==(mode==='unprivileged-version'?65534:process.getgid())||c.parentPid!==process.pid)throw Error('BROKER_PROCESS_IDENTITY');maybePermit();continue;}
     if(c&&(value.kind!=='TIME_VERSION'||value.sequence!==0||value.nonce!==c.nonce))throw Error('IDENTITY');
+    if(value.status==='SCRATCH'){if(!c||scratchFrame||permitSent||Reflect.ownKeys(value).length!==9||value.nativeBytes!==PIN.bytes||value.timeBytes!==0||value.sourceBytes!==0||value.outputCapBytes!==0||value.metricCapBytes!==0)throw Error('SCRATCH_FRAME');scratchFrame=value;maybePermit();continue;}
     if(value.status==='STARTED'){if(started||terminal||!permitSent)throw Error('STARTED');started=true;if(mode==='abort-after-fork'){aborted=true;child.stdin.end();}continue;}
     if(value.status==='RESOURCES'){if(resourceFrame||!started||terminal||!Number.isSafeInteger(value.selfPeakBytes)||value.selfPeakBytes<0||!Number.isSafeInteger(value.rootPeakBytes)||value.rootPeakBytes<0)throw Error('RESOURCE_FRAME');resourceFrame=value;continue;}
     if(terminal)throw Error('DUP_TERMINAL');terminal=value;
