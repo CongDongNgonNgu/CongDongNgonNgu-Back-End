@@ -49,6 +49,12 @@ static int normalized_output;
 static char nonce[65];
 static uint64_t guard;
 static bool forked, stdout_eof, stderr_eof;
+static uint64_t scratch_native, scratch_time, scratch_source, scratch_output, scratch_metric;
+static uint64_t scratch_file(int fd, uint64_t maximum, bool exact) {
+  struct stat info;
+  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 || (uint64_t)info.st_size > maximum || (exact && (uint64_t)info.st_size != maximum)) unknown("SCRATCH_FSTAT");
+  return (uint64_t)info.st_size;
+}
 static uint64_t now_us(void) {
   struct timespec t;
   if (clock_gettime(CLOCK_MONOTONIC, &t) != 0 || t.tv_sec < 0 || (uint64_t)t.tv_sec > SAFE_US / UINT64_C(1000000)) return 0;
@@ -260,6 +266,18 @@ _Noreturn static void exec_time(int image, int output[2], int error[2]) {
   if (setrlimit(RLIMIT_FSIZE, &output_limit) != 0) _exit(121);
 #else
   int originals[] = {time_image, image, source_image, metric};
+  struct rlimit metric_limit = {4096u, 4096u};
+  if (setrlimit(RLIMIT_FSIZE, &metric_limit) != 0) _exit(121);
+#ifdef NATIVE_SCRATCH_TEST_METRIC_LIMIT
+  /* Closed test binary only: observe actual EFBIG without producing a core file. */
+  struct sigaction ignored;
+  memset(&ignored, 0, sizeof ignored);
+  ignored.sa_handler = SIG_IGN;
+  if (sigemptyset(&ignored.sa_mask) != 0 || sigaction(SIGXFSZ, &ignored, NULL) != 0) _exit(123);
+  unsigned char excess = 1;
+  if (pwrite(metric, &excess, 1, 4096) >= 0) _exit(124);
+  _exit(errno == EFBIG ? 126 : 125);
+#endif
 #endif
   const size_t inherited = sizeof originals / sizeof originals[0];
   int held[sizeof originals / sizeof originals[0]];
@@ -405,9 +423,27 @@ int main(int argc, char **argv) {
 #else
   int image = sealed_image(3, 4, BROKER_BYTES, true, false, true);
 #endif
+  scratch_native = scratch_file(image, BROKER_BYTES, true);
+#ifdef BROKER_SOURCE_COMMAND
+  scratch_time = scratch_file(time_image, 27384u, true);
+  scratch_source = scratch_file(source_image, BROKER_INPUT_BOUND, false);
+  if (!scratch_source || scratch_file(metric, 0, true) != 0) unknown("SCRATCH_EMPTY_INPUT");
+#ifdef BROKER_DERIVATIVE_BOUND
+  scratch_output = BROKER_DERIVATIVE_BOUND;
+  scratch_metric = BROKER_DERIVATIVE_BOUND;
+  if (scratch_file(normalized_output, 0, true) != 0) unknown("SCRATCH_OUTPUT_INITIAL");
+#else
+  scratch_metric = 4096u;
+#endif
+#endif
+  if (scratch_native + scratch_time + scratch_source + scratch_output + scratch_metric > UINT64_C(67108864)) unknown("SCRATCH_LIMIT");
   fresh();
   uint64_t sample = now_us();
   printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"CHALLENGE\",\"clockUs\":%" PRIu64 ",\"guardUs\":%" PRIu64 ",\"uid\":%lu,\"gid\":%lu,\"parentPid\":%ld}\n", nonce, sample, guard, (unsigned long)getuid(), (unsigned long)getgid(), (long)getppid());
+#ifdef NATIVE_SCRATCH_TEST_PROFILE
+  scratch_source++;
+#endif
+  printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"SCRATCH\",\"nativeBytes\":%" PRIu64 ",\"timeBytes\":%" PRIu64 ",\"sourceBytes\":%" PRIu64 ",\"outputCapBytes\":%" PRIu64 ",\"metricCapBytes\":%" PRIu64 "}\n", nonce, scratch_native, scratch_time, scratch_source, scratch_output, scratch_metric);
   fflush(stdout);
   if (!permit()) {
     no_fork();
@@ -488,6 +524,10 @@ int main(int argc, char **argv) {
     if (now >= guard) stopped = true;
     if (no_children() && root_reaped && stdout_eof && stderr_eof) {
 #ifdef BROKER_SOURCE_COMMAND
+      (void)scratch_file(metric, scratch_metric, false);
+#ifdef BROKER_DERIVATIVE_BOUND
+      (void)scratch_file(normalized_output, scratch_output, false);
+#endif
       unsigned char observed[129];
       ssize_t measured;
       do { measured = pread(metric, observed, sizeof observed, 0); } while (measured < 0 && errno == EINTR);

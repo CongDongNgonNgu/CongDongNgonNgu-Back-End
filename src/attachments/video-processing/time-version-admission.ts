@@ -1,4 +1,4 @@
-import {createSerializedNativeResourceAccount} from "./video-resource-observation";
+import {createSerializedNativeResourceAccount,createSerializedNativeScratchAccount} from "./video-resource-observation";
 import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
 import type { NativeSourceResult, NativeNormalizeResult, NativeThumbnailResult } from "./native-source-observer";
 import { createVideoCommandAdmission, VideoCommandOffer, VideoCommandRequest, VideoCommandTicket } from "./video-command-admission";
@@ -140,7 +140,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
   const { owner, channel, signal, admitBroker, admitCommand } = input, began = performance.now();
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline) || input.deadline <= began || typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
   const deadline = Math.min(input.deadline, began + 15000), entries = new WeakMap<VideoCommandTicket, Entry<R>>(), originals: Entry<R>[] = [];
-  const resourceAccount=createSerializedNativeResourceAccount();
+  const resourceAccount=createSerializedNativeResourceAccount(),scratchAccount=createSerializedNativeScratchAccount();
   let sealed = false;
   const entry = (ticket: VideoCommandTicket): Entry<R> => entries.get(ticket) || unavailable();
   const protocol = createVideoCommandAdmission({
@@ -167,7 +167,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
     inspectOriginalClose(ticket, receipt) {
       const value = entry(ticket), kind = value.observer.inspectClosure(value.invocation, receipt as NativeTimeClosure);
       if(kind==="COMMAND_CLOSED"&&value.succeeded){
-        try{resourceAccount.recordClosedCommand(ticket,value.observer.resourceObservation(value.invocation,receipt as NativeTimeClosure),value.nativePeakBytes);}catch{value.succeeded=false;seal();}
+        try{scratchAccount.recordClosedCommand(ticket,value.observer.scratchObservation(value.invocation,receipt as NativeTimeClosure));resourceAccount.recordClosedCommand(ticket,value.observer.resourceObservation(value.invocation,receipt as NativeTimeClosure),value.nativePeakBytes);}catch{value.succeeded=false;seal();}
       }
       value.classified = true;
       value.completed = kind === "COMMAND_CLOSED" && value.succeeded;
@@ -192,7 +192,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
   function seal() { sealed = true; protocol.seal(); for (const value of originals) value.observer.retire(value.invocation); return protocol.state; }
   return Object.freeze({
     get state() { return protocol.state; },
-    resourceSnapshot:resourceAccount.snapshot,
+    resourceSnapshot:()=>Object.freeze({...resourceAccount.snapshot(),maximumScratchReservationBytes:scratchAccount.snapshot().maximumScratchReservationBytes}),
     get versionsComplete() { return !sealed && originals.length === observers.length && originals.every(value => value.completed) && (protocol.state === "PROTOCOL_OPEN" || observers.length === 10 && protocol.state === "PROTOCOL_COMPLETE"); },
     offerNextVersion(): Readonly<VideoCommandOffer> {
       if (sealed || originals.length >= observers.length || originals.some(value => !value.completed || !value.classified || value.observer.hasUnsettled(value.invocation))) return unavailable();

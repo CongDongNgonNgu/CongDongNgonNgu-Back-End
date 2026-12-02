@@ -1,4 +1,4 @@
-import { strictNativeResourceObservation, type NativeResourceObservation } from "./video-resource-observation";
+import { strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -33,6 +33,7 @@ export interface NativeTimeObserver {
   retire(invocation: NativeTimeInvocation): void;
   observeOriginal(invocation: NativeTimeInvocation): Promise<NativeTimeClosure>;
   inspectClosure(invocation: NativeTimeInvocation, closure: NativeTimeClosure): NativeTimeClosureKind;
+  scratchObservation(invocation: NativeTimeInvocation, closure: NativeTimeClosure): Readonly<NativeScratchObservation>;
   resourceObservation(invocation: NativeTimeInvocation, closure: NativeTimeClosure): Readonly<NativeResourceObservation>;
   hasUnsettled(invocation: NativeTimeInvocation): boolean;
   state(invocation: NativeTimeInvocation): NativeTimeState;
@@ -89,6 +90,7 @@ interface Facts {
   nativeLimit?: number;
   terminal?: Terminal;
   resources?:Readonly<NativeResourceObservation>;
+  scratch?:Readonly<NativeScratchObservation>;
   childClosed: boolean;
   inputClosed: boolean;
   controlClosed: boolean;
@@ -211,7 +213,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     else reject(f, resourceExceeded?"PROCESSING_MEMORY_LIMIT": f.signal.aborted ? "PROCESSING_CANCELLED" : performance.now() >= f.admittedDeadline ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
   async function commandGate(f: Facts) {
-    if (!f.challenge || !f.auditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
+    if (!f.scratch || !f.challenge || !f.auditEnd || f.commandGateStarted || f.terminal || f.state === "UNKNOWN" || f.state === "CLOSED") return;
     if (!f.auditValid) { retire(f, "PROCESSING_INVALID"); return; }
     f.commandGateStarted = true;
     try {
@@ -242,7 +244,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (!value || typeof value !== "object") return unavailable();
     const type = Object.getOwnPropertyDescriptor(value, "status")?.value;
     const keys = type === "CHALLENGE" ? ["clockUs", "guardUs", "uid", "gid", "parentPid"] :
-      type === "RESOURCES" ? ["selfPeakBytes","rootPeakBytes"] : type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
+      type === "SCRATCH" ? ["nativeBytes","timeBytes","sourceBytes","outputCapBytes","metricCapBytes"] : type === "RESOURCES" ? ["selfPeakBytes","rootPeakBytes"] : type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
       type === "COMMAND_CLOSED" ? ["commandOk", "rootCode", "rootSignal", "rootResult", "stdoutEof", "stderrEof", "records"] :
       type === "UNKNOWN" ? ["reason", "forked"] : undefined;
     if (!keys) return unavailable();
@@ -259,6 +261,14 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (f.challenge && raw.nonce !== f.challenge.nonce) return unavailable();
     if (type === "UNKNOWN") { uncertain(f); return; }
     if (!f.challenge) return unavailable();
+    if(type === "SCRATCH") {
+      if(f.scratch||f.permitIntent||f.nativeStarted)return unavailable();
+      const data=strictNativeScratchObservation({nativeBytes:raw.nativeBytes,timeBytes:raw.timeBytes,sourceBytes:raw.sourceBytes,outputCapBytes:raw.outputCapBytes,metricCapBytes:raw.metricCapBytes});
+      if(data.nativeBytes!==nativePin.bytes||data.timeBytes!==0||data.sourceBytes!==0||data.outputCapBytes!==0||data.metricCapBytes!==0)return unavailable();
+      const sum=data.nativeBytes+data.timeBytes+data.sourceBytes+data.outputCapBytes+data.metricCapBytes;
+      if(!Number.isSafeInteger(sum)||sum>67108864)return unavailable();
+      f.scratch=data;void commandGate(f);return;
+    }
     if (type === "STARTED") {
       if (!f.permitIntent || f.nativeStarted) return unavailable();
       f.nativeStarted = true;
@@ -467,6 +477,11 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       const f = facts(invocation), receipt = closure && typeof closure === "object" ? receipts.get(closure) : undefined;
       if (!receipt || receipt.facts !== f) return unavailable();
       return receipt.kind;
+    },
+    scratchObservation(invocation, closure) {
+      const f=facts(invocation),receipt=closure&&typeof closure==="object"?receipts.get(closure):undefined;
+      if(!receipt||receipt.facts!==f||receipt.kind!=="COMMAND_CLOSED"||!f.scratch)return unavailable();
+      return strictNativeScratchObservation(f.scratch);
     },
     resourceObservation(invocation, closure) {
       const f=facts(invocation),receipt=closure&&typeof closure==="object"?receipts.get(closure):undefined;

@@ -9,6 +9,12 @@ import * as source from "./native-source-observer";
 const originalTurn = setImmediate;
 const digest = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 type Scenario =
+  | "missing-scratch"
+  | "bad-scratch-output"
+  | "bad-scratch-metric"
+  | "foreign-scratch"
+  | "bad-scratch"
+  | "duplicate-scratch"
   | "positive"
   | "expanded-command"
   | "expired-before-command"
@@ -231,6 +237,13 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
           parentPid: process.pid,
         }) + "\n",
       );
+      const scratch={kind,sequence:0,nonce:"a".repeat(64),status:"SCRATCH",nativeBytes:image.length,timeBytes:sourceMode?timeImage.length:0,sourceBytes:sourceMode?sourceBytes.length:0,outputCapBytes:0,metricCapBytes:sourceMode?4096:0};
+      if(scenario==="bad-scratch")scratch.sourceBytes++;
+      if(scenario==="bad-scratch-output")scratch.outputCapBytes=1;
+      if(scenario==="bad-scratch-metric")scratch.metricCapBytes++;
+      if(scenario==="foreign-scratch")scratch.nonce="b".repeat(64);
+      if(scenario!=="missing-scratch")status.write(JSON.stringify(scratch)+"\n");
+      if(scenario==="duplicate-scratch")status.write(JSON.stringify(scratch)+"\n");
     });
     return child;
   });
@@ -286,6 +299,7 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       }
     };
     await flush();
+    if(scenario==="missing-scratch"){expect(command).not.toHaveBeenCalled();clock=301;await jest.advanceTimersByTimeAsync(201);await flush();}
     if (scenario === "pending-gate") {
       expect(command).toHaveBeenCalledTimes(1);
       clock = 301;
@@ -306,10 +320,10 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       await flush();
     }
     await foreground;
-    if(scenario==="duplicate-resources"||scenario==="foreign-resources"){expect(observer.hasUnsettled(h)).toBe(true);return {result,permits,commandCalls:command.mock.calls.length,closure:"UNKNOWN"};}
+    if(scenario==="duplicate-resources"||scenario==="foreign-resources"||scenario==="bad-scratch"||scenario==="duplicate-scratch"||scenario==="bad-scratch-output"||scenario==="bad-scratch-metric"||scenario==="foreign-scratch"){expect(observer.hasUnsettled(h)).toBe(true);return {result,permits,commandCalls:command.mock.calls.length,closure:"UNKNOWN"};}
     const receipt = await observer.observeOriginal(h);
     expect(observer.hasUnsettled(h)).toBe(false);
-    if(scenario!=="missing-resources"&&scenario!=="zero-resources"&&observer.inspectClosure(h,receipt)==="COMMAND_CLOSED"){expect(observer.resourceObservation(h,receipt)).toEqual({selfPeakBytes:1024,rootPeakBytes:2048});expect(()=>observer.resourceObservation(h,{...receipt})).toThrow();}
+    if(scenario!=="missing-resources"&&scenario!=="zero-resources"&&observer.inspectClosure(h,receipt)==="COMMAND_CLOSED"){expect(observer.scratchObservation(h,receipt).nativeBytes).toBe(image.length);expect(()=>observer.scratchObservation(h,{...receipt})).toThrow();expect(observer.resourceObservation(h,receipt)).toEqual({selfPeakBytes:1024,rootPeakBytes:2048});expect(()=>observer.resourceObservation(h,{...receipt})).toThrow();}
     return {
       result,
       permits,
@@ -374,3 +388,8 @@ for (const sourceMode of [false, true])
 for(const sourceMode of [false,true])for(const scenario of ["missing-resources","duplicate-resources","foreign-resources"] as const)it(`resource frame ${scenario} cannot grant ${sourceMode?"source":"version"} success`,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.closure).toBe(scenario==="missing-resources"?"COMMAND_CLOSED":"UNKNOWN");});
 
 for(const sourceMode of [false,true])it(`actual zero owner RSS cannot grant ${sourceMode?"source":"version"} success but preserves authenticated closure`,async()=>{const r=await fixture(sourceMode,"zero-resources");expect(r.result.ok).toBe(false);expect(r.closure).toBe("COMMAND_CLOSED");});
+
+for(const sourceMode of [false,true])for(const scenario of ["bad-scratch","duplicate-scratch"] as const)it(`scratch ${scenario} denies original gate ${sourceMode}`,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.commandCalls).toBe(0);expect(r.permits).toBe(0);expect(r.closure).toBe("UNKNOWN");});
+
+for(const sourceMode of [false,true])for(const scenario of ["bad-scratch-output","bad-scratch-metric","foreign-scratch"] as const)it(`scratch exact role capacities/provenance ${scenario} ${sourceMode}`,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.commandCalls).toBe(0);expect(r.permits).toBe(0);expect(r.closure).toBe("UNKNOWN");});
+for(const sourceMode of [false,true])it(`missing scratch frame cannot invoke command admission ${sourceMode}`,async()=>{const r=await fixture(sourceMode,"missing-scratch");expect(r.result.ok).toBe(false);expect(r.commandCalls).toBe(0);expect(r.permits).toBe(0);expect(r.closure).toBe("NO_COMMAND_FORK");});
