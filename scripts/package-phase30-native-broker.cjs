@@ -5,6 +5,8 @@ const { spawn } = require("node:child_process");
 const sourcePins = require("./phase30-native-broker/source-pins.json");
 const PINS = Object.freeze(sourcePins.members.map(x => Object.freeze({ ...x })));
 const BROKERS = Object.freeze({
+  THUMBNAIL: Object.freeze({ name: "native-thumbnail-broker", entry: "native-thumbnail.c" }),
+  THUMBNAIL_DECODE: Object.freeze({ name: "native-thumbnail-decode-broker", entry: "native-thumbnail-decode.c" }),
   NORMALIZE_VIDEO: Object.freeze({ name: "native-normalize-video-broker", entry: "native-normalize-video.c" }),
   NORMALIZE_AUDIO: Object.freeze({ name: "native-normalize-audio-broker", entry: "native-normalize-audio.c" }),
   OUTPUT_PROBE: Object.freeze({ name: "native-output-probe-broker", entry: "native-output-probe.c" }),
