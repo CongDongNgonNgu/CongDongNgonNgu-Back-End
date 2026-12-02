@@ -81,6 +81,7 @@ interface Facts {
   handle: ControlledWorkerInvocation;
   input: Buffer;
   options: ControlledWorkerPreparation;
+  admittedDeadline: number;
   started: boolean;
   retired: boolean;
   unknown: boolean;
@@ -137,7 +138,11 @@ export function createControlledVideoWorkerCustody(
     return f;
   }
   function check(f: Facts, deadline = f.options.deadline) {
-    if (f.retired || f.options.signal.aborted || performance.now() >= deadline)
+    if (
+      f.retired ||
+      f.options.signal.aborted ||
+      performance.now() >= Math.min(deadline, f.admittedDeadline)
+    )
       throw unavailable();
   }
   function complete(f: Facts) {
@@ -314,6 +319,7 @@ export function createControlledVideoWorkerCustody(
       f.handles.add(input);
       check(f);
       const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
+      f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
       check(f, deadline);
       f.spawnAttempted = true;
       const child: ChildProcess = spawn("/proc/self/fd/9", [], {
@@ -452,6 +458,7 @@ export function createControlledVideoWorkerCustody(
             originalGate = (async () => {
               try {
                 const bound = await gate(f, f.options.admitWorker, deadline);
+                f.admittedDeadline = Math.min(f.admittedDeadline, bound);
                 check(f, bound);
                 const mapped = Math.min(
                   record.guardUs,
@@ -557,6 +564,7 @@ export function createControlledVideoWorkerCustody(
         JSON.stringify(result.structure) !== JSON.stringify(expected)
       )
         throw unavailable();
+      check(f);
       resultValue = Object.freeze({
         ...result,
         structure: Object.freeze({ ...expected }),
@@ -605,6 +613,7 @@ export function createControlledVideoWorkerCustody(
         handle,
         input: Buffer.from(input),
         options: { ...o, deadline } as unknown as ControlledWorkerPreparation,
+        admittedDeadline: deadline,
         started: false,
         retired: false,
         unknown: false,
