@@ -79,13 +79,13 @@ CREATE TABLE phase30_test_execution.bound_operations (
  slot_count integer NOT NULL CHECK(slot_count BETWEEN 0 AND 256),
  policy_key text, policy_attempt_key text,
  finalization_mode text CHECK(finalization_mode IN ('PRODUCER','STATUS_ONLY')),
- finalization_format text CHECK(finalization_format IN ('IMAGE')),
+ finalization_format text CHECK(finalization_format IN ('IMAGE','VIDEO')),
  CHECK(finalization_format IS NULL OR (finalization_mode IS NOT NULL AND source_upload_mode IS NULL)),
  source_upload_mode text CHECK(source_upload_mode IN ('CREATE_SOURCE','COMPLETED_REPLAY')),
  CHECK(source_upload_mode IS NULL OR (finalization_mode IS NULL AND policy_key IS NOT NULL AND ingress_bytes BETWEEN 1 AND 4194304 AND egress_bytes=0 AND processing_attempts=0 AND
   ((source_upload_mode='CREATE_SOURCE' AND slot_count=5) OR (source_upload_mode='COMPLETED_REPLAY' AND slot_count=1)))),
  CHECK(finalization_mode IS NULL OR (policy_key IS NOT NULL AND ingress_bytes=0 AND egress_bytes=0 AND
-  ((finalization_mode='PRODUCER' AND processing_attempts=1 AND slot_count=CASE WHEN finalization_format='IMAGE' THEN 8 ELSE 5 END) OR
+  ((finalization_mode='PRODUCER' AND processing_attempts=1 AND slot_count=CASE WHEN finalization_format IN ('IMAGE','VIDEO') THEN 8 ELSE 5 END) OR
    (finalization_mode='STATUS_ONLY' AND processing_attempts=0 AND slot_count=0)))),
  CHECK((policy_key IS NULL AND policy_attempt_key IS NULL) OR
   (policy_key IS NOT NULL AND policy_attempt_key IS NOT NULL
@@ -125,11 +125,11 @@ CREATE TABLE phase30_test_execution.internal_cleanup_entries (
  FOREIGN KEY(run_id,executing_operation_key) REFERENCES phase30_test_execution.bound_operations(run_id,operation_key),
  FOREIGN KEY(run_id,job_slot_key) REFERENCES phase30_test_execution.slots(run_id,slot_key),
  CHECK((kind='SOURCE' AND format IS NULL AND sha256 IS NOT NULL AND byte_count IS NOT NULL AND byte_count BETWEEN 1 AND 4194304) OR
-       (kind='NORMALIZED' AND format IS NOT NULL AND format IN ('TEXT','IMAGE') AND retirement_operation_key IS NULL AND sha256 IS NULL AND byte_count IS NULL) OR
-       (kind='THUMBNAIL' AND format IS NOT NULL AND format='IMAGE' AND retirement_operation_key IS NULL AND sha256 IS NULL AND byte_count IS NULL)),
+       (kind='NORMALIZED' AND format IS NOT NULL AND format IN ('TEXT','IMAGE','VIDEO') AND retirement_operation_key IS NULL AND sha256 IS NULL AND byte_count IS NULL) OR
+       (kind='THUMBNAIL' AND format IS NOT NULL AND format IN ('IMAGE','VIDEO') AND retirement_operation_key IS NULL AND sha256 IS NULL AND byte_count IS NULL)),
  CHECK((state='AVAILABLE' AND retirement_purpose IS NULL AND executing_operation_key IS NULL AND proof_kind IS NULL AND lease_owner IS NULL AND attachment_version IS NULL AND object_version IS NULL AND allocated_at IS NULL AND manifest_sha256 IS NULL AND manifest_byte_count IS NULL) OR
        (state='BOUND' AND retirement_purpose IS NOT NULL AND executing_operation_key IS NOT NULL AND proof_kind IS NOT NULL AND lease_owner IS NOT NULL AND attachment_version IS NOT NULL AND object_version IS NOT NULL AND attachment_version>=0 AND object_version>=1 AND allocated_at IS NOT NULL AND manifest_sha256 IS NOT NULL AND manifest_byte_count IS NOT NULL AND
-        ((kind='SOURCE' AND manifest_sha256=sha256 AND manifest_byte_count=byte_count) OR (kind IN ('NORMALIZED','THUMBNAIL') AND manifest_byte_count BETWEEN 1 AND CASE WHEN kind='THUMBNAIL' THEN 262144 WHEN format='IMAGE' THEN 4194304 ELSE 65536 END))))
+        ((kind='SOURCE' AND manifest_sha256=sha256 AND manifest_byte_count=byte_count) OR (kind IN ('NORMALIZED','THUMBNAIL') AND manifest_byte_count BETWEEN 1 AND CASE WHEN kind='THUMBNAIL' THEN 262144 WHEN format='IMAGE' THEN 4194304 WHEN format='VIDEO' THEN 3145728 ELSE 65536 END))))
 );
 CREATE FUNCTION phase30_test_execution.request_totals(target uuid, reserved_only boolean) RETURNS jsonb
 LANGUAGE sql VOLATILE SET search_path=pg_catalog AS $$
@@ -189,14 +189,15 @@ BEGIN
     OR EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=NEW.run_id AND
       ((i.kind='SOURCE' AND i.retirement_operation_key IS NOT NULL AND (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries n WHERE n.run_id=i.run_id AND n.kind='NORMALIZED' AND n.creator_operation_key=i.retirement_operation_key AND n.attachment_id=i.attachment_id)<>1)
        OR (i.kind IN ('NORMALIZED','THUMBNAIL') AND (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries u WHERE u.run_id=i.run_id AND u.kind='SOURCE' AND u.retirement_operation_key=i.creator_operation_key AND u.attachment_id=i.attachment_id)<>1)))
-    -- Every tagged IMAGE producer is executable only with all three exact prelisted jobs.
-    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.finalization_format='IMAGE' AND o.finalization_mode='PRODUCER' AND
+    OR (SELECT count(*) FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND finalization_format='VIDEO' AND finalization_mode='PRODUCER')>1
+    -- Every tagged IMAGE/VIDEO producer is executable only with all three exact prelisted jobs.
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.finalization_format IN ('IMAGE','VIDEO') AND o.finalization_mode='PRODUCER' AND
       ((SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=o.run_id AND i.kind='SOURCE' AND i.retirement_operation_key=o.operation_key AND i.attachment_id=o.attachment_id)<>1
-       OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=o.run_id AND i.kind='NORMALIZED' AND i.format='IMAGE' AND i.creator_operation_key=o.operation_key AND i.attachment_id=o.attachment_id)<>1
-       OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=o.run_id AND i.kind='THUMBNAIL' AND i.format='IMAGE' AND i.creator_operation_key=o.operation_key AND i.attachment_id=o.attachment_id)<>1))
+       OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=o.run_id AND i.kind='NORMALIZED' AND i.format=o.finalization_format AND i.creator_operation_key=o.operation_key AND i.attachment_id=o.attachment_id)<>1
+       OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries i WHERE i.run_id=o.run_id AND i.kind='THUMBNAIL' AND i.format=o.finalization_format AND i.creator_operation_key=o.operation_key AND i.attachment_id=o.attachment_id)<>1))
     OR EXISTS(SELECT 1 FROM phase30_test_execution.internal_cleanup_entries n JOIN phase30_test_execution.internal_cleanup_entries t ON t.run_id=n.run_id AND t.creator_operation_key=n.creator_operation_key AND t.kind='THUMBNAIL'
-      WHERE n.run_id=NEW.run_id AND n.kind='NORMALIZED' AND n.format='IMAGE' AND
-       (t.format<>'IMAGE' OR t.attachment_id<>n.attachment_id OR t.attempt_id<>n.attempt_id OR t.claim_id=n.claim_id OR t.supervision_id=n.supervision_id))
+      WHERE n.run_id=NEW.run_id AND n.kind='NORMALIZED' AND n.format IN ('IMAGE','VIDEO') AND
+       (t.format<>n.format OR t.attachment_id<>n.attachment_id OR t.attempt_id<>n.attempt_id OR t.claim_id=n.claim_id OR t.supervision_id=n.supervision_id))
     OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND
      ((SELECT count(*) FROM phase30_test_execution.operation_slots m WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key)<>o.slot_count
       OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.operation_edges e WHERE e.run_id=o.run_id AND e.operation_key=o.operation_key)))
@@ -211,7 +212,7 @@ BEGIN
         AND s.role IN ('PROCESSING_OWNER','DERIVATIVE_ATTEMPT','NORMALIZED_OBJECT','PUT_CLAIM','PUT_SUPERVISION'))<>5
       OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
        WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key)<>5))
-    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.finalization_format='IMAGE' AND o.finalization_mode='PRODUCER' AND
+    OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations o WHERE o.run_id=NEW.run_id AND o.finalization_format IN ('IMAGE','VIDEO') AND o.finalization_mode='PRODUCER' AND
      (SELECT array_agg(s.role ORDER BY s.role COLLATE "C") FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key)
        WHERE m.run_id=o.run_id AND m.operation_key=o.operation_key AND s.attachment_id=o.attachment_id)
       IS DISTINCT FROM ARRAY['DERIVATIVE_ATTEMPT','NORMALIZED_OBJECT','PROCESSING_OWNER','PUT_CLAIM','PUT_CLAIM','PUT_SUPERVISION','PUT_SUPERVISION','THUMBNAIL_OBJECT']::text[])
@@ -512,16 +513,16 @@ BEGIN
  IF parent.state<>'PREPARED' OR parent.preparation_sealed OR NOT parent.activation_control_required OR clock_timestamp()>=parent.expires_at OR NEW.state<>'AVAILABLE' OR NEW.proof_kind IS NOT NULL OR NEW.retirement_purpose IS NOT NULL OR NEW.executing_operation_key IS NOT NULL OR NEW.lease_owner IS NOT NULL OR NEW.attachment_version IS NOT NULL OR NEW.object_version IS NOT NULL OR NEW.allocated_at IS NOT NULL OR NEW.manifest_sha256 IS NOT NULL OR NEW.manifest_byte_count IS NOT NULL
   OR (SELECT count(*) FROM phase30_test_execution.internal_cleanup_entries WHERE run_id=NEW.run_id)>=parent.internal_cleanup_count THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
  SELECT * INTO creator FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.creator_operation_key;
- IF NOT FOUND OR creator.attachment_id<>NEW.attachment_id OR creator.processing_attempts<>(CASE WHEN NEW.kind='SOURCE' THEN 0 ELSE 1 END) OR creator.slot_count<>(CASE WHEN NEW.kind<>'SOURCE' AND NEW.format='IMAGE' THEN 8 ELSE 5 END)
-  OR (NEW.kind<>'SOURCE' AND creator.finalization_format IS DISTINCT FROM (CASE WHEN NEW.format='IMAGE' THEN 'IMAGE'::text ELSE NULL::text END))
+ IF NOT FOUND OR creator.attachment_id<>NEW.attachment_id OR creator.processing_attempts<>(CASE WHEN NEW.kind='SOURCE' THEN 0 ELSE 1 END) OR creator.slot_count<>(CASE WHEN NEW.kind<>'SOURCE' AND NEW.format IN ('IMAGE','VIDEO') THEN 8 ELSE 5 END)
+  OR (NEW.kind<>'SOURCE' AND creator.finalization_format IS DISTINCT FROM (CASE WHEN NEW.format IN ('IMAGE','VIDEO') THEN NEW.format ELSE NULL::text END))
   OR (NEW.kind='SOURCE' AND creator.ingress_bytes<NEW.byte_count) OR (NEW.kind IN ('NORMALIZED','THUMBNAIL') AND creator.ingress_bytes<>0)
   OR EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.entry_key)
   OR NOT EXISTS(SELECT 1 FROM phase30_test_execution.slots s WHERE s.run_id=NEW.run_id AND s.slot_key=NEW.job_slot_key AND s.operation_key=NEW.entry_key AND s.attachment_id=NEW.attachment_id AND s.role='CLEANUP_JOB' AND s.state='AVAILABLE')
   OR EXISTS(SELECT 1 FROM phase30_test_execution.operation_slots WHERE run_id=NEW.run_id AND slot_key=NEW.job_slot_key)
   OR (SELECT count(*) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.creator_operation_key AND s.attachment_id=NEW.attachment_id AND ((NEW.kind='SOURCE' AND s.role='UPLOAD_OWNER') OR (NEW.kind IN ('NORMALIZED','THUMBNAIL') AND s.role='PROCESSING_OWNER') OR (s.role=CASE WHEN NEW.kind='SOURCE' THEN 'SOURCE_OBJECT' WHEN NEW.kind='THUMBNAIL' THEN 'THUMBNAIL_OBJECT' ELSE 'NORMALIZED_OBJECT' END AND s.id=NEW.object_id) OR (s.role=CASE WHEN NEW.kind='SOURCE' THEN 'SOURCE_ATTEMPT' ELSE 'DERIVATIVE_ATTEMPT' END AND s.id=NEW.attempt_id) OR (s.role='PUT_CLAIM' AND s.id=NEW.claim_id) OR (s.role='PUT_SUPERVISION' AND s.id=NEW.supervision_id)))<>5
-  OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.creator_operation_key)<>(CASE WHEN NEW.kind<>'SOURCE' AND NEW.format='IMAGE' THEN 6 ELSE 5 END)
+  OR (SELECT count(DISTINCT s.role) FROM phase30_test_execution.operation_slots m JOIN phase30_test_execution.slots s USING(run_id,slot_key) WHERE m.run_id=NEW.run_id AND m.operation_key=NEW.creator_operation_key)<>(CASE WHEN NEW.kind<>'SOURCE' AND NEW.format IN ('IMAGE','VIDEO') THEN 6 ELSE 5 END)
  THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
- IF NEW.retirement_operation_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.retirement_operation_key AND attachment_id=NEW.attachment_id AND processing_attempts=1 AND slot_count=CASE WHEN finalization_format='IMAGE' THEN 8 ELSE 5 END) THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
+ IF NEW.retirement_operation_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM phase30_test_execution.bound_operations WHERE run_id=NEW.run_id AND operation_key=NEW.retirement_operation_key AND attachment_id=NEW.attachment_id AND processing_attempts=1 AND slot_count=CASE WHEN finalization_format IN ('IMAGE','VIDEO') THEN 8 ELSE 5 END AND (finalization_format IS DISTINCT FROM 'VIDEO' OR NEW.byte_count<=3145728)) THEN RAISE EXCEPTION 'TEST_ADMISSION_LEDGER';END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER guard_internal_cleanup BEFORE INSERT OR UPDATE OR DELETE ON phase30_test_execution.internal_cleanup_entries FOR EACH ROW EXECUTE FUNCTION phase30_test_execution.guard_internal_cleanup();

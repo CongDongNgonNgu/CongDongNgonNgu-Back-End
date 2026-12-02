@@ -358,7 +358,7 @@ export function validateOperationDeclarations(
             input = object(o.statusCharges, Object.keys(RUN_LIMITS));
           if (
             principal.kind !== "ACTOR" ||
-            !["TEXT", "IMAGE"].includes(attachment.initiation.format) ||
+            !["TEXT", "IMAGE", "VIDEO"].includes(attachment.initiation.format) ||
             attemptKeys.length < 2 ||
             !attemptKeys.includes(producerAttemptKey)
           )

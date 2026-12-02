@@ -78,7 +78,7 @@ function common(
   )
     return fail();
 }
-function textFinalizer(
+function configuredFinalizer(
   k: string,
   attachmentId: string,
   inventory: FixtureInventory,
@@ -96,7 +96,7 @@ function textFinalizer(
         op.attemptKeys.length < 2 ||
         !op.statusCharges)) ||
     op.charges.processingAttempts !== 1 ||
-    !["TEXT", "IMAGE"].includes(
+    !["TEXT", "IMAGE", "VIDEO"].includes(
       inventory.attachments.find((a) => a.id === attachmentId)?.initiation
         .format ?? "",
     )
@@ -127,7 +127,7 @@ export function validateSourceCleanupDeclarations(
       )
         return fail();
       if ("retirementOperationKey" in r)
-        textFinalizer(
+        configuredFinalizer(
           r.retirementOperationKey,
           r.attachmentId,
           inventory,
@@ -171,7 +171,7 @@ export function validateNormalizedCleanupDeclarations(
       "jobSlotKey",
     ]).map((r) => {
       common(r, "creatorOperationKey", inventory, operations);
-      textFinalizer(
+      configuredFinalizer(
         r.creatorOperationKey,
         r.attachmentId,
         inventory,
@@ -208,7 +208,7 @@ export function validateNormalizedCleanupDeclarations(
   }
 }
 
-/** Closed IMAGE thumbnail declaration links, not an allocation/cleanup grant. */
+/** Closed IMAGE/VIDEO thumbnail declaration links, not an allocation/cleanup grant. */
 export function validateThumbnailCleanupDeclarations(
   value: unknown,
   inventory: FixtureInventory,
@@ -233,15 +233,14 @@ export function validateThumbnailCleanupDeclarations(
       "jobSlotKey",
     ]).map((r) => {
       common(r, "creatorOperationKey", inventory, operations);
-      textFinalizer(
+      configuredFinalizer(
         r.creatorOperationKey,
         r.attachmentId,
         inventory,
         operations,
       );
       if (
-        inventory.attachments.find((a) => a.id === r.attachmentId)?.initiation
-          .format !== "IMAGE" ||
+        !["IMAGE", "VIDEO"].includes(inventory.attachments.find((a) => a.id === r.attachmentId)?.initiation.format ?? "") ||
         creators.has(r.creatorOperationKey) ||
         normalized.filter(
           (n) =>
@@ -260,8 +259,7 @@ export function validateThumbnailCleanupDeclarations(
     if (
       normalized.some(
         (n) =>
-          inventory.attachments.find((a) => a.id === n.attachmentId)?.initiation
-            .format === "IMAGE" && !creators.has(n.creatorOperationKey),
+          ["IMAGE", "VIDEO"].includes(inventory.attachments.find((a) => a.id === n.attachmentId)?.initiation.format ?? "") && !creators.has(n.creatorOperationKey),
       )
     )
       return fail();

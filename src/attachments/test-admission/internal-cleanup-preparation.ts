@@ -120,8 +120,8 @@ export function parseCleanupPreparation(
         return fail();
     } else if (
       !(r.kind === "THUMBNAIL"
-        ? r.format === "IMAGE"
-        : ["TEXT", "IMAGE"].includes(r.format as string))
+        ? ["IMAGE", "VIDEO"].includes(r.format as string)
+        : ["TEXT", "IMAGE", "VIDEO"].includes(r.format as string))
     )
       return fail();
     const slot = slots.find((s) => s.key === r.jobSlotKey);
@@ -153,7 +153,7 @@ export function validateCleanupPreparation(
   controlled: boolean,
 ): void {
   for (const op of bindings?.operations ?? []) {
-    if (op.finalizationFormat !== "IMAGE" || op.finalizationMode !== "PRODUCER")
+    if (!["IMAGE", "VIDEO"].includes(op.finalizationFormat ?? "") || op.finalizationMode !== "PRODUCER")
       continue;
     const family = entries.filter(
       (e) => e.kind !== "SOURCE" && e.creatorOperationKey === op.key,
@@ -165,7 +165,7 @@ export function validateCleanupPreparation(
       family.some(
         (e) =>
           e.kind === "SOURCE" ||
-          e.format !== "IMAGE" ||
+          e.format !== op.finalizationFormat ||
           e.attachmentId !== op.attachmentId,
       ) ||
       family[0].attemptId !== family[1].attemptId ||
@@ -180,7 +180,7 @@ export function validateCleanupPreparation(
       ),
       mapped = slots.filter((s) => s.operationKey === e.creatorOperationKey),
       source = e.kind === "SOURCE",
-      image = !source && e.format === "IMAGE",
+      media = !source && (e.format === "IMAGE" || e.format === "VIDEO"),
       roles = source
         ? [
             "UPLOAD_OWNER",
@@ -203,17 +203,17 @@ export function validateCleanupPreparation(
       op.processingAttempts !== (source ? 0 : 1) ||
       (source && op.ingressBytes < e.byteCount) ||
       (!source && op.ingressBytes !== 0) ||
-      mapped.length !== (image ? 8 : 5) ||
+      mapped.length !== (media ? 8 : 5) ||
       roles.some(
         (r) =>
           mapped.filter((s) => s.role === r).length !==
-          (image && ["PUT_CLAIM", "PUT_SUPERVISION"].includes(r) ? 2 : 1),
+          (media && ["PUT_CLAIM", "PUT_SUPERVISION"].includes(r) ? 2 : 1),
       ) ||
-      (image &&
+      (media &&
         mapped.filter((s) => s.role === "THUMBNAIL_OBJECT").length !== 1) ||
       (!source &&
-        (image
-          ? op.finalizationFormat !== "IMAGE"
+        (media
+          ? op.finalizationFormat !== e.format
           : op.finalizationFormat !== undefined)) ||
       mapped.find(
         (s) =>
@@ -235,6 +235,8 @@ export function validateCleanupPreparation(
     )
       return fail();
     if (source && e.retirementOperationKey) {
+      const retirement = bindings?.operations.find(o => o.key === e.retirementOperationKey);
+      if (retirement?.finalizationFormat === "VIDEO" && e.byteCount > 3145728) return fail();
       if (
         entries.filter(
           (n) =>
