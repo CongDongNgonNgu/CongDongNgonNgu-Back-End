@@ -1,5 +1,5 @@
 import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
-import type { NativeSourceResult } from "./native-source-observer";
+import type { NativeSourceResult, NativeNormalizeResult } from "./native-source-observer";
 import { createVideoCommandAdmission, VideoCommandOffer, VideoCommandRequest, VideoCommandTicket } from "./video-command-admission";
 export interface TimeVersionAdmissionOptions {
   readonly owner: object;
@@ -33,6 +33,7 @@ function options(input: unknown): TimeVersionAdmissionOptions {
 }
 function classified() { let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; }); return { promise, resolve }; }
 interface BoundObserver<R> extends Omit<NativeTimeObserver, "run"> { run(invocation: NativeTimeInvocation): Promise<R> }
+type BoundSpecification<R> = BoundObserver<R> | (() => BoundObserver<R>);
 interface Entry<R> {
   observer: BoundObserver<R>;
   invocation: NativeTimeInvocation;
@@ -77,13 +78,44 @@ export function createVideoSourceChecksAdmission(input: VideoSourceChecksOptions
   ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE"], [1000, 1000, 1000, 15000, 15000]);
   return Object.freeze({ get state() { return binding.state; }, get sourceChecksComplete() { return binding.versionsComplete; }, offerNextCommand: binding.offerNextVersion, request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
+export interface VideoNormalizedChecksConfiguration extends VideoSourceChecksConfiguration {
+  readonly normalizeBrokerSha256: string;
+  readonly normalizeAudioBrokerSha256: string;
+  readonly outputProbeBrokerSha256: string;
+  readonly outputDecodeBrokerSha256: string;
+}
+export interface VideoNormalizedChecksOptions extends Omit<TimeVersionAdmissionOptions, "configuration"> { readonly configuration: VideoNormalizedChecksConfiguration }
+export type VideoNormalizedChecksResult = VideoSourceChecksResult | Readonly<NativeNormalizeResult>;
+/** Eight exact commands share ONE original protocol/ticket chain. Lazy output
+ * observers can consume only THIS chain's genuine successful normalize result. */
+export function createVideoNormalizedChecksAdmission(input: VideoNormalizedChecksOptions) {
+  const originalBegan = performance.now(), own = options(input);
+  if (typeof own.deadline !== "number" || !Number.isFinite(own.deadline) || own.deadline <= originalBegan) return unavailable();
+  const config = record(own.configuration, ["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "source", "sourceSha256", "normalizeBrokerSha256", "normalizeAudioBrokerSha256", "outputProbeBrokerSha256", "outputDecodeBrokerSha256"]);
+  const { createSourceProbeObserver, createSourceDecodeObserver, createNormalizeObserver, createOutputProbeObserver, createOutputDecodeObserver } = require("./native-source-observer") as typeof import("./native-source-observer");
+  const version = (hash: unknown) => ({ processorsDirectory: config.processorsDirectory, brokerDirectory: config.brokerDirectory, brokerSha256: hash }) as NativeTimeObserverConfiguration;
+  const source = (hash: unknown) => ({ ...version(hash), source: config.source as Buffer, sourceSha256: config.sourceSha256 as string });
+  const normalize = createNormalizeObserver({ processorsDirectory: config.processorsDirectory as string, brokerDirectory: config.brokerDirectory as string,
+    source: config.source as Buffer, sourceSha256: config.sourceSha256 as string, normalizeBrokerSha256: config.normalizeBrokerSha256 as string, normalizeAudioBrokerSha256: config.normalizeAudioBrokerSha256 as string });
+  let normalization: Readonly<NativeNormalizeResult> | undefined;
+  const normalizationObserver: BoundObserver<VideoNormalizedChecksResult> = { ...normalize, run(invocation) { return normalize.run(invocation).then(result => { normalization = result; return result; }); } };
+  const artifact = (): Readonly<NativeNormalizeResult> => normalization || unavailable();
+  const binding = bindVersions<VideoNormalizedChecksResult>({ ...own, deadline: Math.min(own.deadline, originalBegan + 15000) }, [
+    createNativeTimeObserver(version(config.timeBrokerSha256)), createFfmpegVersionObserver(version(config.ffmpegVersionBrokerSha256)), createFfprobeVersionObserver(version(config.ffprobeVersionBrokerSha256)),
+    createSourceProbeObserver(source(config.sourceProbeBrokerSha256)), createSourceDecodeObserver(source(config.sourceDecodeBrokerSha256)), normalizationObserver,
+    () => createOutputProbeObserver({ ...version(config.outputProbeBrokerSha256), normalization: artifact() }),
+    () => createOutputDecodeObserver({ ...version(config.outputDecodeBrokerSha256), normalization: artifact() }),
+  ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE", "NORMALIZE", "OUTPUT_PROBE", "OUTPUT_DECODE"], [1000, 1000, 1000, 15000, 15000, 15000, 15000, 15000]);
+  return Object.freeze({ get state() { return binding.state; }, get normalizedChecksComplete() { return binding.versionsComplete; }, offerNextCommand: binding.offerNextVersion,
+    request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
+}
 /** Preserve the one-Time API; use the same result-and-original-closure sequencing boundary. */
 export function createTimeVersionAdmission(input: TimeVersionAdmissionOptions) {
   const own = options(input), binding = bindVersions(own, [createNativeTimeObserver(own.configuration)]);
   return Object.freeze({ get state() { return binding.state; }, offerTime: binding.offerNextVersion, request: binding.request,
     result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
-function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly BoundObserver<R>[], commandKinds: readonly string[] = kinds, windows: readonly number[] = observers.map(() => 1000)) {
+function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly BoundSpecification<R>[], commandKinds: readonly string[] = kinds, windows: readonly number[] = observers.map(() => 1000)) {
   const { owner, channel, signal, admitBroker, admitCommand } = input, began = performance.now();
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline) || input.deadline <= began || typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
   const deadline = Math.min(input.deadline, began + 15000), entries = new WeakMap<VideoCommandTicket, Entry<R>>(), originals: Entry<R>[] = [];
@@ -92,8 +124,9 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
   const protocol = createVideoCommandAdmission({
     owner, channel, signal, deadline,
     observeOriginalClose(ticket) {
-      const sequence = originals.length, observer = observers[sequence];
-      if (!observer) return unavailable();
+      const sequence = originals.length, specification = observers[sequence];
+      if (!specification) return unavailable();
+      const observer = typeof specification === "function" ? specification() : specification;
       const commandDeadline = Math.min(deadline, performance.now() + windows[sequence]);
       const gate = (callback: TimeVersionAdmissionOptions["admitBroker"]) => {
         const value = entry(ticket);
