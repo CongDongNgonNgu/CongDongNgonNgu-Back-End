@@ -1,0 +1,100 @@
+'use strict';
+/* Actual original worker + ten sibling native custodians. Resource acceptance remains pending. */
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), crypto = require('node:crypto');
+const {spawnSync} = require('node:child_process');
+const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const env = Object.freeze({PATH:'/usr/sbin:/usr/bin:/sbin:/bin',LANG:'C',LC_ALL:'C'});
+const roles = Object.freeze([
+  ['TIME_VERSION','PHASE30_BROKER_SHA256','timeBrokerSha256'],
+  ['FFMPEG_VERSION','PHASE30_FFMPEG_VERSION_BROKER_SHA256','ffmpegVersionBrokerSha256'],
+  ['FFPROBE_VERSION','PHASE30_FFPROBE_VERSION_BROKER_SHA256','ffprobeVersionBrokerSha256'],
+  ['SOURCE_PROBE','PHASE30_SOURCE_PROBE_BROKER_SHA256','sourceProbeBrokerSha256'],
+  ['SOURCE_DECODE','PHASE30_SOURCE_DECODE_BROKER_SHA256','sourceDecodeBrokerSha256'],
+  ['NORMALIZE_VIDEO','PHASE30_NORMALIZE_VIDEO_BROKER_SHA256','normalizeBrokerSha256'],
+  ['NORMALIZE_AUDIO','PHASE30_NORMALIZE_AUDIO_BROKER_SHA256','normalizeAudioBrokerSha256'],
+  ['OUTPUT_PROBE','PHASE30_OUTPUT_PROBE_BROKER_SHA256','outputProbeBrokerSha256'],
+  ['OUTPUT_DECODE','PHASE30_OUTPUT_DECODE_BROKER_SHA256','outputDecodeBrokerSha256'],
+  ['THUMBNAIL','PHASE30_THUMBNAIL_BROKER_SHA256','thumbnailBrokerSha256'],
+  ['THUMBNAIL_DECODE','PHASE30_THUMBNAIL_DECODE_BROKER_SHA256','thumbnailDecodeBrokerSha256'],
+]);
+const members = Object.freeze([
+ 'video-processing/whole-video-job.js','video-processing/whole-video-worker.js','video-processing/whole-video-worker-session.js','video-processing/whole-video-worker-protocol.js','video-processing/controlled-video-worker-custody.js',
+ 'video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
+ 'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
+]);
+const modes = Object.freeze(['whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown']);
+async function init(args) {
+  let finished=false;
+  const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(timer);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
+  const timer=setTimeout(()=>finish(false,{error:'OWNED_NAMESPACE_TIMEOUT'}),17000);
+  try {
+    const [root,hostNs,mode,pin]=args;
+    if(args.length!==4||process.platform!=='linux'||process.getuid()!==0||process.pid!==1||!modes.includes(mode)||!/^pid:\[\d+\]$/.test(hostNs)||fs.readlinkSync('/proc/self/ns/pid')===hostNs)throw Error('NAMESPACE');
+    if(fs.realpathSync(root)!==root||path.dirname(root)!==fs.realpathSync(os.tmpdir())||!path.basename(root).startsWith('phase30-whole-video-'))throw Error('OWN_ROOT');
+    const wire=fs.readFileSync(path.join(root,'fixture.json'));if(sha(wire)!==pin)throw Error('FIXTURE_PIN');const fixture=JSON.parse(wire);
+    for(const [file,hash]of Object.entries(fixture.members)){const p=path.join(root,file);if(fs.realpathSync(p)!==p||sha(fs.readFileSync(p))!==hash||(fs.statSync(p).mode&0o222))throw Error('COMPILED_PIN');}
+    const graph=path.join(root,'compiled'),{createWholeVideoJob}=require(path.join(graph,'video-processing/whole-video-job.js'));
+    const {WHOLE_VIDEO_WORKER_GRAPH}=require(path.join(graph,'video-processing/controlled-video-worker-custody.js'));
+    const controller=new AbortController(),calls=[],deadline=performance.now()+15000;
+    const input=fs.readFileSync(path.join(root,mode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
+    const manager=createWholeVideoJob({worker:{workerRoot:graph,brokerDirectory:path.join(root,'brokers'),temporaryRoot:root,
+      nodeSha256:fixture.nodeSha256,workerSha256:fixture.members['compiled/video-processing/whole-video-worker.js'],brokerSha256:fixture.workerPin,
+      graphSha256:Object.fromEntries(WHOLE_VIDEO_WORKER_GRAPH.map(file=>[file,fixture.members['compiled/'+file]]))},
+      native:{processorsDirectory:fixture.processors,brokerDirectory:path.join(root,mode==='whole-native-unknown'?'unknown-brokers':'brokers'),...fixture.nativePins,
+        ...(mode==='whole-native-unknown'?{sourceDecodeBrokerSha256:fixture.unknownPin}:{})}});
+    const gate=async phase=>{calls.push(phase);return deadline;};
+    const h=manager.prepare(input,{owner:{},signal:controller.signal,deadline,admitWorkerBroker:()=>gate('WORKER_BROKER'),admitWorker:()=>gate('WORKER'),
+      admitNativeBroker:async(ticket,request,limit)=>{calls.push('BROKER_'+request.sequence);return limit;},
+      admitNativeCommand:async(ticket,request,limit)=>{calls.push('COMMAND_'+request.sequence);if(mode==='whole-denied-native'&&request.sequence===8)throw Error('DENIED');if(mode==='whole-abort'&&request.sequence===4)controller.abort();return limit;}});
+    if(mode==='whole-source-mutation')input.fill(0);
+    const result=await manager.run(h).then(value=>({ok:true,value}),error=>({ok:false,error:error.message}));
+    if(mode==='whole-native-unknown'){
+      await new Promise(resolve=>setTimeout(resolve,40));
+      if(result.ok||!manager.hasUnsettled(h)||!fs.readdirSync(root).some(name=>name.startsWith('phase30-worker-')))throw Error('UNKNOWN_RELEASED');
+      let busy=false;try{manager.prepare(input,{owner:{},signal:new AbortController().signal,deadline,admitWorkerBroker:()=>gate('REPLAY'),admitWorker:()=>gate('REPLAY'),admitNativeBroker:async()=>deadline,admitNativeCommand:async()=>deadline});}catch{busy=true;}
+      if(!busy)throw Error('UNKNOWN_BUSY_RELEASED');
+      return finish(true,{mode,ok:false,retained:true,calls,namespaceTeardown:true,resourceAcceptance:'PENDING'});
+    }
+    const receipt=await manager.observeOriginal(h);
+    if(manager.inspectClosure(h,receipt)!=='OWNED_JOB_CLOSED'||manager.hasUnsettled(h))throw Error('ORIGINAL_JOB');
+    if(result.ok){const r=result.value;if(r.sourceSha256!==inputHash||sha(r.normalized)!==r.normalizedSha256||sha(r.thumbnail)!==r.thumbnailSha256||r.resourceAcceptance!=='PENDING'||calls.length!==22)throw Error('RESULT_IDENTITY');}
+    const scratch=fs.readdirSync(root).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
+    finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING'});
+  }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
+}
+if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
+  const {test,before,after}=require('node:test'),assert=require('node:assert/strict');let root,hostNs,fixturePin,failed=false;
+  before(async()=>{
+    assert.equal(process.platform,'linux','NOT_RUN_LINUX: original whole worker/native custody requires Linux');assert.equal(process.getuid(),0,'Owned namespace containment requires root');
+    const processors=fs.realpathSync(process.env.PHASE30_PROCESSOR_DIR),dist=path.resolve(__dirname,'../../dist/attachments');
+    const {verifyPackage}=require('../package-phase30-native-broker.cjs'),{verifyWorkerPackage}=require('../package-phase30-worker-custodian.cjs');
+    const artifacts=[],nativePins={};for(const[kind,key,field]of roles){assert.match(process.env[key]||'',/^[a-f0-9]{64}$/);const artifact=await verifyPackage(processors,process.env[key],kind);artifacts.push(artifact);nativePins[field]=process.env[key];}
+    const worker=await verifyWorkerPackage(path.join(dist,'processors/worker'),process.env.PHASE30_WORKER_BROKER_SHA256);
+    root=fs.mkdtempSync(path.join(os.tmpdir(),'phase30-whole-video-'));fs.chmodSync(root,0o700);hostNs=fs.readlinkSync('/proc/self/ns/pid');const sri={};
+    function put(relative,bytes,mode=0o444){const p=path.join(root,relative);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,bytes,{flag:'wx',mode});fs.chmodSync(p,mode);sri[relative]=sha(bytes);}
+    for(const file of members)put('compiled/'+file,fs.readFileSync(path.join(dist,file)));
+    put('harness.cjs',fs.readFileSync(__filename));
+    for(const artifact of artifacts)put('brokers/'+path.basename(artifact.binaryPath),fs.readFileSync(artifact.binaryPath),0o555);
+    for(const artifact of artifacts)put('unknown-brokers/'+path.basename(artifact.binaryPath),fs.readFileSync(artifact.binaryPath),0o555);
+    const unknownPath=path.join(root,'unknown-source-decode');
+    const compiled=spawnSync('/usr/bin/cc',['-std=c11','-D_FORTIFY_SOURCE=2','-O2','-Wall','-Wextra','-Werror','-Wpedantic','-DNATIVE_TIME_TEST_FORK_ACK_UNKNOWN',path.join(__dirname,'native-source-decode.c'),'-o',unknownPath],{env,shell:false,encoding:'utf8',timeout:10000,maxBuffer:16384,killSignal:'SIGKILL'});
+    assert.equal(compiled.error,undefined);assert.equal(compiled.status,0,compiled.stderr);
+    fs.unlinkSync(path.join(root,'unknown-brokers/native-source-decode-broker'));
+    const unknownBytes=fs.readFileSync(unknownPath);put('unknown-brokers/native-source-decode-broker',unknownBytes,0o555);fs.unlinkSync(unknownPath);
+    put('brokers/phase30-worker-custodian',fs.readFileSync(worker.binaryPath),0o555);
+    const sei=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../../src/attachments/video-processing/fixtures/sei-fixture.json'))),audio=JSON.parse(fs.readFileSync(path.resolve(__dirname,'../../src/attachments/video-processing/fixtures/aac-dispatch-fixtures.json')));
+    const seiBytes=Buffer.from(sei.base64,'base64'),audioBytes=Buffer.from(audio.cases.lc_positive.base64,'base64');
+    assert.equal(sha(seiBytes),sei.sha256);assert.equal(sha(audioBytes),'90c1e51c956e7c943a0e184523627ad17d139648482ec6b758f47da114de6d43');
+    put('sei.mp4',seiBytes);put('audio.mp4',audioBytes);
+    const wire=Buffer.from(JSON.stringify({processors,nativePins,unknownPin:sha(unknownBytes),workerPin:process.env.PHASE30_WORKER_BROKER_SHA256,nodeSha256:sha(fs.readFileSync(process.execPath)),members:sri}));
+    fs.writeFileSync(path.join(root,'fixture.json'),wire,{flag:'wx',mode:0o444});fixturePin=sha(wire);
+  });
+  for(const mode of modes)test('actual connected original whole video '+mode,()=>{
+    const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,path.join(root,'harness.cjs'),'--namespace-init',root,hostNs,mode,fixturePin],{env,shell:false,encoding:'utf8',timeout:19000,maxBuffer:32768,killSignal:'SIGKILL'});
+    if(r.error||r.status!==0||r.signal||r.stderr)failed=true;
+    assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.equal(r.stdout.trim().split('\n').length,1);
+    const result=JSON.parse(r.stdout);assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown'].includes(mode));
+    if(mode==='whole-native-unknown'){assert.equal(result.retained,true);assert.equal(result.namespaceTeardown,true);}else assert.equal(result.closed,true);
+  });
+  after(()=>{if(!root||failed)return;assert.equal(fs.realpathSync(root),root);assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));assert.ok(path.basename(root).startsWith('phase30-whole-video-'));fs.rmSync(root,{recursive:true});});
+}

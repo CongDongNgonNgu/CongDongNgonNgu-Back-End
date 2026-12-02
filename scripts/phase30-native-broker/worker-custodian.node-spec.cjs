@@ -141,8 +141,10 @@ async function init(args) {
           "pipe",
           handles[2],
           handles[3],
+          "ignore", "pipe", "pipe",
         ],
       });
+      child.stdio[10].end(); child.stdio[11].resume();
       let frames = "",
         terminal,
         ready = false,
