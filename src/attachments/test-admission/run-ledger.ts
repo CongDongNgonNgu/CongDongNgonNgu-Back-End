@@ -1,3 +1,4 @@
+import {ControlledFinalizationSelector,finalizationProcessors,type FinalizationProcessors} from "./controlled-finalization-selector";
 import {ControlledCompletedUploadReplays} from './controlled-completed-upload-replay';
 import {ControlledFinalizeStatuses} from './controlled-finalize-status';
 import type {PinnedDeclarations} from './pinned-declarations';
@@ -113,6 +114,17 @@ export class RunLedger {
   if(this.statusExecutor){if(this.statusExecutor.declarations!==declarations||this.statusExecutor.lowered!==lowered)return fail();return this.statusExecutor.executor;}
   const executor=new ControlledFinalizeStatuses(this.pool,declarations,lowered,handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});
   this.statusExecutor={declarations,lowered,executor};return executor;
+ }
+ private finalizationSelector?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processors:FinalizationProcessors;imageProcessor?:ImageProcessor;videoProcessor?:ControlledVideoProcessor;selector:ControlledFinalizationSelector};
+ controlledFinalizationSelector(declarations:PinnedDeclarations,lowered:LoweredRequestPlan,processors:FinalizationProcessors):ControlledFinalizationSelector{
+  const values=finalizationProcessors(processors),old=this.finalizationSelector;
+  if(old){if(old.declarations!==declarations||old.lowered!==lowered||old.processors!==processors||old.imageProcessor!==values.imageProcessor||old.videoProcessor!==values.videoProcessor)return fail();return old.selector;}
+  const selector=new ControlledFinalizationSelector(declarations,lowered,h=>this.requireMatchedBoundOperation(h),{
+   TEXT:this.controlledTextFinalizations(),
+   ...(values.imageProcessor?{IMAGE:this.controlledImageFinalizations(declarations,lowered,values.imageProcessor)}:{}),
+   ...(values.videoProcessor?{VIDEO:this.controlledVideoFinalizations(declarations,lowered,values.videoProcessor)}:{})
+  });
+  this.finalizationSelector={declarations,lowered,processors,...values,selector};return selector;
  }
  private imageFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ImageProcessor;executor:ControlledImageFinalizations};
  private videoFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ControlledVideoProcessor;executor:ControlledVideoFinalizations};
