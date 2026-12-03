@@ -34,6 +34,7 @@ const bootBindings = new WeakMap<
     boot: DiagnosticProcessBoot;
     sql: ReturnType<typeof createDiagnosticPgOwner>["sql"];
     identity: Readonly<StartupWaitingIdentity>;
+    processorResourcesSha256: string;
   }
 >();
 const unavailable = (): Error => Error("TEST_STARTUP_EXPECTATION");
@@ -66,6 +67,7 @@ export interface StartupWaitingIdentity {
 export interface StartupExpectation extends StartupWaitingIdentity {
   readonly schema: 1;
   readonly expectedDeploymentId: string;
+  readonly processorResourcesSha256: string;
   readonly observedAt: string;
 }
 declare const deliveryBrand: unique symbol;
@@ -120,6 +122,7 @@ const select = `SELECT jsonb_build_object(
  'notBefore',to_char(e.not_before AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
  'expiresAt',to_char(e.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
  'expectedDeploymentId',e.expected_deployment_id,
+ 'processorResourcesSha256',e.processor_resources_sha256,
  'observedAt',to_char(e.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) AS entry,
  clock_timestamp() AS observed_at
  FROM phase30_test_execution.startup_expectations e
@@ -271,13 +274,16 @@ export function createDiagnosticStartupExpectation(
       "schema",
       ...fields,
       "expectedDeploymentId",
+      "processorResourcesSha256",
       "observedAt",
     ]);
     if (
       r.schema !== 1 ||
       fields.some((k) => r[k] !== identity[k]) ||
       typeof r.expectedDeploymentId !== "string" ||
-      !/^dep-[a-z0-9-]{1,80}$/.test(r.expectedDeploymentId)
+      !/^dep-[a-z0-9-]{1,80}$/.test(r.expectedDeploymentId) ||
+      typeof r.processorResourcesSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(r.processorResourcesSha256)
     )
       return fail();
     if (!(server instanceof Date) || types.isProxy(server)) return fail();
@@ -450,7 +456,12 @@ export function createDiagnosticStartupExpectation(
         restrictBootDeadline(ownedBoot, deadline);
         live();
         const binding = Object.freeze({}) as StartupBootBinding;
-        bootBindings.set(binding, { boot: ownedBoot, sql: pg.sql, identity });
+        bootBindings.set(binding, {
+          boot: ownedBoot,
+          sql: pg.sql,
+          identity,
+          processorResourcesSha256: delivered.processorResourcesSha256,
+        });
         // Freshness applies at redemption, not to the later independent Boot receipt.
         observationDeadline = undefined;
         arm();

@@ -102,6 +102,7 @@ function row(o: any, patch: any = {}) {
   return {
     ...i,
     expectedDeploymentId: "dep-independent-observation",
+    processorResourcesSha256: "d".repeat(64),
     observedAt: new Date(now).toISOString(),
     ...patch,
   };
@@ -779,3 +780,69 @@ it("redeemed Boot cannot extend the waiting original monotonic window after wall
   expect(driver.pools[0].pending).toHaveLength(count);
   clock.mockRestore();
 });
+it("accepts only externally supplied closed processor resource digest in the original row", async () => {
+  const o = owner(),
+    pending = o.read(),
+    raw = deliver();
+  void pending.catch(() => {});
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, [
+    selected(o, { processorResourcesSha256: "d".repeat(64) }),
+  ]);
+  await until(() => raw.queries.length === 5);
+  expect(raw.queries[4].text).toBe("COMMIT");
+  await query(raw, 4);
+  const token = await pending;
+  expect(o.claimDelivery(token).processorResourcesSha256).toBe("d".repeat(64));
+  expect(raw.queries[3].text).toContain(
+    "'processorResourcesSha256',e.processor_resources_sha256",
+  );
+});
+it.each([
+  "missing",
+  "uppercase",
+  "short",
+  "nonhex",
+  "null",
+  "undefined",
+  "getter",
+])(
+  "rejects operator processor resource digest %s without invoking hooks",
+  async (kind) => {
+    const o = owner(),
+      pending = o.read(),
+      raw = deliver(),
+      entry = row(o, { processorResourcesSha256: "d".repeat(64) }),
+      hook = jest.fn();
+    void pending.catch(() => {});
+    if (kind === "missing") delete entry.processorResourcesSha256;
+    else if (kind === "getter")
+      Object.defineProperty(entry, "processorResourcesSha256", {
+        enumerable: true,
+        get: hook,
+      });
+    else
+      entry.processorResourcesSha256 =
+        kind === "uppercase"
+          ? "D".repeat(64)
+          : kind === "short"
+            ? "d".repeat(63)
+            : kind === "nonhex"
+              ? "g".repeat(64)
+              : kind === "null"
+                ? null
+                : undefined;
+    await query(raw, 0);
+    await query(raw, 1);
+    await query(raw, 2);
+    await query(raw, 3, [{ entry, observed_at: new Date(now) }]);
+    await until(() => raw.queries.length === 5);
+    expect(raw.queries[4].text).toBe("ROLLBACK");
+    await query(raw, 4);
+    await expect(pending).rejects.toThrow();
+    expect(hook).not.toHaveBeenCalled();
+    expect(() => o.claimBoot({})).toThrow();
+  },
+);
