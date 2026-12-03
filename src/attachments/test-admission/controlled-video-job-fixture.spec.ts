@@ -73,3 +73,45 @@ describe("SQL VIDEO fixture gate and original-closure model", () => {
     ).toBe(true);
   });
 });
+
+it.each(Array.from({ length: 22 }, (_, index) => index))(
+  "mocked original actually closes and permits genuine retirement after gate %i rejects",
+  async (denied) => {
+    const input = Buffer.from(syntheticMp4.videoOnly.base64, "base64"),
+      f = await createSqlVideoProcessor(input),
+      owner = {},
+      deadline = performance.now() + 10000;
+    let index = 0;
+    const failure = Error("SYNTHETIC_GATE_REVOKED"),
+      gate = async () => {
+        if (index++ === denied) throw failure;
+        return deadline;
+      };
+    const invocation = f.processor.prepareObserved(
+      input,
+      { filename: "source.mp4", mime: "video/mp4" },
+      {
+        owner,
+        signal: new AbortController().signal,
+        deadline,
+        admitWorkerBroker: gate,
+        admitWorker: gate,
+        admitNativeBroker: gate,
+        admitNativeCommand: gate,
+      },
+    );
+    const closed = f.processor.observeOriginal(invocation);
+    await expect(f.processor.runObserved(invocation)).rejects.toBe(failure);
+    const receipt = await closed;
+    expect(f.processor.inspectClosure(invocation, receipt)).toBe(
+      "OWNED_VIDEO_CLOSED",
+    );
+    expect(f.processor.verifyObserved(invocation, owner, "RETIREMENT")).toBe(
+      true,
+    );
+    expect(f.processor.verifyObserved(invocation, owner, "SUCCESS")).toBe(
+      false,
+    );
+    expect(f.gates).toHaveLength(denied + 1);
+  },
+);
