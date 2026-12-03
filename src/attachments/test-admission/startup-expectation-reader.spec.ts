@@ -1,0 +1,526 @@
+/** Synthetic actual-process descriptors and pg driver callbacks only. Public dummy URL is never contacted. */
+const crypto: typeof import("node:crypto") = require("node:crypto");
+const driver = {
+  pools: [] as any[],
+  clients: [] as any[],
+  connectHook: undefined as undefined | (() => void),
+};
+jest.mock("pg", () => {
+  class Client extends require("node:events").EventEmitter {
+    connect(cb: any) {
+      (this as any).connected = cb;
+    }
+    query(text: any, values: any, cb: any) {
+      (this as any).queries ??= [];
+      (this as any).queries.push({ text, values, cb });
+    }
+  }
+  class Pool extends require("node:events").EventEmitter {
+    config: any;
+    pending: any[] = [];
+    endCallback: any;
+    constructor(config: any) {
+      super();
+      this.config = config;
+      driver.pools.push(this);
+    }
+    connect(cb: any) {
+      const c = new this.config.Client();
+      driver.clients.push(c);
+      this.pending.push({ client: c, cb });
+      c.connect(() => {});
+      driver.connectHook?.();
+    }
+    end(cb: any) {
+      this.endCallback = cb;
+    }
+  }
+  return { Pool, Client };
+});
+import { createDiagnosticStartupExpectation } from "./startup-expectation-reader";
+import { createControlledImagePlanRoot } from "../../../test/phase30/pinned-image-plan-fixture";
+import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixture";
+const create = createDiagnosticStartupExpectation as any;
+const keys = [
+  "NODE_ENV",
+  "RENDER_SERVICE_ID",
+  "RENDER_GIT_BRANCH",
+  "RENDER_GIT_COMMIT",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "ATTACHMENTS_ENABLED",
+  "ATTACHMENTS_IMAGE_ENABLED",
+  "ATTACHMENTS_VIDEO_ENABLED",
+  "ATTACHMENTS_TEXT_ENABLED",
+  "DATABASE_URL",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+];
+let saved: Record<string, string | undefined>,
+  platform: PropertyDescriptor,
+  arch: PropertyDescriptor,
+  argv: PropertyDescriptor,
+  now: number;
+const originals: any[] = [];
+function input() {
+  const f = createPinnedPlanOptions(createControlledImagePlanRoot(true));
+  return {
+    activation: {
+      expectedSourceSha: f.activation.expectedSourceSha,
+      expectedManifestSha256: f.activation.expectedManifestSha256,
+    },
+    manifest: f.manifest,
+    config: f.config,
+  };
+}
+function owner(options: any = input()) {
+  const o = create(options);
+  if (o) originals.push(o);
+  return o;
+}
+async function until(check: () => boolean) {
+  for (let n = 0; n < 35; n++) {
+    if (check()) return;
+    await Promise.resolve();
+  }
+  throw Error("ORIGINAL_NOT_REACHED");
+}
+function deliver(index = 0) {
+  const p = driver.pools.at(-1),
+    e = p.pending[index];
+  e.client.release = jest.fn();
+  e.cb(undefined, e.client, e.client.release);
+  return e.client;
+}
+async function query(raw: any, n: number, rows: any[] = []) {
+  await until(() => raw.queries?.length > n);
+  raw.queries[n].cb(undefined, { rows, rowCount: rows.length });
+}
+function row(o: any, patch: any = {}) {
+  const i = o.identity();
+  return {
+    ...i,
+    expectedDeploymentId: "dep-independent-observation",
+    observedAt: new Date(now).toISOString(),
+    ...patch,
+  };
+}
+function selected(o: any, patch: any = {}) {
+  return { entry: row(o, patch), observed_at: new Date(now), ...{} };
+}
+async function tx(o: any, rows: any[]) {
+  const task = o.read(),
+    raw = deliver();
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, rows);
+  await query(raw, 4);
+  return { task, raw };
+}
+beforeEach(() => {
+  driver.connectHook = undefined;
+  driver.pools.length = 0;
+  driver.clients.length = 0;
+  const f = createPinnedPlanOptions(createControlledImagePlanRoot(true));
+  now = f.nowMs!;
+  saved = {};
+  for (const k of keys) {
+    saved[k] = process.env[k];
+    const v = (f.env as Record<string, string | undefined>)[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  process.env.DATABASE_URL =
+    "postgresql://fixture:public-dummy@ep-crimson-grass-azmsfir8-pooler.c-3.ap-southeast-1.aws.neon.tech/neondb?sslmode=require";
+  platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  arch = Object.getOwnPropertyDescriptor(process, "arch")!;
+  argv = Object.getOwnPropertyDescriptor(process, "execArgv")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+  Object.defineProperty(process, "arch", { ...arch, value: "x64" });
+  Object.defineProperty(process, "execArgv", { ...argv, value: [] });
+  jest.spyOn(Date, "now").mockImplementation(() => now);
+});
+afterEach(() => {
+  for (const o of originals.splice(0)) o.stop();
+  jest.restoreAllMocks();
+  Object.defineProperty(process, "platform", platform);
+  Object.defineProperty(process, "arch", arch);
+  Object.defineProperty(process, "execArgv", argv);
+  for (const k of keys) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+});
+it("absent activation reads no other input and creates no UUID or Pool", () => {
+  const hook = jest.fn(),
+    uuid = jest.spyOn(crypto, "randomUUID");
+  expect(
+    create(
+      Object.defineProperty({}, "manifest", { get: hook, enumerable: true }),
+    ),
+  ).toBeNull();
+  expect(hook).not.toHaveBeenCalled();
+  expect(uuid).not.toHaveBeenCalled();
+  expect(driver.pools).toHaveLength(0);
+});
+it("creates one original frozen waiting identity only after cold success without connecting", () => {
+  const options = input(),
+    uuid = jest.spyOn(crypto, "randomUUID"),
+    o = owner(options);
+  expect(uuid).toHaveBeenCalledTimes(1);
+  expect(o.identity().waitingNonce).toMatch(/^[a-f0-9-]{36}$/);
+  expect(Object.isFrozen(o.identity())).toBe(true);
+  expect(driver.pools).toHaveLength(1);
+  expect(driver.pools[0].pending).toHaveLength(0);
+  expect(o.identity()).not.toHaveProperty("bootId");
+  expect(o.identity()).not.toHaveProperty("expectedDeploymentId");
+});
+it.each([
+  "env",
+  "platform",
+  "argv",
+  "nowMs",
+  "nonce",
+  "pool",
+  "factory",
+  "receipt",
+])("rejects injected %s before UUID/Pool", (key) => {
+  const options = { ...input(), [key]: "forged" },
+    uuid = jest.spyOn(crypto, "randomUUID");
+  expect(() => owner(options)).toThrow("TEST_STARTUP_EXPECTATION");
+  expect(uuid).not.toHaveBeenCalled();
+  expect(driver.pools).toHaveLength(0);
+});
+it.each(["length", "valueOf", "getter", "proxy", "hash", "flags", "target"])(
+  "rejects invalid cold %s before creating any Pool",
+  (kind) => {
+    const options = input(),
+      hook = jest.fn(() => {
+        throw Error("HOOK");
+      });
+    if (kind === "length")
+      Object.defineProperty(options.manifest, "length", { get: hook });
+    if (kind === "valueOf")
+      Object.defineProperty(options.manifest, "valueOf", { value: hook });
+    if (kind === "getter")
+      Object.defineProperty(options, "config", { get: hook, enumerable: true });
+    if (kind === "hash") options.manifest[0] = 0;
+    if (kind === "flags") process.env.ATTACHMENTS_ENABLED = "true";
+    if (kind === "target")
+      process.env.DATABASE_URL = "postgresql://postgres@foreign.invalid/neondb";
+    expect(() =>
+      owner(kind === "proxy" ? new Proxy(options, { get: hook }) : options),
+    ).toThrow("TEST_STARTUP_EXPECTATION");
+    expect(hook).not.toHaveBeenCalled();
+    expect(driver.pools).toHaveLength(0);
+  },
+);
+it("uses fixed exact SELECT and returns one original inert delivery only after original COMMIT", async () => {
+  const o = owner(),
+    { task, raw } = await tx(o, [selected(o)]),
+    token = await task;
+  expect(raw.queries[0].text).toBe("BEGIN READ ONLY");
+  expect(raw.queries[3].text).toContain(
+    "FROM phase30_test_execution.startup_expectations",
+  );
+  expect(raw.queries[3].values).toContain(o.identity().waitingNonce);
+  expect(raw.queries[4].text).toBe("COMMIT");
+  expect(raw.release).toHaveBeenCalledTimes(1);
+  expect(() => o.claimDelivery({ ...token })).toThrow();
+  expect(o.claimDelivery(token)).toMatchObject({
+    ...row(o),
+    expectedDeploymentId: "dep-independent-observation",
+  });
+  expect(() => o.claimDelivery(token)).toThrow();
+  await expect(o.read()).rejects.toThrow();
+});
+it("absence permits a later read without changing nonce or renewing original window", async () => {
+  const o = owner(),
+    identity = o.identity(),
+    a = await tx(o, []);
+  expect(await a.task).toBeNull();
+  expect(o.identity()).toBe(identity);
+  const b = o.read();
+  expect(driver.pools[0].pending).toHaveLength(2);
+  o.stop();
+  void b.catch(() => {});
+});
+it.each([
+  "waitingNonce",
+  "sourceSha",
+  "manifestSha256",
+  "runId",
+  "service",
+  "branch",
+  "expectedDeploymentId",
+  "stale",
+  "future",
+  "extra",
+])(
+  "rejects foreign/stale expectation %s and never yields a grant",
+  async (kind) => {
+    const o = owner(),
+      patch: any =
+        kind === "stale"
+          ? { observedAt: new Date(now - 300001).toISOString() }
+          : kind === "future"
+            ? { observedAt: new Date(now + 1).toISOString() }
+            : kind === "extra"
+              ? { extra: true }
+              : { [kind]: "foreign" },
+      task = o.read(),
+      raw = deliver();
+    void task.catch(() => {});
+    await query(raw, 0);
+    await query(raw, 1);
+    await query(raw, 2);
+    await query(raw, 3, [selected(o, patch)]);
+    await until(() => raw.queries.length === 5);
+    expect(raw.queries[4].text).toBe("ROLLBACK");
+    await query(raw, 4);
+    await expect(task).rejects.toThrow("TEST_STARTUP_EXPECTATION");
+    expect(() => o.claimDelivery({})).toThrow();
+  },
+);
+
+it("rejects unsafe actual TLS before nonce or Pool", () => {
+  const options = input();
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+  const uuid = jest.spyOn(crypto, "randomUUID");
+  expect(() => owner(options)).toThrow("TEST_STARTUP_EXPECTATION");
+  expect(uuid).not.toHaveBeenCalled();
+  expect(driver.pools).toHaveLength(0);
+});
+it("new process reader cannot consume an original delivery and has a distinct original nonce", async () => {
+  const a = owner();
+  const task = a.read(),
+    raw = deliver();
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, [selected(a)]);
+  await query(raw, 4);
+  const token = await task,
+    b = owner();
+  expect(a.identity().waitingNonce).not.toBe(b.identity().waitingNonce);
+  expect(() => b.claimDelivery(token)).toThrow();
+  expect(a.claimDelivery(token)).toEqual(row(a));
+});
+it.each(["flags", "expiry"])(
+  "claim rechecks actual %s after acknowledged delivery",
+  async (kind) => {
+    const o = owner(),
+      a = await tx(o, [selected(o)]),
+      token = await a.task;
+    if (kind === "flags") process.env.ATTACHMENTS_IMAGE_ENABLED = "true";
+    else now = Date.parse(o.identity().expiresAt);
+    expect(() => o.claimDelivery(token)).toThrow();
+    expect(o.snapshot().state).toBe("STOPPED");
+  },
+);
+it("rejects overlapping reads while original connect is pending; stop does not fabricate closure", async () => {
+  const o = owner(),
+    pending = o.read();
+  void pending.catch(() => {});
+  await expect(o.read()).rejects.toThrow();
+  o.stop();
+  await expect(pending).rejects.toThrow();
+  expect(o.snapshot()).toMatchObject({
+    state: "STOPPING",
+    pendingOriginalTasks: 1,
+  });
+  const final = o.finishResourcePhase();
+  let closed = false;
+  void final.then(() => (closed = true));
+  expect(driver.pools[0].endCallback).toBeUndefined();
+  const raw = deliver();
+  await until(() => raw.release.mock.calls.length === 1);
+  expect(raw.queries).toBeUndefined();
+  await until(() => !!driver.pools[0].endCallback);
+  driver.pools[0].endCallback();
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  raw.emit("end");
+  await final;
+  expect(closed).toBe(true);
+  expect(o.snapshot()).toMatchObject({
+    state: "STOPPED",
+    pendingOriginalTasks: 0,
+  });
+});
+it("stopping during original BEGIN retains query and sends only cleanup ROLLBACK after its ACK", async () => {
+  const o = owner(),
+    pending = o.read(),
+    raw = deliver();
+  void pending.catch(() => {});
+  await until(() => raw.queries?.length === 1);
+  o.stop();
+  await expect(pending).rejects.toThrow();
+  expect(raw.release).not.toHaveBeenCalled();
+  await query(raw, 0);
+  await until(() => raw.queries.length === 2);
+  expect(raw.queries[1].text).toBe("ROLLBACK");
+  await query(raw, 1);
+  await until(() => raw.release.mock.calls.length === 1);
+  await until(() => o.snapshot().pendingOriginalTasks === 0);
+});
+it("stop after COMMIT sent rejects foreground but retains the original ACK and cannot mint late delivery", async () => {
+  const o = owner(),
+    pending = o.read(),
+    raw = deliver();
+  void pending.catch(() => {});
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, [selected(o)]);
+  await until(() => raw.queries.length === 5);
+  o.stop();
+  await expect(pending).rejects.toThrow();
+  expect(raw.release).not.toHaveBeenCalled();
+  expect(o.snapshot()).toMatchObject({
+    state: "STOPPING",
+    pendingOriginalTasks: 1,
+  });
+  await query(raw, 4);
+  await until(() => raw.release.mock.calls.length === 1);
+  expect(() => o.claimDelivery({})).toThrow();
+  await until(() => o.snapshot().pendingOriginalTasks === 0);
+});
+it("unknown COMMIT retains debt and never allows a second read or delivery", async () => {
+  const o = owner(),
+    pending = o.read(),
+    raw = deliver();
+  void pending.catch(() => {});
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, [selected(o)]);
+  await until(() => raw.queries.length === 5);
+  raw.queries[4].cb(Error("ACK_UNKNOWN"));
+  await until(() => raw.queries.length === 6);
+  expect(raw.queries[5].text).toBe("ROLLBACK");
+  await query(raw, 5);
+  await expect(pending).rejects.toThrow();
+  expect(o.snapshot().state).toBe("DEBT");
+  await expect(o.read()).rejects.toThrow();
+  expect(raw.release).toHaveBeenCalledTimes(1);
+});
+it.each(["duplicate", "serverExpired", "tableMissing"])(
+  "rejects %s without delivery",
+  async (kind) => {
+    const o = owner(),
+      pending = o.read(),
+      raw = deliver();
+    void pending.catch(() => {});
+    await query(raw, 0);
+    await query(raw, 1);
+    await query(raw, 2);
+    await until(() => raw.queries.length === 4);
+    if (kind === "tableMissing") raw.queries[3].cb(Error("42P01"));
+    else
+      await query(
+        raw,
+        3,
+        kind === "duplicate"
+          ? [selected(o), selected(o)]
+          : [{ ...selected(o), observed_at: new Date(o.identity().expiresAt) }],
+      );
+    await until(() => raw.queries.length === 5);
+    expect(raw.queries[4].text).toBe("ROLLBACK");
+    await query(raw, 4);
+    await expect(pending).rejects.toThrow();
+    expect(() => o.claimDelivery({})).toThrow();
+  },
+);
+
+it.each(["dep-UPPER", "dep-under_score", "dep-" + "a".repeat(81)])(
+  "uses original Boot deployment grammar: rejects %s",
+  async (expectedDeploymentId) => {
+    const o = owner(),
+      pending = o.read(),
+      raw = deliver();
+    void pending.catch(() => {});
+    await query(raw, 0);
+    await query(raw, 1);
+    await query(raw, 2);
+    await query(raw, 3, [selected(o, { expectedDeploymentId })]);
+    await until(() => raw.queries.length === 5);
+    expect(raw.queries[4].text).toBe("ROLLBACK");
+    await query(raw, 4);
+    await expect(pending).rejects.toThrow();
+  },
+);
+it("registers original reader before a driver can reenter finalization at connect dispatch", async () => {
+  const o = owner();
+  let seen = 0,
+    final: Promise<any> | undefined;
+  driver.connectHook = () => {
+    seen = o.snapshot().pendingOriginalTasks;
+    final = o.finishResourcePhase();
+    void final!.catch(() => {});
+  };
+  const pending = o.read();
+  void pending.catch(() => {});
+  expect(seen).toBe(1);
+  expect(driver.pools[0].endCallback).toBeUndefined();
+  const raw = deliver();
+  await until(() => raw.release.mock.calls.length === 1);
+  await until(() => !!driver.pools[0].endCallback);
+  driver.pools[0].endCallback();
+  raw.emit("end");
+  await final;
+  await expect(pending).rejects.toThrow();
+});
+it("monotonic expiry denies claim even if wall clock stays within the original window", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    o = owner(),
+    a = await tx(o, [selected(o)]),
+    token = await a.task;
+  mono += 600001;
+  expect(() => o.claimDelivery(token)).toThrow();
+  clock.mockRestore();
+});
+
+it("Render startup cannot select the component-owned localhost CI transport", () => {
+  const options = input();
+  process.env.DATABASE_URL =
+    "postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci";
+  const uuid = jest.spyOn(crypto, "randomUUID");
+  expect(() => owner(options)).toThrow("TEST_STARTUP_EXPECTATION");
+  expect(uuid).not.toHaveBeenCalled();
+  expect(driver.pools).toHaveLength(0);
+});
+it("waiting identity retains the reviewed fixed schema version", () => {
+  expect(owner().identity().schema).toBe(1);
+});
+it.each(["COMMIT", "claim"])(
+  "cannot hand off observation aged past five minutes during %s",
+  async (stage) => {
+    let mono = 100;
+    const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+      o = owner(),
+      pending = o.read(),
+      raw = deliver();
+    void pending.catch(() => {});
+    await query(raw, 0);
+    await query(raw, 1);
+    await query(raw, 2);
+    await query(raw, 3, [
+      selected(o, { observedAt: new Date(now - 299000).toISOString() }),
+    ]);
+    await until(() => raw.queries.length === 5);
+    if (stage === "COMMIT") mono = 1101;
+    await query(raw, 4);
+    if (stage === "COMMIT") await expect(pending).rejects.toThrow();
+    else {
+      const token = await pending;
+      mono = 1101;
+      expect(() => o.claimDelivery(token)).toThrow();
+    }
+    expect(o.snapshot().state).toBe("STOPPED");
+    clock.mockRestore();
+  },
+);

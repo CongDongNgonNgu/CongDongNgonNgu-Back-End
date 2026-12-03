@@ -31,7 +31,7 @@ test('actual compiled graph remains COLD and exits normally in a clean Node main
  assert.equal(fs.existsSync(runnerPath),true,'fixed runner exists');
  const {runColdProof}=require(runnerPath);
  const result=await runColdProof();
- assert.deepEqual(result,{proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,stopped:'STOPPED',tripwires:0});
+ assert.deepEqual(result,{proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,startupExpectation:null,stopped:'STOPPED',tripwires:0});
 });
 
 test('watchdog escalates TERM to KILL and rejects only after original close',async()=>{

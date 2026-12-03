@@ -31,11 +31,13 @@ for(const [object,names]of [[fs,['readFile','readFileSync','open','openSync','cr
 require('node:module').syncBuiltinESMExports();
 async function main(){
  const {DiagnosticProcessBoot}=require(path.join(__dirname,'../dist/attachments/test-admission/diagnostic-process-boot.js'));
+ const {createDiagnosticStartupExpectation}=require(path.join(__dirname,'../dist/attachments/test-admission/startup-expectation-reader.js'));
+ const startupExpectation=createDiagnosticStartupExpectation(undefined);assert.equal(startupExpectation,null);
  const boot=new DiagnosticProcessBoot(undefined),initial=boot.state,identity=boot.identity();
  assert.equal(initial,'COLD');assert.equal(identity,null);
  await boot.start();const afterStart=boot.state;assert.equal(afterStart,'COLD');
  const activation=await boot.activate();assert.equal(activation,null);boot.stop();const stopped=boot.state;assert.equal(stopped,'STOPPED');
  assert.equal(tripwires,0);
- process.stdout.write(JSON.stringify({proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:process.execArgv,initial,identity,afterStart,activation,stopped,tripwires})+'\n');
+ process.stdout.write(JSON.stringify({proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:process.execArgv,initial,identity,afterStart,activation,startupExpectation,stopped,tripwires})+'\n');
 }
 main().catch(()=>{process.stderr.write('COLD_CHILD_FAILED\n');process.exitCode=1;});

@@ -1,3 +1,4 @@
+import { currentDiagnosticColdInputs as current } from "./diagnostic-process-inputs";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import {
   ImageProcessor,
@@ -422,20 +423,6 @@ export function diagnosticServiceManagers(
   return requireAuthority(authority).managers;
 }
 
-const envKeys = [
-  "NODE_ENV",
-  "RENDER_SERVICE_ID",
-  "RENDER_GIT_BRANCH",
-  "RENDER_GIT_COMMIT",
-  "NODE_OPTIONS",
-  "NODE_PATH",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "ATTACHMENTS_ENABLED",
-  "ATTACHMENTS_IMAGE_ENABLED",
-  "ATTACHMENTS_VIDEO_ENABLED",
-  "ATTACHMENTS_TEXT_ENABLED",
-] as const;
 const fail = (): never => {
   throw Error("TEST_DIAGNOSTIC_BOOT");
 };
@@ -462,18 +449,6 @@ function closed(v: unknown, keys: readonly string[]): Record<string, unknown> {
     out[k] = d.value;
   }
   return out;
-}
-function current(input: ColdActivationInputs): ColdActivationInputs {
-  const env: Record<string, string | undefined> = {};
-  for (const k of envKeys) env[k] = process.env[k];
-  return {
-    ...input,
-    env,
-    platform: process.platform,
-    arch: process.arch,
-    execArgv: [...process.execArgv],
-    nowMs: Date.now(),
-  };
 }
 function facts(owner: object): Facts {
   const f = originals.get(owner);

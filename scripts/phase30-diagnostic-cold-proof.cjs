@@ -33,7 +33,7 @@ function runColdProof(){
    closed=true;clearWatchdogs();
    if(failed||code!==0||signal||err.length)return reject(Error('COLD_PROOF_CHILD_FAILED'));
    let result;try{result=JSON.parse(out);}catch{return reject(Error('COLD_PROOF_OUTPUT'));}
-   const expected={proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,stopped:'STOPPED',tripwires:0};
+   const expected={proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,startupExpectation:null,stopped:'STOPPED',tripwires:0};
    if(JSON.stringify(result)!==JSON.stringify(expected)||out!==JSON.stringify(expected)+'\n')return reject(Error('COLD_PROOF_OUTPUT'));
    resolve(result);
   });
