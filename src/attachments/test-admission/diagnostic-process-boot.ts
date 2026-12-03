@@ -104,7 +104,16 @@ interface AuthorityFacts {
   readonly managers: Readonly<DiagnosticServiceManagers>;
   readonly admitted: WeakSet<object>;
 }
+/** Original boot task bookkeeping only, never a resource/global closure grant. */
+export interface DiagnosticBootStopped {
+  readonly state: "STOPPED" | "DEBT";
+  readonly compositionExported: boolean;
+  readonly uncertain: boolean;
+}
 interface Facts {
+  stoppedObserver?: Promise<Readonly<DiagnosticBootStopped>>;
+  resolveStopped?: (value: Readonly<DiagnosticBootStopped>) => void;
+  stoppedReceipt?: Readonly<DiagnosticBootStopped>;
   state: DiagnosticBootState;
   stopped: boolean;
   uncertain: boolean;
@@ -462,6 +471,14 @@ function settleStopped(f: Facts) {
     : f.uncertain || f.exported
       ? "DEBT"
       : "STOPPED";
+  if (!f.pending && !f.stoppedReceipt) {
+    f.stoppedReceipt = Object.freeze({
+      state: f.state as "STOPPED" | "DEBT",
+      compositionExported: f.exported,
+      uncertain: f.uncertain,
+    });
+    f.resolveStopped?.(f.stoppedReceipt);
+  }
 }
 function stop(f: Facts) {
   f.stopped = true;
@@ -566,6 +583,29 @@ function boundDeclarations(f: Facts, s: ControlSnapshot): PinnedDeclarations {
   });
   if (!declarations) return fail();
   return declarations;
+}
+/** Shrink-only internal composition boundary; never a new grant or clock override. */
+export function restrictDiagnosticBootDeadline(
+  owner: DiagnosticProcessBoot,
+  deadline: number,
+): void {
+  const f = facts(owner);
+  live(f);
+  if (
+    !f.tuple ||
+    f.deadline === undefined ||
+    typeof deadline !== "number" ||
+    !Number.isFinite(deadline) ||
+    deadline <= performance.now()
+  )
+    return fail();
+  f.deadline = Math.min(f.deadline, deadline);
+  clearTimeout(f.timer);
+  f.timer = setTimeout(
+    () => stop(f),
+    Math.max(0, f.deadline! - performance.now()),
+  );
+  f.timer.unref();
 }
 /** Explicit TEST-only startup composition; never constructs ordinary Runtime, schema or providers.
  * Trusted pool must already be independently approved for the exact TEST target. Stored receipt
@@ -906,6 +946,18 @@ export class DiagnosticProcessBoot {
     });
     compositionAuthorities.set(composition, token);
     return token;
+  }
+  /** Resolves only on original stopped task settlement. Does not join composition users. */
+  observeStopped(): Promise<Readonly<DiagnosticBootStopped>> {
+    const f = facts(this);
+    if (!f.stoppedObserver) {
+      f.stoppedObserver = new Promise((resolve) => {
+        f.resolveStopped = resolve;
+      });
+      settleStopped(f);
+      if (f.stoppedReceipt) f.resolveStopped!(f.stoppedReceipt);
+    }
+    return f.stoppedObserver;
   }
   /** Immediate local sealing only; no DB close, pool end, global worker or fabricated drainage. */
   stop(): void {

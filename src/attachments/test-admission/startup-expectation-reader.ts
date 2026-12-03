@@ -1,3 +1,7 @@
+import {
+  DiagnosticProcessBoot,
+  restrictDiagnosticBootDeadline,
+} from "./diagnostic-process-boot";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import { captureColdInputs } from "./cold-inputs";
@@ -11,6 +15,27 @@ import type { ColdActivationInputs } from "./guard";
 const {
   validatedTestTarget,
 } = require("../../../scripts/phase30-sql-target.cjs");
+const OriginalBoot = DiagnosticProcessBoot;
+const restrictBootDeadline = restrictDiagnosticBootDeadline;
+const stopBoot = DiagnosticProcessBoot.prototype.stop;
+const observeBootStopped = DiagnosticProcessBoot.prototype.observeStopped;
+declare const bootBindingBrand: unique symbol;
+export interface StartupBootBinding {
+  readonly [bootBindingBrand]: true;
+}
+export interface StartupBootClaim {
+  readonly boot: DiagnosticProcessBoot;
+  readonly binding: StartupBootBinding;
+}
+// No SQL inspector/writer escapes: a future fixed assembly must consume this original pair.
+const bootBindings = new WeakMap<
+  StartupBootBinding,
+  {
+    boot: DiagnosticProcessBoot;
+    sql: ReturnType<typeof createDiagnosticPgOwner>["sql"];
+    identity: Readonly<StartupWaitingIdentity>;
+  }
+>();
 const unavailable = (): Error => Error("TEST_STARTUP_EXPECTATION");
 const fail = (): never => {
   throw unavailable();
@@ -184,12 +209,14 @@ export function createDiagnosticStartupExpectation(
   let delivery: StartupExpectationDelivery | undefined,
     delivered: Readonly<StartupExpectation> | undefined;
   let final: Promise<DiagnosticPgClosure> | undefined;
+  let ownedBoot: DiagnosticProcessBoot | undefined;
   // Observation freshness restricts delivery only, never the immutable run window.
   let observationDeadline: number | undefined;
   const stop = () => {
     stopped = true;
     clearTimeout(timer);
     abort.abort();
+    if (ownedBoot) stopBoot.call(ownedBoot);
   };
   let timer: ReturnType<typeof setTimeout>;
   const arm = () => {
@@ -397,10 +424,56 @@ export function createDiagnosticStartupExpectation(
       delivery = undefined;
       return delivered;
     },
+    claimBoot(token: StartupExpectationDelivery): Readonly<StartupBootClaim> {
+      live();
+      if (
+        !delivery ||
+        token !== delivery ||
+        consumed ||
+        !delivered ||
+        ownedBoot
+      )
+        return fail();
+      consumed = true;
+      delivery = undefined;
+      try {
+        // Fixed genuine constructor and same private SQL owner; no caller expected ID/factory.
+        ownedBoot = new OriginalBoot({
+          pool: pg.sql,
+          manifest: original.manifest!,
+          activation: {
+            ...original.activation!,
+            expectedDeploymentId: delivered.expectedDeploymentId,
+          },
+          config: original.config!,
+        });
+        restrictBootDeadline(ownedBoot, deadline);
+        live();
+        const binding = Object.freeze({}) as StartupBootBinding;
+        bootBindings.set(binding, { boot: ownedBoot, sql: pg.sql, identity });
+        // Freshness applies at redemption, not to the later independent Boot receipt.
+        observationDeadline = undefined;
+        arm();
+        return Object.freeze({ boot: ownedBoot, binding });
+      } catch {
+        debt = true;
+        stop();
+        return fail();
+      }
+    },
     stop,
     finishResourcePhase(): Promise<DiagnosticPgClosure> {
       stop();
       final ??= Promise.allSettled([...tasks]).then(async () => {
+        if (ownedBoot) {
+          const stoppedBoot = await observeBootStopped.call(ownedBoot);
+          if (stoppedBoot.state === "DEBT") debt = true;
+          // Exported users are not joined by Boot task bookkeeping. Keep this owner retained.
+          if (stoppedBoot.compositionExported) {
+            debt = true;
+            return fail();
+          }
+        }
         const receipt = await pg.finishResourcePhase();
         if (debt) return fail();
         return receipt;

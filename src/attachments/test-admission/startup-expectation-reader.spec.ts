@@ -562,3 +562,220 @@ it("cannot claim an acknowledged delivery after its original PG resource reports
   expect(o.snapshot().state).toBe("DEBT");
   expect(driver.pools).toHaveLength(1);
 });
+import { DiagnosticProcessBoot } from "./diagnostic-process-boot";
+import { RunLedger } from "./run-ledger";
+import { ActivationControlRepository } from "./activation-control";
+function readyBoot(b: DiagnosticProcessBoot) {
+  const t = b.identity()!;
+  return {
+    tuple: t,
+    runState: "PREPARED",
+    state: "RECEIPT_STORED",
+    armedAt: new Date(now - 1000).toISOString(),
+    receiptStoredAt: new Date(now).toISOString(),
+    consumedAt: null,
+    receipt: {
+      service: t.service,
+      branch: t.branch,
+      sha: t.sourceSha,
+      manifestSha256: t.manifestSha256,
+      deploymentId: t.deploymentId,
+      bootId: t.bootId,
+      observedAt: new Date(now).toISOString(),
+      liveObserved: true,
+      originalDisabledCommandObserved: true,
+      allFourFlagsFalseObserved: true,
+    },
+  };
+}
+async function tokenOwner() {
+  const o = owner(),
+    a = await tx(o, [selected(o)]);
+  return { o, token: await a.task, raw: a.raw };
+}
+it("claimBoot consumes only the same original delivery and never constructs a second Pool", async () => {
+  const { o, token } = await tokenOwner(),
+    foreign = owner();
+  expect(() => foreign.claimBoot(token)).toThrow();
+  expect(() => o.claimBoot({ ...token })).toThrow();
+  const pools = driver.pools.length,
+    pair = o.claimBoot(token);
+  expect(pair.boot).toBeInstanceOf(DiagnosticProcessBoot);
+  const { schema: _schema, waitingNonce: _nonce, ...bootTuple } = o.identity();
+  expect(pair.boot.identity()).toMatchObject({
+    ...bootTuple,
+    deploymentId: row(o).expectedDeploymentId,
+  });
+  expect(pair.boot.identity().bootId).not.toBe(o.identity().waitingNonce);
+  expect(pair.boot.identity()).not.toHaveProperty("waitingNonce");
+  expect(Object.isFrozen(pair)).toBe(true);
+  expect(Object.keys(pair.binding)).toHaveLength(0);
+  expect(pair).not.toHaveProperty("sql");
+  expect(driver.pools).toHaveLength(pools);
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(() => o.claimDelivery(token)).toThrow();
+  o.stop();
+  expect(pair.boot.state).toBe("STOPPED");
+});
+it("Boot prepare uses the same owner SQL and finalization waits for its original connect/rollback", async () => {
+  const { o, token, raw: first } = await tokenOwner(),
+    pair = o.claimBoot(token),
+    pending = pair.boot.start();
+  void pending.catch(() => {});
+  expect(driver.pools).toHaveLength(1);
+  expect(driver.pools[0].pending).toHaveLength(2);
+  const final = o.finishResourcePhase();
+  void final.catch(() => {});
+  await expect(pending).rejects.toThrow();
+  expect(driver.pools[0].endCallback).toBeUndefined();
+  const raw = deliver(1);
+  await until(() => raw.queries?.length === 1);
+  await query(raw, 0);
+  await until(() => raw.queries.length === 2);
+  expect(raw.queries[1].text).toBe("SET LOCAL statement_timeout='3000ms'");
+  raw.queries[1].cb(Error("PREPARE_FAILED"));
+  await query(raw, 2);
+  await until(() => raw.release.mock.calls.length === 1);
+  await until(() => !!driver.pools[0].endCallback);
+  driver.pools[0].endCallback();
+  first.emit("end");
+  raw.emit("end");
+  await expect(final).rejects.toThrow();
+  expect(pair.boot.state).toBe("DEBT");
+});
+it("redeemed Boot does not inherit observation-age ceiling and cannot renew original monotonic window", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    o = owner(),
+    a = await tx(o, [
+      selected(o, { observedAt: new Date(now - 299000).toISOString() }),
+    ]),
+    token = await a.task,
+    pair = o.claimBoot(token);
+  mono = 1200;
+  expect(pair.boot.state).toBe("COLD");
+  mono = 600101;
+  await expect(o.read()).rejects.toThrow();
+  expect(pair.boot.state).toBe("STOPPED");
+  clock.mockRestore();
+});
+it("late actual construction never publishes a Boot pair and consumes the original delivery", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    { o, token } = await tokenOwner(),
+    uuid = jest.spyOn(crypto, "randomUUID").mockImplementation(() => {
+      mono += 600001;
+      return "11111111-1111-4111-8111-111111111111";
+    });
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(uuid).toHaveBeenCalledTimes(1);
+  expect(driver.pools).toHaveLength(1);
+  clock.mockRestore();
+});
+it("post-export finalization never ends PG without an original fixed assembly drain", async () => {
+  const { o, token } = await tokenOwner(),
+    pair = o.claimBoot(token);
+  jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue();
+  jest
+    .spyOn(ActivationControlRepository.prototype, "inspectExact")
+    .mockResolvedValue(readyBoot(pair.boot) as any);
+  jest
+    .spyOn(RunLedger.prototype, "activateControlled")
+    .mockResolvedValue(
+      Object.freeze({ ...pair.boot.identity(), mode: "CONTROLLED" }) as any,
+    );
+  await pair.boot.start();
+  const ticket = await pair.boot.activate();
+  pair.boot.claimComposition(ticket!);
+  await expect(o.finishResourcePhase()).rejects.toThrow();
+  expect(pair.boot.state).toBe("DEBT");
+  expect(driver.pools[0].endCallback).toBeUndefined();
+  expect(o.snapshot().state).toBe("DEBT");
+});
+
+it.each(["knownACK", "lostACK"])(
+  "reader joins original activation %s after foreground stop before ending same owner",
+  async (outcome) => {
+    const { o, token, raw } = await tokenOwner(),
+      pair = o.claimBoot(token);
+    jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue();
+    jest
+      .spyOn(ActivationControlRepository.prototype, "inspectExact")
+      .mockResolvedValue(readyBoot(pair.boot) as any);
+    let resolve!: (v: any) => void, reject!: (e: any) => void;
+    const actual = new Promise<any>((a, b) => {
+        resolve = a;
+        reject = b;
+      }),
+      activate = jest
+        .spyOn(RunLedger.prototype, "activateControlled")
+        .mockReturnValue(actual);
+    await pair.boot.start();
+    const pending = pair.boot.activate();
+    void pending.catch(() => {});
+    await until(() => activate.mock.calls.length === 1);
+    const final = o.finishResourcePhase();
+    void final.catch(() => {});
+    await expect(pending).rejects.toThrow();
+    expect(pair.boot.state).toBe("STOPPING");
+    expect(driver.pools[0].endCallback).toBeUndefined();
+    if (outcome === "knownACK")
+      resolve({ ...pair.boot.identity(), mode: "CONTROLLED" });
+    else reject(Error("ACK_UNKNOWN"));
+    await until(() => !!driver.pools[0].endCallback);
+    driver.pools[0].endCallback();
+    raw.emit("end");
+    if (outcome === "knownACK") {
+      await final;
+      expect(pair.boot.state).toBe("STOPPED");
+    } else {
+      await expect(final).rejects.toThrow();
+      expect(pair.boot.state).toBe("DEBT");
+    }
+    expect(() => pair.boot.claimComposition({} as any)).toThrow();
+  },
+);
+it("constructor failure consumes delivery and retains owner debt without a retry or replacement", async () => {
+  const { o, token } = await tokenOwner(),
+    uuid = jest.spyOn(crypto, "randomUUID").mockImplementation(() => {
+      throw Error("ENTROPY_FAILURE");
+    });
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(uuid).toHaveBeenCalledTimes(1);
+  expect(o.snapshot().state).toBe("DEBT");
+  expect(driver.pools).toHaveLength(1);
+});
+it("claimBoot rechecks observation freshness rather than redeeming an old token", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    o = owner(),
+    a = await tx(o, [
+      selected(o, { observedAt: new Date(now - 299000).toISOString() }),
+    ]),
+    token = await a.task;
+  mono = 1101;
+  const uuid = jest.spyOn(crypto, "randomUUID");
+  expect(() => o.claimBoot(token)).toThrow();
+  expect(uuid).not.toHaveBeenCalled();
+  expect(driver.pools).toHaveLength(1);
+  clock.mockRestore();
+});
+it("redeemed Boot cannot extend the waiting original monotonic window after wall clock moves backward", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    o = owner(),
+    a = await tx(o, [selected(o)]),
+    token = await a.task,
+    window = Date.parse(o.identity().expiresAt) - now;
+  mono = 1100;
+  now -= 1;
+  const pair = o.claimBoot(token);
+  mono = 100 + window;
+  expect(pair.boot.state).toBe("STOPPED");
+  const count = driver.pools[0].pending.length;
+  await expect(pair.boot.start()).rejects.toThrow();
+  expect(driver.pools[0].pending).toHaveLength(count);
+  clock.mockRestore();
+});

@@ -1130,3 +1130,124 @@ it.each(['actorId','sessionId','fingerprint'])('same-policy initiation with wron
   expect(()=>authorityAPI.beginDiagnosticInitiation(authority,f.composition.ledger,ctx)).toThrow();
  }finally{await processor.shutdown();}
 });
+
+it.each(["prepare", "activate"])(
+  "original stop observer waits for actual %s settlement, not foreground abort",
+  async (phase) => {
+    const b = create(),
+      d = deferred();
+    if (phase === "activate") {
+      await b.start();
+      inspect.mockResolvedValue(ready(b));
+      activate.mockReturnValue(d.promise);
+    } else prepare.mockReturnValue(d.promise);
+    const pending = phase === "prepare" ? b.start() : b.activate();
+    void pending.catch(() => {});
+    await reached(() =>
+      phase === "prepare"
+        ? prepare.mock.calls.length === 1
+        : activate.mock.calls.length === 1,
+    );
+    const original = b.observeStopped();
+    let settled = false;
+    void original.then(() => (settled = true));
+    b.stop();
+    await expect(pending).rejects.toThrow();
+    expect(settled).toBe(false);
+    d.resolve(
+      phase === "activate"
+        ? { ...b.identity(), mode: "CONTROLLED" }
+        : undefined,
+    );
+    expect(await original).toEqual({
+      state: "STOPPED",
+      compositionExported: false,
+      uncertain: false,
+    });
+    expect(Object.isFrozen(await original)).toBe(true);
+    expect(b.observeStopped()).toBe(original);
+  },
+);
+it("original stop observer reports debt without claiming exported users closed", async () => {
+  const b = create();
+  await b.start();
+  inspect.mockResolvedValue(ready(b));
+  const cap = await b.activate();
+  b.claimComposition(cap);
+  const original = b.observeStopped();
+  b.stop();
+  expect(await original).toEqual({
+    state: "DEBT",
+    compositionExported: true,
+    uncertain: false,
+  });
+});
+it("original stop observer preserves lost activation ACK uncertainty", async () => {
+  const b = create();
+  await b.start();
+  inspect.mockResolvedValue(ready(b));
+  activate.mockRejectedValue(Error("ACK_UNKNOWN"));
+  await expect(b.activate()).rejects.toThrow();
+  expect(await b.observeStopped()).toEqual({
+    state: "DEBT",
+    compositionExported: false,
+    uncertain: true,
+  });
+});
+it.each([
+  "copy",
+  "cold",
+  "nonfinite",
+  "string",
+  "negative",
+  "expired",
+  "stopped",
+])("shrink-only original deadline rejects %s", (kind) => {
+  const restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline,
+    b = kind === "cold" ? new API(undefined) : create();
+  if (kind === "stopped") b.stop();
+  const value =
+    kind === "nonfinite"
+      ? Infinity
+      : kind === "string"
+        ? "150"
+        : kind === "negative"
+          ? -1
+          : kind === "expired"
+            ? performance.now() - 1
+            : performance.now() + 1000;
+  expect(() => restrict(kind === "copy" ? { ...b } : b, value)).toThrow();
+});
+
+it("shrink-only deadline binds original forward checks even before its timer runs", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    b = create(),
+    restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline;
+  expect(() => restrict(b, 150)).not.toThrow();
+  mono = 151;
+  expect(b.state).toBe("STOPPED");
+  await expect(b.start()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  clock.mockRestore();
+});
+
+it("larger repeated upper bounds never extend an original shrunk Boot deadline", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    b = create(),
+    restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline;
+  restrict(b, 150);
+  mono = 120;
+  now -= 1;
+  expect(() => restrict(b, 500)).not.toThrow();
+  expect(() => restrict(b, 600)).not.toThrow();
+  mono = 151;
+  expect(b.state).toBe("STOPPED");
+  await expect(b.start()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  clock.mockRestore();
+});
