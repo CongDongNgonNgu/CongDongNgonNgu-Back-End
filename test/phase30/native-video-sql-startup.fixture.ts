@@ -1,17 +1,8 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import {
-  open,
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  readdir,
-  rm,
-} from "node:fs/promises";
+import { open, mkdir, readFile, realpath, readdir } from "node:fs/promises";
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { withOwnedNativeStage } from "./owned-native-stage.fixture";
 import { ControlledVideoProcessor } from "../../src/attachments/video-processing/controlled-video-processor";
 import { WHOLE_VIDEO_WORKER_GRAPH } from "../../src/attachments/video-processing/controlled-video-worker-custody";
 import type { WholeVideoJobStartup } from "../../src/attachments/video-processing/whole-video-job";
@@ -81,112 +72,103 @@ export async function stageNativeSqlProcessor() {
   )
     throw Error("NATIVE_SQL_REQUIRES_OWNED_PID_NAMESPACE");
   const processors = await realpath(process.env.PHASE30_PROCESSOR_DIR ?? ""),
-    dist = path.resolve(__dirname, "../../dist/attachments"),
-    root = await mkdtemp(
-      path.join(await realpath(tmpdir()), "phase30-native-sql-"),
-    );
-  await chmod(root, 0o700);
-  const graph = path.join(root, "compiled"),
-    brokers = path.join(root, "brokers"),
-    scratch = path.join(root, "scratch"),
-    members: Record<string, string> = {};
-  await mkdir(scratch, { mode: 0o700 });
-  async function put(relative: string, bytes: Buffer, mode = 0o444) {
-    const file = path.join(root, relative);
-    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const handle = await open(
-      file,
-      constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_WRONLY |
-        constants.O_NOFOLLOW,
-      mode,
-    );
-    try {
-      await handle.writeFile(bytes);
-      await handle.chmod(mode);
-    } finally {
-      await handle.close();
-    }
-    const original = await open(
-      file,
-      constants.O_RDONLY | constants.O_NOFOLLOW,
-    );
-    try {
-      const observed = await original.readFile();
-      if (
-        hash(observed) !== hash(bytes) ||
-        (await original.stat()).mode & 0o222
-      )
-        throw Error("NATIVE_SQL_STAGE_IDENTITY");
-      members[relative] = hash(observed);
-    } finally {
-      await original.close();
-    }
-  }
-  // Same reviewed closed graph as the existing18-case Linux harness; build:attachments compiled it in this CI job.
-  for (const file of [
-    "video-processing/whole-video-worker.js",
-    ...WHOLE_VIDEO_WORKER_GRAPH,
-  ])
-    await put("compiled/" + file, await readFile(path.join(dist, file)));
-  const native: Record<string, string> = {
-    processorsDirectory: processors,
-    brokerDirectory: brokers,
-  };
-  for (const [kind, key, field] of roles) {
-    const approved = process.env[key];
-    if (!approved || !/^[a-f0-9]{64}$/.test(approved))
-      throw Error("NATIVE_SQL_MISSING_PIN");
-    const artifact = await verifyPackage(processors, approved, kind),
-      bytes = await readFile(artifact.binaryPath);
-    if (hash(bytes) !== approved) throw Error("NATIVE_SQL_BROKER_PIN");
-    await put("brokers/" + path.basename(artifact.binaryPath), bytes, 0o555);
-    native[field] = approved;
-  }
-  const workerPin = process.env.PHASE30_WORKER_BROKER_SHA256;
-  if (!workerPin || !/^[a-f0-9]{64}$/.test(workerPin))
-    throw Error("NATIVE_SQL_MISSING_WORKER_PIN");
-  const worker = await verifyWorkerPackage(
-      path.join(dist, "processors/worker"),
-      workerPin,
-    ),
-    bytes = await readFile(worker.binaryPath);
-  if (hash(bytes) !== workerPin) throw Error("NATIVE_SQL_WORKER_PIN");
-  await put("brokers/phase30-worker-custodian", bytes, 0o555);
-  const startup: WholeVideoJobStartup = {
-    worker: {
-      workerRoot: graph,
-      brokerDirectory: brokers,
-      temporaryRoot: scratch,
-      nodeSha256: hash(await readFile(process.execPath)),
-      workerSha256: members["compiled/video-processing/whole-video-worker.js"],
-      brokerSha256: workerPin,
-      graphSha256: Object.fromEntries(
-        WHOLE_VIDEO_WORKER_GRAPH.map((file) => [
+    dist = path.resolve(__dirname, "../../dist/attachments");
+  return withOwnedNativeStage(async (owned) => {
+    const root = owned.root;
+    const graph = path.join(root, "compiled"),
+      brokers = path.join(root, "brokers"),
+      scratch = path.join(root, "scratch"),
+      members: Record<string, string> = {};
+    await mkdir(scratch, { mode: 0o700 });
+    async function put(relative: string, bytes: Buffer, mode = 0o444) {
+      const file = path.join(root, relative);
+      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      const handle = owned.track(
+        await open(
           file,
-          members["compiled/" + file],
-        ]),
+          constants.O_CREAT |
+            constants.O_EXCL |
+            constants.O_WRONLY |
+            constants.O_NOFOLLOW,
+          mode,
+        ),
+      );
+      await owned.use(handle, async () => {
+        await handle.writeFile(bytes);
+        await handle.chmod(mode);
+      });
+      const original = owned.track(
+        await open(file, constants.O_RDONLY | constants.O_NOFOLLOW),
+      );
+      await owned.use(original, async () => {
+        const observed = await original.readFile();
+        if (
+          hash(observed) !== hash(bytes) ||
+          (await original.stat()).mode & 0o222
+        )
+          throw Error("NATIVE_SQL_STAGE_IDENTITY");
+        members[relative] = hash(observed);
+      });
+    }
+    // Same reviewed closed graph as the existing18-case Linux harness; build:attachments compiled it in this CI job.
+    for (const file of [
+      "video-processing/whole-video-worker.js",
+      ...WHOLE_VIDEO_WORKER_GRAPH,
+    ])
+      await put("compiled/" + file, await readFile(path.join(dist, file)));
+    const native: Record<string, string> = {
+      processorsDirectory: processors,
+      brokerDirectory: brokers,
+    };
+    for (const [kind, key, field] of roles) {
+      const approved = process.env[key];
+      if (!approved || !/^[a-f0-9]{64}$/.test(approved))
+        throw Error("NATIVE_SQL_MISSING_PIN");
+      const artifact = await verifyPackage(processors, approved, kind),
+        bytes = await readFile(artifact.binaryPath);
+      if (hash(bytes) !== approved) throw Error("NATIVE_SQL_BROKER_PIN");
+      await put("brokers/" + path.basename(artifact.binaryPath), bytes, 0o555);
+      native[field] = approved;
+    }
+    const workerPin = process.env.PHASE30_WORKER_BROKER_SHA256;
+    if (!workerPin || !/^[a-f0-9]{64}$/.test(workerPin))
+      throw Error("NATIVE_SQL_MISSING_WORKER_PIN");
+    const worker = await verifyWorkerPackage(
+        path.join(dist, "processors/worker"),
+        workerPin,
       ),
-    },
-    native: native as unknown as WholeVideoJobStartup["native"],
-  };
-  const processor = new ControlledVideoProcessor(startup);
-  return {
-    processor,
-    members: Object.freeze({ ...members }),
-    scratch,
-    close: async () => {
-      // The caller must first join genuine manager retirement. Never erase a retained original's scratch.
-      if ((await readdir(scratch)).length)
-        throw Error("NATIVE_SQL_ORIGINAL_SCRATCH_RETAINED");
-      if (
-        (await realpath(root)) !== root ||
-        path.dirname(root) !== (await realpath(tmpdir())) ||
-        !path.basename(root).startsWith("phase30-native-sql-")
-      )
-        throw Error("NATIVE_SQL_UNSAFE_ROOT");
-      await rm(root, { recursive: true });
-    },
-  };
+      bytes = await readFile(worker.binaryPath);
+    if (hash(bytes) !== workerPin) throw Error("NATIVE_SQL_WORKER_PIN");
+    await put("brokers/phase30-worker-custodian", bytes, 0o555);
+    const startup: WholeVideoJobStartup = {
+      worker: {
+        workerRoot: graph,
+        brokerDirectory: brokers,
+        temporaryRoot: scratch,
+        nodeSha256: hash(await readFile(process.execPath)),
+        workerSha256:
+          members["compiled/video-processing/whole-video-worker.js"],
+        brokerSha256: workerPin,
+        graphSha256: Object.fromEntries(
+          WHOLE_VIDEO_WORKER_GRAPH.map((file) => [
+            file,
+            members["compiled/" + file],
+          ]),
+        ),
+      },
+      native: native as unknown as WholeVideoJobStartup["native"],
+    };
+    const processor = new ControlledVideoProcessor(startup);
+    return {
+      processor,
+      members: Object.freeze({ ...members }),
+      scratch,
+      close: async () => {
+        // The caller must first join genuine manager retirement. Never erase a retained original's scratch.
+        if ((await readdir(scratch)).length)
+          throw Error("NATIVE_SQL_ORIGINAL_SCRATCH_RETAINED");
+        await owned.closeRetired();
+      },
+    };
+  });
 }
