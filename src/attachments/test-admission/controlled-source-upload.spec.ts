@@ -1010,3 +1010,58 @@ it("does not infer image transfer from eight roles when tuple argument is omitte
     (f.manager.reserveFinalization as any)(f.final, f.tuples),
   ).toThrow();
 });
+it("diagnostic source inspection reads only unused original context for the same active object", async () => {
+  const f = fixture(),
+    ctx = f.manager.issue(f.handle, f.facts, new AbortController().signal),
+    active = f.original.mock.results[0].value.active;
+  const inspect = (f.manager as any).inspectDiagnosticContext.bind(f.manager);
+  const d = inspect(ctx, active);
+  expect(d).toEqual({
+    attachmentId: f.handle.attachmentId,
+    policyKey: f.handle.policyKey,
+    policyAttemptKey: f.handle.policyAttemptKey,
+    mode: "CREATE_SOURCE",
+    actorId: f.facts.actorId,
+    sessionId: f.facts.sessionId,
+    initiationFingerprint: f.facts.initiationFingerprint,
+  });
+  expect(Object.isFrozen(d)).toBe(true);
+  expect(() => inspect({ ...ctx }, active)).toThrow();
+  expect(() => inspect(ctx, { ...active })).toThrow();
+  await expect(
+    f.manager.run(
+      ctx,
+      {
+        actorId: id(999),
+        attachmentId: id(5),
+        contentType: "image/jpeg",
+        contentLength: 100,
+      },
+      async () => 0,
+    ),
+  ).rejects.toThrow();
+  expect(() => inspect(ctx, active)).toThrow();
+  expect(f.pool.connect).not.toHaveBeenCalled();
+});
+it("restrictive diagnostic boot signal is combined with original source lifetime before forward work", async () => {
+  const f = fixture(),
+    ctx = f.manager.issue(f.handle, f.facts, new AbortController().signal),
+    boot = new AbortController(),
+    work = jest.fn(async () => 1);
+  boot.abort();
+  await expect(
+    (f.manager.run as any)(
+      ctx,
+      {
+        actorId: f.facts.actorId,
+        attachmentId: id(5),
+        contentType: "image/jpeg",
+        contentLength: 100,
+      },
+      work,
+      boot.signal,
+    ),
+  ).rejects.toThrow();
+  expect(work).not.toHaveBeenCalled();
+  expect(f.pool.connect).not.toHaveBeenCalled();
+});

@@ -1,3 +1,28 @@
+import {
+  beginDiagnosticInitiation,
+  assertDiagnosticInitiationForward,
+  assertDiagnosticInitiationFormat,
+  diagnosticInvocationSignal,
+  closeDiagnosticInvocation,
+  type DiagnosticServiceAuthority,
+  type DiagnosticServiceInvocation,
+} from "../test-admission/diagnostic-process-boot";
+import { RunLedger } from "../test-admission/run-ledger";
+const originalInitiationContinue = RunLedger.prototype.continueInitiation as <
+  T,
+  R,
+>(
+  this: RunLedger,
+  context: ControlledInitiationContext,
+  facts: { actorId: string; fingerprint: string },
+  rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+  domain: (
+    client: PoolClient,
+    access: ControlledInitiationAccess,
+  ) => Promise<T>,
+  projection: ControlledInitiationProjection<R>,
+  restrictiveSignal?: AbortSignal,
+) => Promise<R>;
 import type {
   ControlledInitiationContext,
   ControlledInitiationProjection,
@@ -47,13 +72,8 @@ export interface BoundInitiationReplay {
   attachmentId: string;
   requiresBoundProjection: true;
 }
-export class AttachmentInitiationUnavailable extends Error {
-  readonly code = "ATTACHMENTS_UNAVAILABLE";
-  readonly status = 503;
-  constructor() {
-    super("Attachments unavailable");
-  }
-}
+import { AttachmentInitiationUnavailable } from "./attachment-initiation-error";
+export { AttachmentInitiationUnavailable } from "./attachment-initiation-error";
 export class AttachmentInitiationRepository {
   constructor(
     private readonly pool: Pool,
@@ -62,6 +82,7 @@ export class AttachmentInitiationRepository {
     >,
     private readonly quotas = new AttachmentQuotaLedger(),
     private readonly controlled?: ControlledInitiationPort,
+    private readonly diagnosticAuthority?: DiagnosticServiceAuthority,
   ) {}
   private async admission(
     client: PoolClient,
@@ -129,14 +150,29 @@ export class AttachmentInitiationRepository {
     } catch {
       throw new AttachmentInitiationUnavailable();
     }
-    return this.execute(actor, input, context, snapshot);
+    const invocation =
+      this.diagnosticAuthority !== undefined
+        ? beginDiagnosticInitiation(
+            this.diagnosticAuthority,
+            this.controlled as RunLedger,
+            context,
+          )
+        : undefined;
+    try {
+      return await this.execute(actor, input, context, snapshot, invocation);
+    } finally {
+      if (invocation) closeDiagnosticInvocation(invocation);
+    }
   }
   async initiate(
     actorValue: string,
     inputValue: unknown,
     context?: ControlledInitiationContext,
   ): Promise<AttachmentDraftStatus | BoundInitiationReplay> {
-    if (this.controlled ? !context : arguments.length >= 3)
+    if (
+      this.diagnosticAuthority !== undefined ||
+      (this.controlled ? !context : arguments.length >= 3)
+    )
       throw new AttachmentInitiationUnavailable();
     return this.execute(actorValue, inputValue, context);
   }
@@ -145,6 +181,7 @@ export class AttachmentInitiationRepository {
     inputValue: unknown,
     context: ControlledInitiationContext,
     projection: ControlledInitiationProjection<R>,
+    invocation?: DiagnosticServiceInvocation,
   ): Promise<R>;
   private execute(
     actorValue: string,
@@ -156,13 +193,15 @@ export class AttachmentInitiationRepository {
     inputValue: unknown,
     context?: ControlledInitiationContext,
     projection?: ControlledInitiationProjection<R>,
+    invocation?: DiagnosticServiceInvocation,
   ): Promise<AttachmentDraftStatus | BoundInitiationReplay | R> {
     const projectionRefresh = projection?.refresh,
       projectionRate = projection?.rate,
       projectionSelect = projection?.select;
     const actor = initiationUuid(actorValue),
       input = parseInitiation(inputValue);
-    if (
+    if (invocation) assertDiagnosticInitiationFormat(invocation, input.format);
+    else if (
       !this.capabilities.enabled ||
       !this.capabilities[
         input.format === "IMAGE"
@@ -330,7 +369,7 @@ export class AttachmentInitiationRepository {
       return transaction(this.pool, (client) => domain(client));
     }
     let normalError: unknown;
-    const protect = async <T>(work: () => Promise<T>): Promise<T> => {
+    const protect = async <T,>(work: () => Promise<T>): Promise<T> => {
       try {
         return await work();
       } catch (error) {
@@ -346,10 +385,40 @@ export class AttachmentInitiationRepository {
     try {
       if (projection) {
         const recipe: ControlledInitiationProjection<R> = {
-          refresh: () => projectionRefresh!(),
-          rate: (client, id) => protect(() => projectionRate!(client, id)),
-          select: (client, id) => protect(() => projectionSelect!(client, id)),
+          refresh: async () => {
+            if (invocation) assertDiagnosticInitiationForward(invocation);
+            await projectionRefresh!();
+            if (invocation) assertDiagnosticInitiationForward(invocation);
+          },
+          rate: (client, id) =>
+            protect(() => {
+              if (invocation) assertDiagnosticInitiationForward(invocation);
+              return projectionRate!(client, id);
+            }),
+          select: (client, id) =>
+            protect(() => {
+              if (invocation) assertDiagnosticInitiationForward(invocation);
+              return projectionSelect!(client, id);
+            }),
         };
+        if (invocation)
+          return (await originalInitiationContinue.call(
+            this.controlled as RunLedger,
+            context!,
+            { actorId: actor, fingerprint: input.fingerprint },
+            (client, mode) =>
+              protect(() => {
+                assertDiagnosticInitiationForward(invocation);
+                return rate(client, mode);
+              }),
+            (client, access) =>
+              protect(() => {
+                assertDiagnosticInitiationForward(invocation);
+                return domain(client, access);
+              }),
+            recipe,
+            diagnosticInvocationSignal(invocation),
+          )) as R;
         return await this.controlled.continueInitiation(
           context!,
           { actorId: actor, fingerprint: input.fingerprint },

@@ -484,3 +484,49 @@ it("reauthorizes original native identity before normalized PUT admission after 
 });
 
 it('keeps original manager context ownership after consumption and rejects copies or foreign managers',async()=>{const f=fixture(),other=fixture(),ctx=f.manager.issue(f.h,f.facts,new AbortController().signal);expect((f.manager as any).owns(ctx)).toBe(true);expect((f.manager as any).owns({...ctx})).toBe(false);expect((other.manager as any).owns(ctx)).toBe(false);await expect(f.manager.run(ctx,{actorId:id(99),attachmentId:f.h.attachmentId},async()=>{},async()=>1)).rejects.toThrow();expect((f.manager as any).owns(ctx)).toBe(true);await expect(f.manager.run(ctx,{actorId:f.facts.actorId,attachmentId:f.h.attachmentId},async()=>{},async()=>1)).rejects.toThrow();});
+it("diagnostic producer inspection correlates original unused TEXT context to original active without exposing private facts", async () => {
+  const f = fixture(),
+    ctx = f.manager.issue(f.h, f.facts, new AbortController().signal),
+    inspect = (f.manager as any).inspectDiagnosticContext.bind(f.manager);
+  expect(inspect(ctx, f.active)).toEqual({
+    attachmentId: f.h.attachmentId,
+    policyKey: f.h.policyKey,
+    policyAttemptKey: f.h.policyAttemptKey,
+    mode: "PRODUCER",
+    actorId: f.facts.actorId,
+    sessionId: f.facts.sessionId,
+    initiationFingerprint: f.facts.initiationFingerprint,
+
+    format: "TEXT",
+  });
+  expect(() => inspect(ctx, { ...f.active })).toThrow();
+  await expect(
+    f.manager.run(
+      ctx,
+      { actorId: id(999), attachmentId: f.h.attachmentId },
+      async () => {},
+      async () => 0,
+    ),
+  ).rejects.toThrow();
+  expect(f.manager.owns(ctx)).toBe(true);
+  expect(() => inspect(ctx, f.active)).toThrow();
+  expect(f.connect).not.toHaveBeenCalled();
+});
+it("restrictive diagnostic boot signal reaches original processing scope before any forward callback", async () => {
+  const f = fixture(),
+    ctx = f.manager.issue(f.h, f.facts, new AbortController().signal),
+    boot = new AbortController(),
+    work = jest.fn(async () => 1);
+  boot.abort();
+  await expect(
+    (f.manager.run as any)(
+      ctx,
+      { actorId: f.facts.actorId, attachmentId: f.h.attachmentId },
+      async () => {},
+      work,
+      boot.signal,
+    ),
+  ).rejects.toThrow();
+  expect(work).not.toHaveBeenCalled();
+  expect(f.connect).not.toHaveBeenCalled();
+});

@@ -1,6 +1,17 @@
-import type {ControlledCompletedUploadReplays,ControlledCompletedUploadReplayContext,CompletedUploadReplayAccess} from '../test-admission/controlled-completed-upload-replay';
+import {
+  beginDiagnosticSourceUpload,
+  beginDiagnosticCompletedReplay,
+  diagnosticServiceManagers,
+  diagnosticInvocationSignal,
+  assertDiagnosticUploadForward,
+  assertDiagnosticUploadFormat,
+  closeDiagnosticInvocation,
+  type DiagnosticServiceAuthority,
+  type DiagnosticServiceInvocation,
+} from "../test-admission/diagnostic-process-boot";
+import {ControlledCompletedUploadReplays,type ControlledCompletedUploadReplayContext,CompletedUploadReplayAccess} from '../test-admission/controlled-completed-upload-replay';
 import {originalPutState} from '../storage/put-supervision-proof';
-import type {ControlledSourceUploads,ControlledSourceUploadContext,SourceUploadAccess} from '../test-admission/controlled-source-upload';
+import {ControlledSourceUploads,type ControlledSourceUploadContext,SourceUploadAccess} from '../test-admission/controlled-source-upload';
 import type {PoolClient as UploadClient} from 'pg';
 import {AttachmentValidationError} from '../validation/validation-error';
 ﻿import type {Pool,PoolClient} from 'pg';
@@ -24,7 +35,10 @@ interface UploadRequest {
  /** Existing normal authentication/session revalidation; never a client callback. */
  reauthorize:()=>Promise<void>;
 }
-interface Options {temporaryRoot?:string;controlled?:ControlledSourceUploads;controlledReplays?:ControlledCompletedUploadReplays;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+const originalSourceRun=ControlledSourceUploads.prototype.run;
+const originalReplayRun=ControlledCompletedUploadReplays.prototype.run;
+const originalReplayOwns=ControlledCompletedUploadReplays.prototype.owns;
+interface Options {diagnosticAuthority?:DiagnosticServiceAuthority;temporaryRoot?:string;controlled?:ControlledSourceUploads;controlledReplays?:ControlledCompletedUploadReplays;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 /** Disabled-foundation internal orchestrator. No routes, provider configuration or
  * format activation. Completed upload replay uses its own durable intake fence
  * and full bounded bytes/hash check, without another physical PUT.
@@ -67,6 +81,74 @@ export class AttachmentUploadService {
    request: UploadRequest,
    context?: ControlledSourceUploadContext|ControlledCompletedUploadReplayContext,
  ): Promise<{ state: "PENDING" | "READY" }> {
+    if (this.options.diagnosticAuthority !== undefined) {
+      const authority = this.options.diagnosticAuthority,
+        configured = diagnosticServiceManagers(authority),
+        source = this.options.controlled,
+        replay = this.options.controlledReplays;
+      if (
+        source !== configured.source ||
+        (replay !== undefined && replay !== configured.replays)
+      )
+        throw new AttachmentInitiationUnavailable();
+      const isReplay = !!replay && originalReplayOwns.call(replay, context);
+      const invocation = isReplay
+        ? beginDiagnosticCompletedReplay(authority, replay!, context)
+        : beginDiagnosticSourceUpload(authority, source, context);
+      const native = request.reauthorize,
+        signal = AbortSignal.any([
+          diagnosticInvocationSignal(invocation),
+          ...(request.signal ? [request.signal] : []),
+        ]);
+      const wrapped = {
+        ...request,
+        signal,
+        reauthorize: async () => {
+          assertDiagnosticUploadForward(invocation);
+          await native();
+          assertDiagnosticUploadForward(invocation);
+        },
+      };
+      try {
+        if (isReplay)
+          return (await originalReplayRun.call(
+            replay!,
+            context as ControlledCompletedUploadReplayContext,
+            {
+              actorId: request.actorId,
+              attachmentId: request.attachmentId,
+              contentType: request.contentType,
+              contentLength: request.contentLength,
+            },
+            wrapped.reauthorize,
+            request.body,
+            (access) =>
+              this.executeCompletedReplay(wrapped, access, invocation),
+            signal,
+          )) as { state: "PENDING" | "READY" };
+        if (this.controlledRetirements.size >= 4)
+          throw new AttachmentInitiationUnavailable();
+        return (await originalSourceRun.call(
+          source,
+          context as ControlledSourceUploadContext,
+          {
+            actorId: request.actorId,
+            attachmentId: request.attachmentId,
+            contentType: request.contentType,
+            contentLength: request.contentLength,
+          },
+          (access) =>
+            this.execute(
+              { ...wrapped, signal: AbortSignal.any([signal, access.signal]) },
+              access,
+              invocation,
+            ),
+          signal,
+        )) as { state: "PENDING" | "READY" };
+      } finally {
+        closeDiagnosticInvocation(invocation);
+      }
+    }
    if(this.options.controlledReplays?.owns(context)){
      return this.options.controlledReplays.run(context,{actorId:request.actorId,attachmentId:request.attachmentId,contentType:request.contentType,contentLength:request.contentLength},request.reauthorize,request.body,access=>this.executeCompletedReplay(request,access),request.signal);
    }
@@ -97,12 +179,12 @@ export class AttachmentUploadService {
    if (arguments.length >= 2) throw new AttachmentInitiationUnavailable();
    return this.execute(request);
  }
- private async executeCompletedReplay(request:UploadRequest,access:CompletedUploadReplayAccess):Promise<{state:'PENDING'|'READY'}>{
-  if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
+ private async executeCompletedReplay(request:UploadRequest,access:CompletedUploadReplayAccess,invocation?:DiagnosticServiceInvocation):Promise<{state:'PENDING'|'READY'}>{
+  if(invocation)assertDiagnosticUploadForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
   const preflight=async(c:PoolClient)=>{
     const row=await lockAuthorizedDraft(c,request.actorId,request.attachmentId),history=access.history,expected=history.source;
     if(!['PENDING','READY'].includes(row.state))throw new AttachmentUploadError('INTEGRITY');
-    if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
+    if(invocation)assertDiagnosticUploadFormat(invocation,row.format);else if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
     if(row.init_fingerprint!==history.initiationFingerprint||Number(row.expected_bytes)!==request.contentLength||request.contentLength!==expected.sizeBytes||request.contentLength>sourceByteLimit(row.format))throw new AttachmentUploadError('INTEGRITY');
     const stored=(await c.query('SELECT a.declared_mime,a.source_object_id,o.* FROM attachments a JOIN attachment_objects o ON o.attachment_id=a.id AND o.id=a.source_object_id WHERE a.id=$1 FOR UPDATE OF o',[request.attachmentId])).rows[0];
     if(!stored||stored.declared_mime!==request.contentType||stored.source_object_id!==expected.locator.objectId||stored.id!==expected.locator.objectId||stored.attachment_id!==request.attachmentId||stored.attempt_id!==expected.locator.attemptId||stored.variant!=='source'||stored.put_claim!==history.claimId||stored.put_supervision_id!==history.supervisionId||stored.sha256!==expected.sha256||Number(stored.byte_count)!==expected.sizeBytes||stored.etag!==expected.version||!stored.put_settled_at||stored.put_uncertain!==false||stored.put_abandoned_at!==null)throw new AttachmentUploadError('INTEGRITY');
@@ -120,7 +202,7 @@ export class AttachmentUploadService {
   await access.settle();
   return access.stage(async c=>{await preflight(c);return this.uploads.verifyCompletedSource(c,request.actorId,request.attachmentId,received);});
  }
- private async execute(request:UploadRequest,controlled?:SourceUploadAccess):Promise<{state:'PENDING'|'READY'}>{
+ private async execute(request:UploadRequest,controlled?:SourceUploadAccess,invocation?:DiagnosticServiceInvocation):Promise<{state:'PENDING'|'READY'}>{
   const tx=<T>(work:(client:UploadClient)=>Promise<T>)=>controlled?controlled.stage(client=>work(client)):transaction(this.pool,work);
   let fence:AttachmentUploadFence|undefined,replay:AttachmentReplayFence|undefined;
   const writes=new AttachmentPutSession(this.storage);
@@ -132,13 +214,13 @@ export class AttachmentUploadService {
   try{
    if(!(request.body instanceof Readable)||typeof request.reauthorize!=='function')throw new AttachmentUploadError('INTEGRITY');
    request.body.on('error',onInputError);
-   if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
+   if(invocation)assertDiagnosticUploadForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
    live();await request.reauthorize();live();
    const preflight=async(client:PoolClient)=>{
     const row=await lockAuthorizedDraft(client,request.actorId,request.attachmentId);
     if(controlled&&row.init_fingerprint!==controlled.initiationFingerprint)throw new AttachmentUploadError('INTEGRITY');
     const enabled=this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'];
-    if(!enabled)throw new AttachmentInitiationUnavailable();
+    if(invocation)assertDiagnosticUploadFormat(invocation,row.format);else if(!enabled)throw new AttachmentInitiationUnavailable();
     const declared=(await client.query<{declared_mime:string}>('SELECT declared_mime FROM attachments WHERE id=$1',[row.id])).rows[0];
     if(!declared||request.contentType!==declared.declared_mime)throw new AttachmentValidationError('ATTACHMENT_TYPE_MISMATCH');
     if(!Number.isSafeInteger(request.contentLength)||request.contentLength<1)throw new AttachmentUploadError('INTEGRITY');
