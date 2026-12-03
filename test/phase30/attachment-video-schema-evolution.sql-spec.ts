@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { OwnedSchemaFixtures } from "./owned-schema-fixture";
 import { SqlHarness } from "../phase22/sql-harness";
 import { ACTIVATION_CONTROL_DDL } from "../../src/attachments/test-admission/activation-control-schema";
 import {
@@ -20,19 +21,70 @@ import { createControlledVideoPlanRoot } from "./pinned-video-plan-fixture";
 describe("owned TEST compatible schema evolution", () => {
   const db = new SqlHarness();
   beforeAll(async () => db.open(), 180000);
-  afterAll(async () => db.close());
-  async function setup() {
+  const owned = new OwnedSchemaFixtures({ query: (sql) => db.pool.query(sql) });
+  afterAll(async () => {
+    const errors: unknown[] = [];
+    const debt = owned.debt();
+    if (debt.length)
+      errors.push(Error("OWNED_SCHEMA_CLEANUP_DEBT " + JSON.stringify(debt)));
+    try {
+      await db.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length)
+      throw new AggregateError(errors, "OWNED_SCHEMA_SUITE_CLEANUP_FAILED");
+  });
+  async function setup(fault?: {
+    firstDdl: true;
+    observed: {
+      schema?: string;
+      created?: boolean;
+      ddlCalls?: number;
+      poolEnded?: boolean;
+      ddlError?: unknown;
+    };
+  }) {
     const schema = "phase30_evolution_" + randomUUID().replace(/-/g, "");
-    await db.pool.query('CREATE SCHEMA "' + schema + '"');
     const url = new URL(db.scopedUrl);
     url.searchParams.set("options", "-c search_path=" + schema + ",public");
-    const pool = new Pool({ connectionString: url.toString(), max: 4 });
-    await pool.query(
-      legacyImageLedgerDdl().split("phase30_test_execution").join(schema),
+    const handle = await owned.setup(
+      schema,
+      () => {
+        const pool = new Pool({ connectionString: url.toString(), max: 4 });
+        if (fault) {
+          fault.observed.schema = schema;
+          fault.observed.created = true;
+          const originalEnd = pool.end.bind(pool);
+          pool.end = async () => {
+            await originalEnd();
+            fault.observed.poolEnded = true;
+          };
+        }
+        return pool;
+      },
+      async (pool) => {
+        if (fault) {
+          fault.observed.ddlCalls = (fault.observed.ddlCalls ?? 0) + 1;
+          try {
+            await pool.query(
+              'CREATE TABLE "' + schema + '".fixture_install_fault (',
+            );
+          } catch (error) {
+            fault.observed.ddlError = error;
+            throw error;
+          }
+          throw Error("FIXTURE_FAULT_NOT_REACHED");
+        }
+        await pool.query(
+          legacyImageLedgerDdl().split("phase30_test_execution").join(schema),
+        );
+        await pool.query(
+          ACTIVATION_CONTROL_DDL.split("phase30_test_execution").join(schema),
+        );
+      },
     );
-    await pool.query(
-      ACTIVATION_CONTROL_DDL.split("phase30_test_execution").join(schema),
-    );
+    const pool = handle.pool;
     const diagnostic = {
       connect: async () => {
         const c = await pool.connect();
@@ -99,6 +151,7 @@ describe("owned TEST compatible schema evolution", () => {
       ).toEqual([]);
     };
     return {
+      handle,
       schema,
       pool,
       tracked,
@@ -112,14 +165,23 @@ describe("owned TEST compatible schema evolution", () => {
   type Fixture = Awaited<ReturnType<typeof setup>>;
   async function fixture(work: (f: Fixture) => Promise<void>) {
     const f = await setup();
+    let primary: unknown;
+    let failed = false;
     try {
       await work(f);
-    } finally {
-      await f.pool.end();
-      if (!/^phase30_evolution_[a-f0-9]{32}$/.test(f.schema))
-        throw Error("UNOWNED_SCHEMA");
-      await db.pool.query('DROP SCHEMA "' + f.schema + '" CASCADE');
+    } catch (error) {
+      failed = true;
+      primary = error;
     }
+    try {
+      await owned.cleanup(f.handle);
+    } catch (cleanup) {
+      throw new AggregateError(
+        failed ? [primary, cleanup] : [cleanup],
+        "OWNED_SCHEMA_WORK_AND_CLEANUP_FAILED " + f.schema,
+      );
+    }
+    if (failed) throw primary;
   }
   async function plan(f: Fixture, video = false) {
     let r = (
@@ -506,4 +568,51 @@ describe("owned TEST compatible schema evolution", () => {
       }),
     180000,
   );
+  it("cleans only the failing setup original pool/schema after actual first DDL rejects", async () => {
+    const neighbor = await setup();
+    try {
+      const observed: {
+        schema?: string;
+        created?: boolean;
+        ddlCalls?: number;
+        poolEnded?: boolean;
+        ddlError?: unknown;
+      } = {};
+      const original = await setup({ firstDdl: true, observed }).catch(
+        (error) => error,
+      );
+      expect(original).toBe(observed.ddlError);
+      expect(original).toMatchObject({ code: "42601" });
+      expect(observed.created).toBe(true);
+      expect(observed.ddlCalls).toBe(1);
+      expect(observed.poolEnded).toBe(true);
+      expect(observed.schema).toMatch(/^phase30_evolution_[a-f0-9]{32}$/);
+      expect(observed.schema).not.toBe(neighbor.schema);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT nspname FROM pg_namespace WHERE nspname=$1",
+            [observed.schema],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect((await neighbor.pool.query("SELECT 1 AS live")).rows[0].live).toBe(
+        1,
+      );
+      expect(
+        (
+          await db.pool.query(
+            "SELECT nspname FROM pg_namespace WHERE nspname=$1",
+            [neighbor.schema],
+          )
+        ).rows,
+      ).toHaveLength(1);
+      expect(owned.debt().map((e) => (e as { schema: string }).schema)).toEqual(
+        [neighbor.schema],
+      );
+    } finally {
+      await owned.cleanup(neighbor.handle);
+    }
+    expect(owned.debt()).toEqual([]);
+  }, 180000);
 });
