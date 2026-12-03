@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, mkdir, readFile, realpath, readdir } from "node:fs/promises";
 import path from "node:path";
+import type { OwnedNativeStage } from "./owned-native-stage.fixture";
 import { withOwnedNativeStage } from "./owned-native-stage.fixture";
 import { ControlledVideoProcessor } from "../../src/attachments/video-processing/controlled-video-processor";
 import { WHOLE_VIDEO_WORKER_GRAPH } from "../../src/attachments/video-processing/controlled-video-worker-custody";
@@ -14,6 +15,34 @@ const {
 } = require("../../scripts/package-phase30-worker-custodian.cjs");
 const hash = (bytes: Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
+/** Test-host pin capture; the product still independently verifies its original Node FD. */
+export async function hashOriginalNativeSqlFile(owned: OwnedNativeStage, file: string) {
+  const handle = owned.track(await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  return owned.use(handle, async () => {
+    const fail = (): never => { throw Error("NATIVE_SQL_NODE_IDENTITY"); };
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile() || before.size < 1n || before.size > 128n * 1024n * 1024n || before.nlink < 1n)
+      return fail();
+    const digest = createHash("sha256"), buffer = Buffer.alloc(65536);
+    const size = Number(before.size);
+    let at = 0;
+    while (at < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
+      if (!Number.isSafeInteger(bytesRead) || bytesRead < 1 || bytesRead > Math.min(buffer.length, size - at))
+        return fail();
+      digest.update(buffer.subarray(0, bytesRead));
+      at += bytesRead;
+    }
+    const extra = await handle.read(buffer, 0, 1, at);
+    const after = await handle.stat({ bigint: true });
+    if (extra.bytesRead !== 0 || !after.isFile() ||
+        after.dev !== before.dev || after.ino !== before.ino ||
+        after.size !== before.size || after.nlink !== before.nlink ||
+        after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs)
+      return fail();
+    return digest.digest("hex");
+  });
+}
 const roles = [
   ["TIME_VERSION", "PHASE30_BROKER_SHA256", "timeBrokerSha256"],
   [
@@ -145,7 +174,7 @@ export async function stageNativeSqlProcessor() {
         workerRoot: graph,
         brokerDirectory: brokers,
         temporaryRoot: scratch,
-        nodeSha256: hash(await readFile(process.execPath)),
+        nodeSha256: await hashOriginalNativeSqlFile(owned, process.execPath),
         workerSha256:
           members["compiled/video-processing/whole-video-worker.js"],
         brokerSha256: workerPin,
