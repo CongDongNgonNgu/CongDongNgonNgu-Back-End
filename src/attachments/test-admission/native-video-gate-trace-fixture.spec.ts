@@ -40,4 +40,3 @@ it("retains the exact original callback rejection without inventing a successful
   ).rejects.toBe(error);
   expect(trace.entries).toEqual([{ gate, state: "REJECTED" }]);
 });
-

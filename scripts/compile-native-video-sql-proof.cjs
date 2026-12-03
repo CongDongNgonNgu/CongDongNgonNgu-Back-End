@@ -86,4 +86,3 @@ if (require.main === module)
       console.error("NATIVE_SQL_COMPILE_FAILED");
       process.exitCode = 1;
     });
-
