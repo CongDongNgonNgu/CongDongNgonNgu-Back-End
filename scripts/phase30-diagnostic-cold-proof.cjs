@@ -27,7 +27,8 @@ function runColdProof(){
   const timer=setTimeout(fail,30000);
   child.stdout.on('data',chunk=>{out+=chunk;if(Buffer.byteLength(out)>2048)fail();});
   child.stderr.on('data',chunk=>{err+=chunk;if(Buffer.byteLength(err)>2048)fail();});
-  child.once('error',()=>{closed=true;clearWatchdogs();reject(Error('COLD_PROOF_CHILD_START'));});
+  // Errors include failed kill/send on a live child; only actual close releases custody.
+  child.on('error',fail);
   child.once('close',(code,signal)=>{
    closed=true;clearWatchdogs();
    if(failed||code!==0||signal||err.length)return reject(Error('COLD_PROOF_CHILD_FAILED'));

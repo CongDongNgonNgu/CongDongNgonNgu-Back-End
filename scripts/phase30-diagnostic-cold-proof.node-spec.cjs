@@ -47,3 +47,17 @@ test('watchdog escalates TERM to KILL and rejects only after original close',asy
   child.emit('close',null,'SIGKILL');assert.equal(await result,'rejected');assert.ok(cleared.includes(timers[0]));assert.ok(cleared.includes(timers[1]));
  }finally{cp.spawn=originalSpawn;global.setTimeout=originalTimeout;global.clearTimeout=originalClear;delete require.cache[require.resolve(runnerPath)];}
 });
+
+test('child error does not release original custody before actual close',async()=>{
+ const cp=require('node:child_process'),{EventEmitter}=require('node:events');
+ const originalSpawn=cp.spawn,originalTimeout=global.setTimeout,originalClear=global.clearTimeout;
+ const timers=[],cleared=[],kills=[],child=new EventEmitter();child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.kill=signal=>{kills.push(signal);child.emit('error',Error('synthetic kill failure'));return false;};
+ cp.spawn=()=>child;global.setTimeout=(callback,delay)=>{const handle={callback,delay};timers.push(handle);return handle;};global.clearTimeout=handle=>cleared.push(handle);
+ delete require.cache[require.resolve(runnerPath)];
+ try{
+  const {runColdProof}=require(runnerPath);let settled=false;const result=runColdProof().then(()=>{settled=true;return 'accepted';},()=>{settled=true;return 'rejected';});
+  child.emit('error',Error('synthetic live child error'));await Promise.resolve();assert.equal(settled,false);assert.deepEqual(kills,['SIGTERM']);assert.equal(cleared.length,0);
+  timers[1].callback();assert.deepEqual(kills,['SIGTERM','SIGKILL']);await Promise.resolve();assert.equal(settled,false);
+  child.emit('close',1,null);assert.equal(await result,'rejected');assert.ok(cleared.includes(timers[0]));assert.ok(cleared.includes(timers[1]));
+ }finally{cp.spawn=originalSpawn;global.setTimeout=originalTimeout;global.clearTimeout=originalClear;delete require.cache[require.resolve(runnerPath)];}
+});
