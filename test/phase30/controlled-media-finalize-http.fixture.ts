@@ -1,3 +1,12 @@
+import { types } from "node:util";
+import {
+  DiagnosticProcessBoot,
+  diagnosticServiceManagers,
+  type DiagnosticServiceAuthority,
+} from "../../src/attachments/test-admission/diagnostic-process-boot";
+import { InitiationPolicyBinding } from "../../src/attachments/test-admission/initiation-policy-binding";
+import { ATTACHMENT_INITIATION_POLICY } from "../../src/attachments/http/attachment-initiation-policy.port";
+import type { ControlledInitiationContext } from "../../src/attachments/initiation/controlled-initiation.port";
 import { AttachmentReadService } from "../../src/attachments/service/attachment-read-service";
 import { ReadPolicyBinding } from "../../src/attachments/test-admission/read-policy-binding";
 import { ATTACHMENT_REQUEST_POLICY } from "../../src/attachments/http/attachment-request-policy.port";
@@ -93,18 +102,60 @@ import type {
 import { syntheticMp4 } from "../../src/attachments/video/synthetic-fixtures";
 
 /** Real Nest HTTP/auth/owned SQL. VIDEO job default is mocked, not native/resource/provider/TEST evidence. */
+/** Test-only closed selector. No flags, authority, resource construction or I/O. */
+export function diagnosticAuthorityProofMode(
+  value: unknown,
+): "ORIGINAL" | "COPIED" | "FOREIGN_MANAGER" | undefined {
+  if (value === undefined) return undefined;
+  const fail = (): never => {
+    throw Error("DIAGNOSTIC_AUTHORITY_PROOF_OPTION");
+  };
+  if (
+    !value ||
+    typeof value !== "object" ||
+    types.isProxy(value) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+  )
+    return fail();
+  const keys = Reflect.ownKeys(value);
+  if (keys.some((k) => k !== "mode")) return fail();
+  if (keys.length === 0) return "ORIGINAL";
+  const mode = Object.getOwnPropertyDescriptor(value, "mode");
+  if (
+    !mode?.enumerable ||
+    !("value" in mode) ||
+    !["ORIGINAL", "COPIED", "FOREIGN_MANAGER"].includes(mode.value)
+  )
+    return fail();
+  return mode.value;
+}
+/** Test-only setup retirement; retain the primary error and original cleanup debt. */
+export async function rejectAfterMediaFixtureCleanup(
+  original: unknown,
+  close: () => Promise<void>,
+): Promise<never> {
+  try {
+    await close();
+  } catch (cleanup) {
+    throw new AggregateError(
+      [original, cleanup],
+      "MEDIA_FIXTURE_SETUP_AND_CLEANUP_FAILED",
+    );
+  }
+  throw original;
+}
 export function createControlledMediaHttpSqlFixture(
   requestedFormat: "IMAGE" | "VIDEO" | "MIXED" = "IMAGE",
 ) {
   const mixed = requestedFormat === "MIXED",
     format = mixed ? "VIDEO" : requestedFormat;
   const db = new SqlHarness();
-  const capabilities = {
+  const legacyCapabilities = () => ({
     enabled: true,
     text: true,
     image: mixed || format === "IMAGE",
     video: format === "VIDEO",
-  };
+  });
   const table = (name: string) => '"' + db.schema + '".' + name;
   let language: string;
   beforeAll(async () => {
@@ -186,6 +237,9 @@ export function createControlledMediaHttpSqlFixture(
   async function fixture(
     ordinary = false,
     proofOptions: {
+      diagnosticAuthority?: {
+        mode?: "ORIGINAL" | "COPIED" | "FOREIGN_MANAGER";
+      };
       send?: Send;
       expiresInMs?: number;
       payload?: Buffer;
@@ -212,6 +266,25 @@ export function createControlledMediaHttpSqlFixture(
       }>;
     } = {},
   ) {
+    const authorityMode = diagnosticAuthorityProofMode(
+      proofOptions.diagnosticAuthority,
+    );
+    if (
+      proofOptions.diagnosticAuthority &&
+      (requestedFormat !== "IMAGE" ||
+        ordinary ||
+        proofOptions.controlledRead ||
+        proofOptions.controlledMetadata)
+    )
+      throw Error("AUTHORITY_PROOF_IMAGE_ONLY");
+    const capabilities = proofOptions.diagnosticAuthority
+      ? Object.freeze({
+          enabled: false,
+          text: false,
+          image: false,
+          video: false,
+        })
+      : legacyCapabilities();
     const payload =
         proofOptions.payload ??
         (format === "VIDEO"
@@ -250,9 +323,12 @@ export function createControlledMediaHttpSqlFixture(
         };
       },
     } as unknown as Pool;
-    const ledger = new RunLedger(pool),
-      controls = new ActivationControlRepository(pool),
+    let ledger = new RunLedger(pool),
       executor = ledger.controlledSourceUploads();
+    const controls = new ActivationControlRepository(pool);
+    let boot: DiagnosticProcessBoot | undefined,
+      authority: DiagnosticServiceAuthority | undefined,
+      restoreIdentity: (() => void) | undefined;
     const config = new ConfigService({
       app: { environment: "test", corsOrigins: ["http://localhost:5173"] },
       auth: {
@@ -373,8 +449,24 @@ export function createControlledMediaHttpSqlFixture(
     let finalizeService: AttachmentFinalizeService;
     let accounting: RequestAccounting | undefined,
       binder: SourceUploadPolicyBinding | undefined,
-      finalizeBinder: FinalizePolicyBinding | undefined;
+      finalizeBinder: FinalizePolicyBinding | undefined,
+      initiationBinder: InitiationPolicyBinding | undefined,
+      initiationRepository: AttachmentInitiationRepository | undefined;
+    const initiationReads = new AttachmentReadService(pool, storage);
     const adapter = {
+      initiate: (
+        refresh: () => Promise<string | null>,
+        input: unknown,
+        context?: ControlledInitiationContext,
+      ) => {
+        if (!initiationRepository || !context) throw Error("proof not ready");
+        return initiationReads.initiate(
+          refresh,
+          initiationRepository,
+          input,
+          context,
+        );
+      },
       metadata: (...args: Parameters<AttachmentReadService["metadata"]>) => {
         if (ordinary) return ordinaryRuntime.metadata(...args);
         if (!readService) throw Error("proof not ready");
@@ -403,6 +495,21 @@ export function createControlledMediaHttpSqlFixture(
     const module = await Test.createTestingModule({
       controllers: [AttachmentController],
       providers: [
+        ...(proofOptions.diagnosticAuthority
+          ? [
+              {
+                provide: ATTACHMENT_INITIATION_POLICY,
+                useValue: {
+                  bind: (
+                    ...args: Parameters<InitiationPolicyBinding["bind"]>
+                  ) => {
+                    if (!initiationBinder) throw Error("proof not ready");
+                    return initiationBinder.bind(...args);
+                  },
+                },
+              },
+            ]
+          : []),
         { provide: ConfigService, useValue: config },
         { provide: IDENTITY_REPOSITORY, useValue: identity },
         SessionService,
@@ -464,6 +571,26 @@ export function createControlledMediaHttpSqlFixture(
     });
     await app.init();
     const close = async () => {
+      if (proofOptions.diagnosticAuthority) {
+        boot?.stop();
+        await app.close();
+        if (processor instanceof ImageProcessor) await processor.shutdown();
+        if (
+          (await service.retryControlledRetirements()).remaining !== 0 ||
+          (finalizeService &&
+            (await finalizeService.retryControlledRetirements()).remaining !==
+              0)
+        )
+          throw Error("AUTHORITY_PROOF_ORIGINAL_DEBT");
+        storage.close();
+        if (
+          !temporaryRoot.startsWith(path.join(tmpdir(), "phase30-source-http-"))
+        )
+          throw Error("unsafe owned temp");
+        await rm(temporaryRoot, { recursive: true, force: true });
+        restoreIdentity?.();
+        return;
+      }
       try {
         await app.close();
         if (processor instanceof ImageProcessor) await processor.shutdown();
@@ -563,10 +690,12 @@ export function createControlledMediaHttpSqlFixture(
                 : "image/png",
           bytes: bytes.length,
         };
-        const draft = await new AttachmentInitiationRepository(
-          pool,
-          capabilities,
-        ).initiate(user.id, body);
+        const draft = proofOptions.diagnosticAuthority
+          ? { id: root.inventory.attachments[index].id }
+          : await new AttachmentInitiationRepository(
+              pool,
+              capabilities,
+            ).initiate(user.id, body);
         if (!("id" in draft)) throw Error("unexpected bound fixture");
         raw = JSON.stringify(root)
           .split(root.inventory.attachments[index].id)
@@ -799,9 +928,86 @@ export function createControlledMediaHttpSqlFixture(
       const options = createPinnedPlanOptions(root);
       options.nowMs = now;
       options.receipt.observedAt = new Date(now).toISOString();
-      const declarations = validatePinnedDeclarations(options)!,
+      let declarations = validatePinnedDeclarations(options)!,
         lowered = lowerPinnedRequestPlan(declarations),
         p = lowered.prepared;
+      let active: import("../../src/attachments/test-admission/run-ledger").ControlledActiveRun;
+      if (proofOptions.diagnosticAuthority) {
+        const keys = [
+            "NODE_ENV",
+            "RENDER_SERVICE_ID",
+            "RENDER_GIT_BRANCH",
+            "RENDER_GIT_COMMIT",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "ATTACHMENTS_ENABLED",
+            "ATTACHMENTS_IMAGE_ENABLED",
+            "ATTACHMENTS_VIDEO_ENABLED",
+            "ATTACHMENTS_TEXT_ENABLED",
+          ],
+          saved = Object.fromEntries(keys.map((k) => [k, process.env[k]])),
+          platform = Object.getOwnPropertyDescriptor(process, "platform")!,
+          arch = Object.getOwnPropertyDescriptor(process, "arch")!,
+          argv = Object.getOwnPropertyDescriptor(process, "execArgv")!;
+        restoreIdentity = () => {
+          Object.defineProperty(process, "platform", platform);
+          Object.defineProperty(process, "arch", arch);
+          Object.defineProperty(process, "execArgv", argv);
+          for (const k of keys) {
+            if (saved[k] === undefined) delete process.env[k];
+            else process.env[k] = saved[k];
+          }
+        };
+        for (const k of keys) {
+          const v = (options.env as Record<string, string | undefined>)[k];
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "linux",
+        });
+        Object.defineProperty(process, "arch", { ...arch, value: "x64" });
+        Object.defineProperty(process, "execArgv", { ...argv, value: [] });
+        boot = new DiagnosticProcessBoot({
+          pool,
+          manifest: options.manifest,
+          activation: options.activation,
+          config: options.config,
+        });
+        await boot.start();
+        const tuple = boot.identity()!;
+        await controls.arm(tuple);
+        await controls.storeReceipt(tuple, {
+          service: tuple.service,
+          branch: tuple.branch,
+          sha: tuple.sourceSha,
+          manifestSha256: tuple.manifestSha256,
+          deploymentId: tuple.deploymentId,
+          bootId: tuple.bootId,
+          observedAt: (
+            (await db.pool.query("SELECT clock_timestamp() t")).rows[0]
+              .t as Date
+          ).toISOString(),
+          liveObserved: true,
+          originalDisabledCommandObserved: true,
+          allFourFlagsFalseObserved: true,
+        });
+        const ticket = await boot.activate();
+        if (!ticket) throw Error("NO_ORIGINAL_BOOT_ACTIVATION");
+        const composition = boot.claimComposition(ticket);
+        authority = boot.claimServiceAuthority(composition, {
+          imageProcessor: processor as ImageProcessor,
+        });
+        ledger = composition.ledger;
+        declarations = composition.declarations;
+        lowered = composition.lowered;
+        p = lowered.prepared;
+        active = composition.active;
+        executor = diagnosticServiceManagers(authority).source;
+      }
       const replays = replayOwners.length
         ? ledger.controlledCompletedUploadReplays(declarations, lowered)
         : undefined;
@@ -851,44 +1057,73 @@ export function createControlledMediaHttpSqlFixture(
                     finalizations as ControlledImageFinalizations,
                 }),
           controlledStatuses: statuses,
+          ...(authority ? { diagnosticAuthority: authority } : {}),
           ...(proofOptions.moderation
             ? { moderation: proofOptions.moderation }
             : {}),
         },
       );
-      await ledger.prepare(p);
-      const tuple: ControlTuple = {
-        runId: p.runId,
-        activationId: p.activationId,
-        sourceSha: p.sourceSha,
-        manifestSha256: p.manifestSha256,
-        service: "srv-dahnerh594qs73fp3420",
-        branch: "dev",
-        deploymentId: declarations.deploymentId,
-        bootId: randomUUID(),
-        notBefore: p.notBefore,
-        expiresAt: p.expiresAt,
-      };
-      await controls.arm(tuple);
-      await controls.storeReceipt(tuple, {
-        service: tuple.service,
-        branch: tuple.branch,
-        sha: tuple.sourceSha,
-        manifestSha256: tuple.manifestSha256,
-        deploymentId: tuple.deploymentId,
-        bootId: tuple.bootId,
-        observedAt: (
-          (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
-        ).toISOString(),
-        liveObserved: true,
-        originalDisabledCommandObserved: true,
-        allFourFlagsFalseObserved: true,
-      });
-      accounting = new RequestAccounting(
-        ledger,
-        await ledger.activateControlled(tuple),
-        lowered.coarse,
-      );
+      if (!proofOptions.diagnosticAuthority) {
+        await ledger.prepare(p);
+        const tuple: ControlTuple = {
+          runId: p.runId,
+          activationId: p.activationId,
+          sourceSha: p.sourceSha,
+          manifestSha256: p.manifestSha256,
+          service: "srv-dahnerh594qs73fp3420",
+          branch: "dev",
+          deploymentId: declarations.deploymentId,
+          bootId: randomUUID(),
+          notBefore: p.notBefore,
+          expiresAt: p.expiresAt,
+        };
+        await controls.arm(tuple);
+        await controls.storeReceipt(tuple, {
+          service: tuple.service,
+          branch: tuple.branch,
+          sha: tuple.sourceSha,
+          manifestSha256: tuple.manifestSha256,
+          deploymentId: tuple.deploymentId,
+          bootId: tuple.bootId,
+          observedAt: (
+            (await db.pool.query("SELECT clock_timestamp() t")).rows[0]
+              .t as Date
+          ).toISOString(),
+          liveObserved: true,
+          originalDisabledCommandObserved: true,
+          allFourFlagsFalseObserved: true,
+        });
+        active = await ledger.activateControlled(tuple);
+      }
+      if (authority) {
+        service = new AttachmentUploadService(pool, storage, capabilities, {
+          temporaryRoot,
+          controlled:
+            authorityMode === "FOREIGN_MANAGER"
+              ? new RunLedger(pool).controlledSourceUploads()
+              : executor,
+          controlledReplays: replays,
+          diagnosticAuthority:
+            authorityMode === "COPIED"
+              ? ({ ...authority } as DiagnosticServiceAuthority)
+              : authority,
+        });
+        initiationRepository = new AttachmentInitiationRepository(
+          pool,
+          capabilities,
+          undefined,
+          ledger,
+          authority,
+        );
+      }
+      accounting = new RequestAccounting(ledger, active!, lowered.coarse);
+      if (authority)
+        initiationBinder = new InitiationPolicyBinding(
+          declarations,
+          lowered,
+          accounting,
+          ledger,
+        );
       if (proofOptions.controlledRead || proofOptions.controlledMetadata) {
         readManager = ledger.controlledAttachmentReads(declarations, lowered);
         readService = new AttachmentReadService(
@@ -970,6 +1205,15 @@ export function createControlledMediaHttpSqlFixture(
       return {
         app,
         close,
+        boot,
+        authority,
+        capabilities,
+        config,
+        initiate: () =>
+          request(app.getHttpServer())
+            .post("/api/v1/attachments")
+            .set("Authorization", "Bearer " + credentials.accessToken)
+            .send(primary.body),
         video,
         format,
         readManager,
@@ -1030,8 +1274,7 @@ export function createControlledMediaHttpSqlFixture(
         state,
       };
     } catch (error) {
-      await close();
-      throw error;
+      return rejectAfterMediaFixtureCleanup(error, close);
     }
   }
 

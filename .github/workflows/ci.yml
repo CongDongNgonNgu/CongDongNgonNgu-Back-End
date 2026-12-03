@@ -236,6 +236,10 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Actual clean-Node diagnostic COLD import
+        timeout-minutes: 2
+        run: node --test scripts/phase30-diagnostic-cold-proof.node-spec.cjs
+
       - name: Stage already-reviewed pinned application for PM2 rehearsal
         timeout-minutes: 5
         shell: bash
