@@ -1131,13 +1131,19 @@ it.each(['actorId','sessionId','fingerprint'])('same-policy initiation with wron
  }finally{await processor.shutdown();}
 });
 it('inspects only the exact original live claimed processor composition before resource IO',async()=>{
- const b=create();await b.start();
- expect(()=>b.inspectProcessorResources({})).toThrow();inspect.mockResolvedValue(ready(b));
- const ticket=await b.activate(),composition=b.claimComposition(ticket);
- // Existing fixture mocks SQL activation; isolate that ledger brand check only.
- jest.spyOn(RunLedger.prototype,'requireControlled').mockReturnValue(composition.active);
+ const cold=create();expect(()=>cold.inspectProcessorResources({})).toThrow();
+ const {b,composition}=await realComposition();
+ let ownCalls=0;Object.defineProperty(composition.ledger,'requireControlled',{get(){ownCalls++;throw Error('OWN_METHOD_GETTER');}});
  expect(b.inspectProcessorResources(composition)).toMatchObject({sourceSha:b.identity().sourceSha,signal:composition.signal});
- expect(()=>b.inspectProcessorResources({...composition})).toThrow();
+ expect(ownCalls).toBe(0);expect(()=>b.inspectProcessorResources({...composition})).toThrow();
  const foreign=create();expect(()=>foreign.inspectProcessorResources(composition)).toThrow();
  b.stop();expect(()=>b.inspectProcessorResources(composition)).toThrow();
+});
+it('ignores a late prototype getter/replacement and still requires original ledger ownership',async()=>{
+ const b=create();await b.start();inspect.mockResolvedValue(ready(b));
+ const composition=b.claimComposition(await b.activate()); // SQL activation deliberately mocked: no genuine ledger brand.
+ const descriptor=Object.getOwnPropertyDescriptor(RunLedger.prototype,'requireControlled')!;let callbacks=0;
+ Object.defineProperty(RunLedger.prototype,'requireControlled',{configurable:true,get(){callbacks++;return ()=>composition.active;}});
+ try{expect(()=>b.inspectProcessorResources(composition)).toThrow('TEST_ADMISSION_LEDGER');expect(callbacks).toBe(0);}
+ finally{Object.defineProperty(RunLedger.prototype,'requireControlled',descriptor);}
 });
