@@ -68,7 +68,7 @@ export class AttachmentRuntime implements AttachmentHttpApplication,OnModuleInit
   const promise=work();this.active.add(promise);try{return await promise;}finally{this.active.delete(promise);const now=Date.now();if(!this.stopped&&now-this.lastKick>=L.cleanupIntervalMs){this.lastKick=now;this.cleanup!.kick();void this.putRecovery?.run().catch(()=>this.logger.warn('ATTACHMENT_RECOVERY_UNAVAILABLE'));}}
  }
  initiate(refresh:()=>Promise<string|null>,input:unknown,context?:ControlledInitiationContext){if(arguments.length>=3)throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.initiate(refresh,this.initiation!,input));}
- metadata(...args:Parameters<AttachmentReadService['metadata']>){return this.run(()=>this.reads!.metadata(...args));}
+ metadata(...args:Parameters<AttachmentReadService['metadata']>){if(args.length>=4)throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.metadata(...args));}
  patchMetadata(...args:Parameters<AttachmentReadService['patchMetadata']>){return this.run(()=>this.reads!.patchMetadata(...args));}
  delete(...args:Parameters<AttachmentReadService['delete']>){return this.run(()=>this.reads!.delete(...args));}
  read(...args:Parameters<AttachmentReadService['read']>){if(args[3]&&Object.prototype.hasOwnProperty.call(args[3],'controlled'))throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.read(args[0],args[1],args[2],{...args[3],signal:args[3]?.signal?AbortSignal.any([args[3].signal,this.abort.signal]):this.abort.signal}));}
