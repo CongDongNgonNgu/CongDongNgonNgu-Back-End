@@ -124,3 +124,20 @@ describe('original R2 operation lifetime',()=>{
  });
 
 });
+
+it('enrolls original call entry before a synchronous transport can seal it',async()=>{
+ const sent=deferred<unknown>();let owner!:ReturnType<typeof observe>, atSeal: string | undefined;
+ const storage=new R2AttachmentStorage(config,{send:()=>{
+   owner.sealAndAbort();
+   atSeal=owner.snapshot().state;
+   return sent.promise;
+ },destroy(){}});
+ owner=observe(storage);
+ const task=storage.head(locator).catch(()=>undefined);
+ await task;
+ expect(atSeal).toBe('SEALED_PENDING');
+ expect(owner.snapshot().state).toBe('SEALED_PENDING');
+ sent.resolve({});
+ await owner.observeOriginalSettlement();
+ expect(owner.snapshot().state).toBe('KNOWN_OPERATION_TASKS_SETTLED');
+});

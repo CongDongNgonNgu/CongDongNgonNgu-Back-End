@@ -68,3 +68,5 @@ any provider dispatch (RED 4.370 s, focused GREEN 4.421 s). Final 154 tests in
 seven storage/read/PUT-supervision/TEXT/IMAGE/VIDEO lifecycle suites PASS
 7.545 s with detectOpenHandles; TypeScript and Nest build PASS.
 No SQL/provider/network checks were executed.
+
+Root review reproduced a synchronous reentrant seal before the original returned promise was registered: RED1failed14passed15tests5.624s observed an early KNOWN_OPERATION_TASKS_SETTLED receipt while send remained pending. Original call entry is now registered before invoking work, held through the same actual task settlement, and included in the sealed join condition. No receipt can be issued in the synchronous registration gap. Focused observer/storage/read-transfer75tests3suites/detectOpenHandles PASS6.7s and typecheck. This receipt still excludes hidden transport sockets and whole-runtime quiet.

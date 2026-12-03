@@ -74,6 +74,7 @@ export interface R2OperationLifetimeObserver {
 /** Private known-operation accounting. It makes no HTTP-agent or remote-absence assertion. */
 class OriginalR2Operations {
   sealed=false;
+  private entered=0;
   unknown=false;
   readonly tasks=new Set<Promise<unknown>>();
   readonly bodies=new Set<Readable>();
@@ -83,11 +84,13 @@ class OriginalR2Operations {
   private readonly settled=new Promise<R2OperationLifetimeReceipt>(resolve=>{this.resolve=resolve;});
   readonly observer:R2OperationLifetimeObserver=Object.freeze({
     sealAndAbort:()=>{this.sealed=true;for(const controller of this.controllers)controller.abort();for(const body of this.bodies)this.destroy(body);this.check();},
-    snapshot:()=>Object.freeze({state:this.unknown?'UNKNOWN':!this.sealed?'OPEN':this.receipt?'KNOWN_OPERATION_TASKS_SETTLED':'SEALED_PENDING',pendingTasks:this.tasks.size,pendingBodies:this.bodies.size}),
+    snapshot:()=>Object.freeze({state:this.unknown?'UNKNOWN':!this.sealed?'OPEN':this.receipt?'KNOWN_OPERATION_TASKS_SETTLED':'SEALED_PENDING',pendingTasks:this.tasks.size+this.entered,pendingBodies:this.bodies.size}),
     observeOriginalSettlement:()=>this.settled,
     inspectReceipt:(receipt:R2OperationLifetimeReceipt)=>{if(this.unknown||!this.sealed||!this.receipt||receipt!==this.receipt)throw Error('ATTACHMENT_R2_ORIGINAL_RECEIPT');return 'KNOWN_OPERATION_TASKS_SETTLED' as const;},
   });
-  private check(){if(this.sealed&&!this.unknown&&!this.tasks.size&&!this.bodies.size&&!this.receipt){this.receipt=Object.freeze({}) as R2OperationLifetimeReceipt;this.resolve(this.receipt);}}
+  private check(){if(this.sealed&&!this.unknown&&!this.entered&&!this.tasks.size&&!this.bodies.size&&!this.receipt){this.receipt=Object.freeze({}) as R2OperationLifetimeReceipt;this.resolve(this.receipt);}}
+  enter(){this.entered++;}
+  leave(){this.entered--;this.check();}
   track<T>(task:Promise<T>):Promise<T>{this.tasks.add(task);void task.then(()=>{this.tasks.delete(task);this.check();},()=>{this.tasks.delete(task);this.check();});return task;}
   private destroy(body:Readable){try{body.destroy();}catch{this.unknown=true;}}
   body(body:unknown):boolean {
@@ -138,8 +141,11 @@ export class R2AttachmentStorage implements AttachmentStorage {
   private originalOperation<T>(work:()=>Promise<T>):Promise<T>{
     this.#operationEntered=true;
     if(this.#operationObserver?.sealed)return Promise.reject(new AttachmentStorageError('UNAVAILABLE'));
+    const original=this.#operationObserver;
+    original?.enter();
     let task:Promise<T>;try{task=work();}catch(error){task=Promise.reject(error);}
-    return this.#operationObserver?.track(task)??task;
+    if(original){original.track(task);void task.then(()=>original.leave(),()=>original.leave());}
+    return task;
   }
 
   private readonly bucket = 'congdongngonngu';
