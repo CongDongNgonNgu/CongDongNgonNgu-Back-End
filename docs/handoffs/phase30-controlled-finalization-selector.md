@@ -43,3 +43,5 @@ Final local verification: 144 tests in seven focused suites passed, typecheck an
 Nest build passed, and diff checks passed. The mixed SQL spec contains four cases;
 the integrating coordinator must register its exact path in the SQL runner
 allowlist. No SQL test or database configuration was accessed locally.
+
+Initial actual mixed CI47017697123/job143951243408 failed only the final counter assertion in three rotated STATUS cases: expected4, actual3. ActualSQL aggregate3failed509passed512tests/1failed37passed38suites483.895s; the pending-video fence case and all earlier producer/status/exhaustion assertions passed. The proof confused the conservative sum of maximum processing charges for four coarse preparation slots (4) with selected durable operation burns (three producers=3, STATUS=0). The correction checks static coarse maximum4, captures actual3 before STATUS, and requires STATUS plus exhausted retry to leave it unchanged. No runtime charge/refund/limit or product code changed. Actual final-head SQL rerun remains required.

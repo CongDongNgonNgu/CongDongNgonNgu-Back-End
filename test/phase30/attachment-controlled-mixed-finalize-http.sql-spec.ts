@@ -112,6 +112,17 @@ describe("same-run TEXT/IMAGE/VIDEO controlled producer selection", () => {
         expect(
           f.send.mock.calls.filter(([c]) => c instanceof HeadObjectCommand),
         ).toHaveLength(11);
+        const coarseMaximum = new Map<string, number>();
+        for (const edge of f.prepared.bindings!.edges) {
+          const op = f.prepared.bindings!.operations.find(o => o.key === edge.operationKey)!;
+          coarseMaximum.set(edge.attemptKey, Math.max(coarseMaximum.get(edge.attemptKey) ?? 0, op.processingAttempts));
+        }
+        expect([...coarseMaximum.values()].reduce((sum, n) => sum + n, 0)).toBe(4);
+        // Four is the conservative preparation bound; the selected STATUS burns zero.
+        const processingBeforeStatus = (await db.pool.query(
+          `SELECT counters FROM ${table("runs")} WHERE run_id=$1`, [f.runId],
+        )).rows[0].counters.processingAttempts;
+        expect(processingBeforeStatus).toBe(3);
         const family = f.families.find((x) => x.format === statusFormat)!,
           calls = f.send.mock.calls.length;
         const before = (
@@ -144,7 +155,7 @@ describe("same-run TEXT/IMAGE/VIDEO controlled producer selection", () => {
               [f.runId],
             )
           ).rows[0].counters.processingAttempts,
-        ).toBe(4);
+        ).toBe(processingBeforeStatus);
         await drain(f);
       } finally {
         await f.close();
