@@ -58,7 +58,7 @@ import type {
   ProcessingObservationScope,
   ProcessingQuiescence,
 } from "../storage/processing-quiescence-proof";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 declare const brand: unique symbol;
 export interface ControlledTextFinalizationContext {
   readonly [brand]: true;
@@ -361,14 +361,31 @@ class ControlledFinalizationContinuation<
     });
     return ctx;
   }
+  /** Local unused original-context correlation only, not an invocation grant. */
+  inspectDiagnosticContext(context: unknown, active: ControlledActiveRun) {
+    const f = this.contexts.get(context as C);
+    if (!f || f.active !== active || f.signal.aborted) return fail();
+    return Object.freeze({
+      attachmentId: f.handle.attachmentId,
+      policyKey: f.handle.policyKey,
+      policyAttemptKey: f.handle.policyAttemptKey,
+      mode: "PRODUCER" as const,
+      actorId: f.actorId,
+      sessionId: f.sessionId,
+      initiationFingerprint: f.fingerprint,
+      format: f.media?.format ?? ("TEXT" as const),
+    });
+  }
   async run<T>(
     context: C,
     identity: { actorId: string; attachmentId: string },
     refresh: () => Promise<void>,
     work: (a: A) => Promise<T>,
+    restrictiveSignal?: AbortSignal,
   ): Promise<T> {
-    const f = this.contexts.get(context);
+    const original = this.contexts.get(context);
     this.contexts.delete(context);
+    const f=original && (restrictiveSignal?{...original,signal:AbortSignal.any([original.signal,restrictiveSignal])}:original);
     f?.detach();
     if (!f) return fail();
     try {

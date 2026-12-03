@@ -1,3 +1,20 @@
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
+import {
+  ImageProcessor,
+  isOriginalImageProcessor,
+} from "../processing/image-processor";
+import {
+  isControlledVideoProcessor,
+  type ControlledVideoProcessor,
+} from "../video-processing/controlled-video-processor";
+import { ControlledSourceUploads } from "./controlled-source-upload";
+import { ControlledCompletedUploadReplays } from "./controlled-completed-upload-replay";
+import { ControlledFinalizeStatuses } from "./controlled-finalize-status";
+import {
+  ControlledTextFinalizations,
+  ControlledImageFinalizations,
+  ControlledVideoFinalizations,
+} from "./controlled-text-finalize";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import type { Pool } from "pg";
@@ -22,6 +39,17 @@ import {
   type ControlSnapshot,
 } from "./activation-control";
 import { RunLedger, type ControlledActiveRun } from "./run-ledger";
+// Captured original private-map inspection, never mutable instance callbacks.
+const inspectSource =
+  ControlledSourceUploads.prototype.inspectDiagnosticContext;
+const inspectReplay =
+  ControlledCompletedUploadReplays.prototype.inspectDiagnosticContext;
+const inspectStatus =
+  ControlledFinalizeStatuses.prototype.inspectDiagnosticContext;
+const inspectProducer =
+  ControlledTextFinalizations.prototype.inspectDiagnosticContext;
+const inspectInitiation =
+  RunLedger.prototype.inspectDiagnosticInitiationContext;
 export type DiagnosticBootState =
   | "COLD"
   | "WAITING_RECEIPT"
@@ -52,6 +80,29 @@ export interface DiagnosticComposition {
   readonly lowered: LoweredRequestPlan;
   readonly signal: AbortSignal;
 }
+declare const authorityBrand: unique symbol;
+export interface DiagnosticServiceAuthority {
+  readonly [authorityBrand]: true;
+}
+export interface DiagnosticServiceProcessors {
+  readonly imageProcessor?: ImageProcessor;
+  readonly videoProcessor?: ControlledVideoProcessor;
+}
+export interface DiagnosticServiceManagers {
+  readonly source: ControlledSourceUploads;
+  readonly replays?: ControlledCompletedUploadReplays;
+  readonly text?: ControlledTextFinalizations;
+  readonly image?: ControlledImageFinalizations;
+  readonly video?: ControlledVideoFinalizations;
+  readonly statuses?: ControlledFinalizeStatuses;
+}
+interface AuthorityFacts {
+  readonly owner: Facts;
+  readonly composition: DiagnosticComposition;
+  readonly processors: DiagnosticServiceProcessors;
+  readonly managers: Readonly<DiagnosticServiceManagers>;
+  readonly admitted: WeakSet<object>;
+}
 interface Facts {
   state: DiagnosticBootState;
   stopped: boolean;
@@ -73,6 +124,304 @@ interface Facts {
   composition?: DiagnosticComposition;
 }
 const originals = new WeakMap<object, Facts>();
+const claimedCompositions = new WeakMap<object, Facts>();
+const authorities = new WeakMap<object, AuthorityFacts>();
+const compositionAuthorities = new WeakMap<
+  object,
+  DiagnosticServiceAuthority
+>();
+declare const invocationBrand: unique symbol;
+export interface DiagnosticServiceInvocation {
+  readonly [invocationBrand]: true;
+}
+type Route = "INITIATE" | "UPLOAD" | "FINALIZE" | "STATUS";
+interface InvocationFacts {
+  readonly authority: AuthorityFacts;
+  readonly manager: object;
+  readonly context: object;
+  readonly route: Route;
+  readonly format: "TEXT" | "IMAGE" | "VIDEO";
+  open: boolean;
+}
+const invocations = new WeakMap<object, InvocationFacts>();
+const serviceFail = (): never => {
+  throw new AttachmentInitiationUnavailable();
+};
+function requireAuthority(
+  authority: DiagnosticServiceAuthority,
+): AuthorityFacts {
+  const a = authorities.get(authority);
+  if (!a) return serviceFail();
+  try {
+    revalidate(a.owner);
+    if (
+      !a.owner.exported ||
+      a.owner.composition !== a.composition ||
+      a.owner.state !== "ACTIVE"
+    )
+      return serviceFail();
+  } catch {
+    stop(a.owner);
+    return serviceFail();
+  }
+  return a;
+}
+interface Description {
+  readonly attachmentId: string;
+  readonly policyKey: string;
+  readonly policyAttemptKey: string;
+  readonly mode: string;
+  readonly actorId: string;
+  readonly sessionId: string;
+  readonly initiationFingerprint?: string;
+  readonly format?: string;
+}
+function begin(
+  a: AuthorityFacts,
+  manager: object,
+  context: unknown,
+  route: Route,
+  description: Description,
+): DiagnosticServiceInvocation {
+  if (!context || typeof context !== "object" || a.admitted.has(context))
+    return serviceFail();
+  const c = a.composition,
+    operation = c.declarations.operations.find(
+      (o) => o.key === description.policyKey,
+    ),
+    policy = c.lowered.policies.find(
+      (p) => p.policyKey === description.policyKey,
+    ),
+    instance = policy?.instances.find(
+      (i) => i.policyAttemptKey === description.policyAttemptKey,
+    ),
+    attachment = c.declarations.inventory.attachments.find(
+      (x) => x.id === description.attachmentId,
+    );
+  const kind =
+    route === "INITIATE"
+      ? "INITIATE"
+      : route === "UPLOAD"
+        ? "UPLOAD"
+        : "FINALIZE";
+  if (
+    !operation ||
+    operation.kind !== kind ||
+    operation.attachmentId !== description.attachmentId ||
+    !instance ||
+    !attachment
+  )
+    return serviceFail();
+  if (operation.principal.kind !== "ACTOR" ||
+      description.actorId !== operation.principal.actorId ||
+      description.sessionId !== operation.principal.sessionId ||
+      (route !== "STATUS" && description.initiationFingerprint !== attachment.initiation.fingerprint))
+    return serviceFail();
+  const expected =
+    route === "INITIATE"
+      ? instance.initiationMode
+      : route === "UPLOAD"
+        ? (instance.sourceUploadMode ?? "CREATE_SOURCE")
+        : (instance.finalizationMode ?? "PRODUCER");
+  if (
+    description.mode !== expected ||
+    (route === "STATUS") !== (expected === "STATUS_ONLY") ||
+    (description.format !== undefined &&
+      description.format !== attachment.initiation.format)
+  )
+    return serviceFail();
+  requireAuthorityForContinuation(a);
+  const invocation = Object.freeze({}) as DiagnosticServiceInvocation;
+  a.admitted.add(context);
+  invocations.set(invocation, {
+    authority: a,
+    manager,
+    context,
+    route,
+    format: attachment.initiation.format,
+    open: true,
+  });
+  return invocation;
+}
+function requireAuthorityForContinuation(a: AuthorityFacts): void {
+  try {
+    revalidate(a.owner);
+    if (
+      a.owner.state !== "ACTIVE" ||
+      !a.owner.exported ||
+      a.owner.composition !== a.composition
+    )
+      return serviceFail();
+  } catch {
+    stop(a.owner);
+    return serviceFail();
+  }
+}
+/** Initial entry only; the original manager remains the sole context consumer. */
+export function beginDiagnosticInitiation(
+  authority: DiagnosticServiceAuthority,
+  ledger: RunLedger,
+  context: unknown,
+): DiagnosticServiceInvocation {
+  const a = requireAuthority(authority);
+  if (ledger !== a.composition.ledger) return serviceFail();
+  return begin(
+    a,
+    ledger,
+    context,
+    "INITIATE",
+    inspectInitiation.call(ledger, context, a.composition.active),
+  );
+}
+export function beginDiagnosticSourceUpload(
+  authority: DiagnosticServiceAuthority,
+  manager: ControlledSourceUploads,
+  context: unknown,
+): DiagnosticServiceInvocation {
+  const a = requireAuthority(authority);
+  if (manager !== a.managers.source) return serviceFail();
+  return begin(a, manager, context, "UPLOAD", inspectSource.call(manager, context, a.composition.active));
+}
+export function beginDiagnosticCompletedReplay(
+  authority: DiagnosticServiceAuthority,
+  manager: ControlledCompletedUploadReplays,
+  context: unknown,
+): DiagnosticServiceInvocation {
+  const a = requireAuthority(authority);
+  if (manager !== a.managers.replays) return serviceFail();
+  return begin(
+    a,
+    manager,
+    context,
+    "UPLOAD",
+    inspectReplay.call(manager, context, a.composition.active),
+  );
+}
+export function beginDiagnosticFinalization(
+  authority: DiagnosticServiceAuthority,
+  manager:
+    | ControlledTextFinalizations
+    | ControlledImageFinalizations
+    | ControlledVideoFinalizations,
+  context: unknown,
+): DiagnosticServiceInvocation {
+  const a = requireAuthority(authority);
+  if (
+    !manager ||
+    ![a.managers.text, a.managers.image, a.managers.video].includes(manager)
+  )
+    return serviceFail();
+  return begin(
+    a,
+    manager,
+    context,
+    "FINALIZE",
+    inspectProducer.call(
+      manager as ControlledTextFinalizations,
+      context,
+      a.composition.active,
+    ),
+  );
+}
+export function beginDiagnosticStatus(
+  authority: DiagnosticServiceAuthority,
+  manager: ControlledFinalizeStatuses,
+  context: unknown,
+): DiagnosticServiceInvocation {
+  const a = requireAuthority(authority);
+  if (manager !== a.managers.statuses) return serviceFail();
+  return begin(
+    a,
+    manager,
+    context,
+    "STATUS",
+    inspectStatus.call(manager, context, a.composition.active),
+  );
+}
+function forward(
+  invocation: DiagnosticServiceInvocation,
+  route: Route,
+): InvocationFacts {
+  const f = invocations.get(invocation);
+  if (!f || !f.open || f.route !== route) return serviceFail();
+  requireAuthorityForContinuation(f.authority);
+  return f;
+}
+// Continuation checks do not repeat the already consumed unused-context predicate.
+export function assertDiagnosticInitiationForward(
+  i: DiagnosticServiceInvocation,
+): void {
+  forward(i, "INITIATE");
+}
+export function assertDiagnosticUploadForward(
+  i: DiagnosticServiceInvocation,
+): void {
+  forward(i, "UPLOAD");
+}
+export function assertDiagnosticFinalizationForward(
+  i: DiagnosticServiceInvocation,
+): void {
+  forward(i, "FINALIZE");
+}
+export function assertDiagnosticStatusForward(
+  i: DiagnosticServiceInvocation,
+): void {
+  forward(i, "STATUS");
+}
+function format(
+  i: DiagnosticServiceInvocation,
+  route: Route,
+  value: string,
+): void {
+  if (forward(i, route).format !== value) return serviceFail();
+}
+export function assertDiagnosticInitiationFormat(
+  i: DiagnosticServiceInvocation,
+  value: string,
+): void {
+  format(i, "INITIATE", value);
+}
+export function assertDiagnosticUploadFormat(
+  i: DiagnosticServiceInvocation,
+  value: string,
+): void {
+  format(i, "UPLOAD", value);
+}
+export function assertDiagnosticFinalizationFormat(
+  i: DiagnosticServiceInvocation,
+  value: string,
+): void {
+  format(i, "FINALIZE", value);
+}
+export function assertDiagnosticStatusFormat(
+  i: DiagnosticServiceInvocation,
+  value: string,
+): void {
+  format(i, "STATUS", value);
+}
+export function diagnosticInvocationSignal(
+  i: DiagnosticServiceInvocation,
+): AbortSignal {
+  const f = invocations.get(i);
+  if (!f) return serviceFail();
+  return f.authority.composition.signal;
+}
+/** Seals forward checks only. Never releases original SQL/native/provider cleanup debt. */
+export function closeDiagnosticInvocation(
+  i: DiagnosticServiceInvocation,
+): void {
+  const f = invocations.get(i);
+  if (!f) return serviceFail();
+  f.open = false;
+}
+
+/** Original manager references only; this is not an execution/SQL grant. */
+export function diagnosticServiceManagers(
+  authority: DiagnosticServiceAuthority,
+): Readonly<DiagnosticServiceManagers> {
+  return requireAuthority(authority).managers;
+}
+
 const envKeys = [
   "NODE_ENV",
   "RENDER_SERVICE_ID",
@@ -449,7 +798,139 @@ export class DiagnosticProcessBoot {
       return fail();
     f.ticket = undefined;
     f.exported = true;
+    claimedCompositions.set(f.composition, f);
     return f.composition;
+  }
+  /** Source-only internal service gate, minted only after this original composition claim. */
+  claimServiceAuthority(
+    composition: DiagnosticComposition,
+    processors?: DiagnosticServiceProcessors,
+  ): DiagnosticServiceAuthority {
+    const f = facts(this);
+    revalidate(f);
+    if (
+      !f.exported ||
+      f.composition !== composition ||
+      claimedCompositions.get(composition) !== f
+    )
+      return fail();
+    const raw = processors === undefined ? {} : processors;
+    if (!plain(raw)) return fail();
+    const names = Reflect.ownKeys(raw);
+    if (
+      names.some(
+        (k) =>
+          typeof k !== "string" ||
+          !["imageProcessor", "videoProcessor"].includes(k),
+      )
+    )
+      return fail();
+    const values = closed(raw, names as string[]),
+      d = composition.declarations,
+      p = composition.lowered;
+    const producerFormats = new Set<string>();
+    for (const policy of p.policies)
+      for (const instance of policy.instances) {
+        if (instance.finalizationMode !== "PRODUCER") continue;
+        const operation = d.operations.find((o) => o.key === policy.policyKey);
+        if (operation?.kind !== "FINALIZE") continue;
+        const attachment = d.inventory.attachments.find(
+          (a) => a.id === operation.attachmentId,
+        );
+        if (!attachment) return fail();
+        producerFormats.add(attachment.initiation.format);
+      }
+    const needsImage = producerFormats.has("IMAGE"),
+      needsVideo = producerFormats.has("VIDEO");
+    if (
+      needsImage !== names.includes("imageProcessor") ||
+      needsVideo !== names.includes("videoProcessor") ||
+      (needsImage && !isOriginalImageProcessor(values.imageProcessor)) ||
+      (needsVideo && !isControlledVideoProcessor(values.videoProcessor))
+    )
+      return fail();
+    const old = compositionAuthorities.get(composition);
+    if (old) {
+      const a = authorities.get(old)!;
+      if (
+        a.processors.imageProcessor !== values.imageProcessor ||
+        a.processors.videoProcessor !== values.videoProcessor
+      )
+        return fail();
+      return old;
+    }
+    RunLedger.prototype.requireControlled.call(
+      composition.ledger,
+      composition.active,
+    );
+    const captured = Object.freeze({
+      ...values,
+    }) as DiagnosticServiceProcessors;
+    const managers: DiagnosticServiceManagers = {
+      source: RunLedger.prototype.controlledSourceUploads.call(
+        composition.ledger,
+      ),
+      ...(p.policies.some((q) =>
+        q.instances.some((i) => i.sourceUploadMode === "COMPLETED_REPLAY"),
+      )
+        ? {
+            replays: RunLedger.prototype.controlledCompletedUploadReplays.call(
+              composition.ledger,
+              d,
+              p,
+            ),
+          }
+        : {}),
+      ...(producerFormats.has("TEXT")
+        ? {
+            text: RunLedger.prototype.controlledTextFinalizations.call(
+              composition.ledger,
+            ),
+          }
+        : {}),
+      ...(needsImage
+        ? {
+            image: RunLedger.prototype.controlledImageFinalizations.call(
+              composition.ledger,
+              d,
+              p,
+              captured.imageProcessor!,
+            ),
+          }
+        : {}),
+      ...(needsVideo
+        ? {
+            video: RunLedger.prototype.controlledVideoFinalizations.call(
+              composition.ledger,
+              d,
+              p,
+              captured.videoProcessor!,
+            ),
+          }
+        : {}),
+      ...(p.policies.some((q) =>
+        q.instances.some((i) => i.finalizationMode === "STATUS_ONLY"),
+      )
+        ? {
+            statuses: RunLedger.prototype.controlledFinalizeStatuses.call(
+              composition.ledger,
+              d,
+              p,
+            ),
+          }
+        : {}),
+    };
+    revalidate(f);
+    const token = Object.freeze({}) as DiagnosticServiceAuthority;
+    authorities.set(token, {
+      owner: f,
+      composition,
+      processors: captured,
+      managers: Object.freeze(managers),
+      admitted: new WeakSet<object>(),
+    });
+    compositionAuthorities.set(composition, token);
+    return token;
   }
   /** Immediate local sealing only; no DB close, pool end, global worker or fabricated drainage. */
   stop(): void {

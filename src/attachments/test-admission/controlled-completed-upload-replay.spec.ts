@@ -827,3 +827,32 @@ it("retires a committed owner after cancellation in the dispatch microtask gap w
   db.setLease();
   expect(await f.manager.retryRetirements()).toEqual({ remaining: 0 });
 });
+it("diagnostic replay inspection retains ORIGINAL active identity independently of its detached SQL tuple", async () => {
+  const f = fixture(),
+    ctx = f.manager.issue(f.h as any, f.value, new AbortController().signal),
+    inspect = (f.manager as any).inspectDiagnosticContext.bind(f.manager);
+  expect(inspect(ctx, f.active)).toEqual({
+    attachmentId: f.h.attachmentId,
+    policyKey: f.op.policyKey,
+    policyAttemptKey: f.op.policyAttemptKey,
+    mode: "COMPLETED_REPLAY",
+    actorId: f.value.actorId,
+    sessionId: f.value.sessionId,
+    initiationFingerprint: f.d.inventory.attachments.find(a => a.id === f.h.attachmentId)!.initiation.fingerprint,
+
+  });
+  expect(() => inspect(ctx, { ...f.active })).toThrow();
+  expect(() => inspect({ ...ctx }, f.active)).toThrow();
+  await expect(
+    f.manager.run(
+      ctx,
+      { ...f.request, actorId: id(999) },
+      async () => {},
+      Readable.from([]),
+      async () => 0,
+    ),
+  ).rejects.toThrow();
+  expect(f.manager.owns(ctx)).toBe(true);
+  expect(() => inspect(ctx, f.active)).toThrow();
+  expect(f.pool.connect).not.toHaveBeenCalled();
+});

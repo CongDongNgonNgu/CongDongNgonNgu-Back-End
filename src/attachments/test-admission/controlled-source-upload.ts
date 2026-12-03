@@ -1,5 +1,5 @@
 import { ensureControlledCleanupJob } from "./controlled-cleanup-job";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import {
   AttachmentObjectLedger,
   type ControlledCleanupJob,
@@ -277,6 +277,20 @@ export class ControlledSourceUploads {
       ids,
     });
     return ctx;
+  }
+  /** Local unused-context metadata only; never freshness or execution authority. */
+  inspectDiagnosticContext(context: unknown, active: ControlledActiveRun) {
+    const f = this.contexts.get(context as ControlledSourceUploadContext);
+    if (!f || f.active !== active || f.signal.aborted) return fail();
+    return Object.freeze({
+      attachmentId: f.handle.attachmentId,
+      policyKey: f.handle.policyKey,
+      policyAttemptKey: f.handle.policyAttemptKey,
+      mode: "CREATE_SOURCE" as const,
+      actorId: f.actorId,
+      sessionId: f.sessionId,
+      initiationFingerprint: f.initiationFingerprint,
+    });
   }
   /** Historical same-run correlation only. No SQL lookup, custody transfer or forward grant. */
   historicalSourceForReplay(
@@ -665,9 +679,11 @@ export class ControlledSourceUploads {
       contentLength: number;
     },
     work: (access: SourceUploadAccess) => Promise<T>,
+    restrictiveSignal?: AbortSignal,
   ): Promise<T> {
-    const f = this.contexts.get(context);
+    const original = this.contexts.get(context);
     this.contexts.delete(context);
+    const f=original && (restrictiveSignal?{...original,signal:AbortSignal.any([original.signal,restrictiveSignal])}:original);
     if (!f || f.signal.aborted) return fail();
     const expected = data(value, [
       "actorId",

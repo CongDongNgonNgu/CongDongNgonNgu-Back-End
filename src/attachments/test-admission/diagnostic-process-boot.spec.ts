@@ -516,3 +516,617 @@ it.each(["length", "valueOf", "iterator", "custom-accessor", "toString"])(
     expect(o.pool.connect).not.toHaveBeenCalled();
   },
 );
+import {
+  ImageProcessor,
+  isOriginalImageProcessor,
+} from "../processing/image-processor";
+const authorityAPI: typeof import("./diagnostic-process-boot") &
+  Record<string, any> = require("./diagnostic-process-boot");
+async function realComposition() {
+  const o = options(),
+    query = jest.fn(async () => ({ rowCount: 1, rows: [{}] }));
+  o.pool.connect.mockResolvedValue({ query, release: jest.fn() });
+  activate.mockRestore();
+  const b = create(o);
+  await b.start();
+  inspect.mockResolvedValue(ready(b));
+  const cap = await b.activate(),
+    composition = b.claimComposition(cap);
+  expect(composition.ledger.requireControlled(composition.active)).toBe(
+    composition.active,
+  );
+  return { b, composition, query, options: o };
+}
+it("mints service authority only from its exact original claimed composition and original IMAGE processor", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+      imageProcessor: processor,
+    });
+    expect(Object.isFrozen(authority)).toBe(true);
+    expect(
+      f.b.claimServiceAuthority(f.composition, { imageProcessor: processor }),
+    ).toBe(authority);
+    const managers = authorityAPI.diagnosticServiceManagers(authority);
+    expect(managers.source).toBe(
+      f.composition.ledger.controlledSourceUploads(),
+    );
+    expect(managers.image).toBe(
+      f.composition.ledger.controlledImageFinalizations(
+        f.composition.declarations,
+        f.composition.lowered,
+        processor,
+      ),
+    );
+    expect(managers.video).toBeUndefined();
+    expect(() =>
+      f.b.claimServiceAuthority(
+        { ...f.composition },
+        { imageProcessor: processor },
+      ),
+    ).toThrow();
+    expect(() =>
+      authorityAPI.diagnosticServiceManagers({ ...authority }),
+    ).toThrow();
+    expect(() =>
+      f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: new ImageProcessor(),
+      }),
+    ).toThrow();
+    expect(isOriginalImageProcessor(processor)).toBe(true);
+  } finally {
+    await processor.shutdown();
+  }
+});
+it.each(["prototype", "duck", "proxy", "accessor"])(
+  "authority rejects processor %s without callbacks or invocation",
+  async (kind) => {
+    const f = await realComposition(),
+      callback = jest.fn(() => {
+        throw Error("CALLED");
+      });
+    const original = new ImageProcessor();
+    try {
+      const value =
+        kind === "prototype"
+          ? Object.create(ImageProcessor.prototype)
+          : kind === "proxy"
+            ? new Proxy(original, { get: callback })
+            : { process: callback };
+      const processors =
+        kind === "accessor"
+          ? Object.defineProperty({}, "imageProcessor", {
+              enumerable: true,
+              get: callback,
+            })
+          : { imageProcessor: value };
+      expect(() =>
+        f.b.claimServiceAuthority(f.composition, processors),
+      ).toThrow();
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      await original.shutdown();
+    }
+  },
+);
+it("unclaimed, foreign, stopped and changed-flag composition cannot mint authority", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor(),
+    foreign = create();
+  try {
+    expect(() =>
+      foreign.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+    ).toThrow();
+    process.env.ATTACHMENTS_IMAGE_ENABLED = "true";
+    expect(() =>
+      f.b.claimServiceAuthority(f.composition, { imageProcessor: processor }),
+    ).toThrow();
+    process.env.ATTACHMENTS_IMAGE_ENABLED = "false";
+    f.b.stop();
+    expect(() =>
+      f.b.claimServiceAuthority(f.composition, { imageProcessor: processor }),
+    ).toThrow();
+  } finally {
+    await processor.shutdown();
+  }
+});
+async function sourceContext(
+  f: Awaited<ReturnType<typeof realComposition>>,
+  manager: any,
+  kind: "UPLOAD" | "STATUS" | "INITIATE" = "UPLOAD",
+  privatePatch:Record<string,string> = {},
+) {
+  const c: import("./diagnostic-process-boot").DiagnosticComposition =
+      f.composition,
+    d = c.declarations,
+    p = c.lowered,
+    raw = d.operations.find(
+      (o) =>
+        o.kind ===
+        (kind === "STATUS"
+          ? "FINALIZE"
+          : kind === "INITIATE"
+            ? "INITIATE"
+            : "UPLOAD"),
+    )! as any,
+    policy = p.policies.find((q) => q.policyKey === raw.key)!,
+    candidate = p.prepared.requests!.candidates.find(
+      (q) => q.key === policy.candidateKey,
+    )!,
+    attempt = p.prepared.requests!.attempts.find(
+      (a) => a.candidateKey === candidate.key,
+    )!;
+  (f.query as jest.Mock).mockImplementation(
+    async (sql: string, values: any[] = []) => {
+      let rows: any[] = [{ run_id: c.active.runId }];
+      if (sql.includes("AS observed_at"))
+        rows = [
+          {
+            not_before: new Date(d.envelope.notBefore),
+            expires_at: new Date(d.envelope.expiresAt),
+            observed_at: new Date(now),
+          },
+        ];
+      else if (sql.includes("SELECT c.candidate_key"))
+        rows = [
+          {
+            candidate_key: candidate.key,
+            method: candidate.method,
+            path: candidate.path,
+            auth_class: candidate.authClass,
+            ingress_bytes: candidate.ingressBytes,
+            egress_bytes: candidate.egressBytes,
+          },
+        ];
+      else if (sql.includes("SELECT attempt_key,candidate_key"))
+        rows = [{ attempt_key: attempt.key, candidate_key: candidate.key }];
+      else if (sql.includes("SELECT o.operation_key"))
+        rows = p.prepared
+          .bindings!.operations.filter((o) =>
+            (values[2] as string[]).includes(o.key),
+          )
+          .map((o) => ({
+            operation_key: o.key,
+            attachment_id: o.attachmentId,
+            policy_key: o.policyKey,
+            policy_attempt_key: o.policyAttemptKey,
+            slot_count: o.slotKeys.length,
+            state:
+              kind === "STATUS" && o.finalizationMode === "PRODUCER"
+                ? "BOUND"
+                : "AVAILABLE",
+          }));
+      else if (sql.includes("SELECT s.slot_key")) {
+        const op = p.prepared.bindings!.operations.find(
+          (o) => o.key === values[1],
+        )!;
+        rows = p.prepared.slots
+          .filter((s) => op.slotKeys.includes(s.key))
+          .map((s) => ({
+            slot_key: s.key,
+            operation_key: s.operationKey,
+            role: s.role,
+            id: s.id,
+            attachment_id: s.attachmentId,
+          }));
+      }
+      return { rowCount: rows.length, rows };
+    },
+  );
+  const request = await c.ledger.reserveRequest(c.active, candidate.key),
+    h = await c.ledger.bindMatchedPolicy(request, {
+      policyKey: raw.key,
+      instanceKeys: policy.instances.map((i) => i.instanceKey),
+    });
+  const a = d.inventory.attachments.find((a) => a.id === raw.attachmentId)!;
+  const ctx =
+    kind === "INITIATE"
+      ? f.composition.ledger.issueMatchedInitiationContext(
+          h,
+          {
+            actorId: raw.principal.actorId,
+            sessionId: raw.principal.sessionId,
+            fingerprint: a.initiation.fingerprint,
+            ...privatePatch,
+          },
+          new AbortController().signal,
+        )
+      : kind === "STATUS"
+        ? manager.issue(
+            h,
+            {
+              actorId: raw.principal.actorId,
+              sessionId: raw.principal.sessionId,
+              ...privatePatch,
+            },
+            new AbortController().signal,
+          )
+        : manager.issue(
+            h,
+            {
+              actorId: raw.principal.actorId,
+              sessionId: raw.principal.sessionId,
+              contentType: raw.contentType,
+              contentLength: raw.contentLength,
+              inputSha256: raw.inputSha256,
+              initiationFingerprint: a.initiation.fingerprint,
+              ...privatePatch,
+            },
+            new AbortController().signal,
+          );
+  return {
+    ctx,
+    h,
+    request: {
+      actorId: raw.principal.actorId,
+      attachmentId: raw.attachmentId,
+      contentType: raw.contentType,
+      contentLength: raw.contentLength,
+    },
+  };
+}
+it("entry authority binds one genuine unused source context, continuation survives original consumption only until its own finally", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx, request } = await sourceContext(f, manager);
+    const invocation = authorityAPI.beginDiagnosticSourceUpload(
+      authority,
+      manager,
+      ctx,
+    );
+    expect(() =>
+      authorityAPI.beginDiagnosticSourceUpload(authority, manager, ctx),
+    ).toThrow();
+    await manager.run(ctx, request, async () => {
+      expect(() =>
+        manager.inspectDiagnosticContext(ctx, f.composition.active),
+      ).toThrow();
+      authorityAPI.assertDiagnosticUploadForward(invocation);
+      authorityAPI.assertDiagnosticUploadFormat(invocation, "IMAGE");
+      expect(() =>
+        authorityAPI.assertDiagnosticUploadFormat(invocation, "VIDEO"),
+      ).toThrow();
+      authorityAPI.assertDiagnosticUploadForward(invocation);
+      return 1;
+    });
+    authorityAPI.closeDiagnosticInvocation(invocation);
+    expect(() =>
+      authorityAPI.assertDiagnosticUploadForward(invocation),
+    ).toThrow();
+    expect(() =>
+      authorityAPI.beginDiagnosticSourceUpload(authority, manager, ctx),
+    ).toThrow();
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("original context inspection ignores forged own methods and rejects a different manager without calling callbacks", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx } = await sourceContext(f, manager),
+      callback = jest.fn(() => {
+        throw Error("OWN_HOOK");
+      });
+    Object.defineProperty(manager, "inspectDiagnosticContext", {
+      get: callback,
+    });
+    Object.defineProperty(manager, "owns", { get: callback });
+    expect(() =>
+      authorityAPI.beginDiagnosticSourceUpload(
+        authority,
+        { inspectDiagnosticContext: callback } as any,
+        ctx,
+      ),
+    ).toThrow();
+    expect(() =>
+      authorityAPI.beginDiagnosticSourceUpload(authority, manager, { ...ctx }),
+    ).toThrow();
+    const invocation = authorityAPI.beginDiagnosticSourceUpload(
+      authority,
+      manager,
+      ctx,
+    );
+    expect(callback).not.toHaveBeenCalled();
+    authorityAPI.closeDiagnosticInvocation(invocation);
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("original boot stop or actual flag revocation after context entry seals continuation but never invents cleanup closure", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx } = await sourceContext(f, manager),
+      invocation = authorityAPI.beginDiagnosticSourceUpload(
+        authority,
+        manager,
+        ctx,
+      );
+    process.env.ATTACHMENTS_TEXT_ENABLED = "true";
+    expect(() =>
+      authorityAPI.assertDiagnosticUploadForward(invocation),
+    ).toThrow();
+    process.env.ATTACHMENTS_TEXT_ENABLED = "false";
+    f.b.stop();
+    expect(authorityAPI.diagnosticInvocationSignal(invocation).aborted).toBe(
+      true,
+    );
+    expect(() =>
+      authorityAPI.assertDiagnosticUploadForward(invocation),
+    ).toThrow();
+    expect(f.b.state).toBe("DEBT");
+    authorityAPI.closeDiagnosticInvocation(invocation);
+  } finally {
+    await processor.shutdown();
+  }
+});
+import { Readable } from "node:stream";
+import { AttachmentUploadService } from "../service/attachment-upload-service";
+import { AttachmentFinalizeService } from "../service/attachment-finalize-service";
+import { parseAttachmentCapabilities } from "../attachment-policy";
+import { SessionFailure } from "../../auth/session/session.service";
+it("genuine diagnostic source service reaches original native refresh under unchanged false public capabilities", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor(),
+    capabilities = parseAttachmentCapabilities({});
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx, request } = await sourceContext(f, manager),
+      error = new SessionFailure("AUTH_SESSION_EXPIRED"),
+      refresh = jest.fn(async () => {
+        throw error;
+      }),
+      body = Readable.from([Buffer.from("abc")]),
+      service = new AttachmentUploadService(
+        {} as any,
+        {} as any,
+        capabilities,
+        { controlled: manager, diagnosticAuthority: authority } as any,
+      );
+    await expect(
+      service.upload({ ...request, body, reauthorize: refresh }, ctx),
+    ).rejects.toBe(error);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(capabilities).toEqual({
+      enabled: false,
+      image: false,
+      video: false,
+      text: false,
+    });
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("genuine diagnostic STATUS service preserves native401 under false flags without SDK, even when own run/owns are replaced", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).statuses!,
+      { ctx, request } = await sourceContext(f, manager, "STATUS"),
+      callback = jest.fn(() => {
+        throw Error("FAKE_RUN");
+      }),
+      error = new SessionFailure("AUTH_SESSION_EXPIRED"),
+      refresh = jest.fn(async () => {
+        throw error;
+      });
+    Object.defineProperty(manager, "run", { get: callback });
+    Object.defineProperty(manager, "owns", { get: callback });
+    const service = new AttachmentFinalizeService(
+      {} as any,
+      {} as any,
+      parseAttachmentCapabilities({}),
+      {
+        controlledStatuses: manager,
+        controlledImages:
+          authorityAPI.diagnosticServiceManagers(authority).image,
+        diagnosticAuthority: authority,
+      } as any,
+    );
+    await expect(
+      service.finalize(
+        {
+          actorId: request.actorId,
+          attachmentId: request.attachmentId,
+          reauthorize: refresh,
+        },
+        ctx,
+      ),
+    ).rejects.toBe(error);
+    expect(callback).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  } finally {
+    await processor.shutdown();
+  }
+});
+import { AttachmentInitiationRepository } from "../initiation/attachment-initiation-repository";
+import {
+  AttachmentQuotaLedger,
+  AttachmentQuotaError,
+} from "../attachment-quota-ledger";
+it("genuine diagnostic projected INITIATE keeps false flags and reaches the original rate policy, preserving its normal error", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      { ctx, request } = await sourceContext(f, undefined, "INITIATE"),
+      attachment = f.composition.declarations.inventory.attachments[0],
+      body = JSON.parse(f.options.manifest.toString()).operations.find(
+        (o: any) => o.kind === "INITIATE",
+      ).body,
+      originalQuery = f.query.getMockImplementation()!;
+    (f.query as jest.Mock).mockImplementation(async (sql: string, v: any[]) =>
+      sql.includes("SELECT *,expires_at")
+        ? {
+            rowCount: 1,
+            rows: [
+              {
+                fingerprint: attachment.initiation.fingerprint,
+                source_bytes: String(attachment.initiation.bytes),
+                format: attachment.initiation.format,
+                expired: false,
+                status: "ADMITTED",
+              },
+            ],
+          }
+        : (originalQuery as any)(sql, v),
+    );
+    const quota = new AttachmentQuotaLedger(),
+      error = new AttachmentQuotaError("ATTACHMENT_RATE_LIMITED"),
+      rate = jest.spyOn(quota, "consumeInitiation").mockRejectedValue(error),
+      repository = new (AttachmentInitiationRepository as any)(
+        f.options.pool,
+        parseAttachmentCapabilities({}),
+        quota,
+        f.composition.ledger,
+        authority,
+      );
+    await expect(
+      repository.initiateProjected(request.actorId, body, ctx, {
+        refresh: async () => {},
+        rate: async () => {},
+        select: async () => 0,
+      }),
+    ).rejects.toBe(error);
+    expect(rate).toHaveBeenCalledTimes(1);
+    expect(() =>
+      f.composition.ledger.inspectDiagnosticInitiationContext(
+        ctx,
+        f.composition.active,
+      ),
+    ).toThrow();
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("copied diagnostic authority cannot bypass false or true ordinary capability records", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx, request } = await sourceContext(f, manager),
+      refresh = jest.fn(async () => {}),
+      body = Readable.from([]);
+    const service = new AttachmentUploadService(
+      {} as any,
+      {} as any,
+      parseAttachmentCapabilities({
+        ATTACHMENTS_ENABLED: "true",
+        ATTACHMENTS_IMAGE_ENABLED: "true",
+      }),
+      { controlled: manager, diagnosticAuthority: { ...authority } } as any,
+    );
+    try {
+      await expect(
+        service.upload({ ...request, body, reauthorize: refresh }, ctx),
+      ).rejects.toThrow();
+      expect(refresh).not.toHaveBeenCalled();
+      expect(() =>
+        manager.inspectDiagnosticContext(ctx, f.composition.active),
+      ).not.toThrow();
+    } finally {
+      body.destroy();
+    }
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("another real configured source manager cannot execute an original diagnostic context", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx, request } = await sourceContext(f, manager),
+      foreign = new RunLedger({} as any).controlledSourceUploads(),
+      refresh = jest.fn(async () => {}),
+      body = Readable.from([]);
+    try {
+      const service = new AttachmentUploadService(
+        {} as any,
+        {} as any,
+        parseAttachmentCapabilities({}),
+        { controlled: foreign, diagnosticAuthority: authority } as any,
+      );
+      await expect(
+        service.upload({ ...request, body, reauthorize: refresh }, ctx),
+      ).rejects.toThrow();
+      expect(refresh).not.toHaveBeenCalled();
+      expect(() =>
+        manager.inspectDiagnosticContext(ctx, f.composition.active),
+      ).not.toThrow();
+    } finally {
+      body.destroy();
+    }
+  } finally {
+    await processor.shutdown();
+  }
+});
+it("missing diagnostic authority never enables existing source service with public flags false", async () => {
+  const f = await realComposition(),
+    processor = new ImageProcessor();
+  try {
+    const authority = f.b.claimServiceAuthority(f.composition, {
+        imageProcessor: processor,
+      }),
+      manager = authorityAPI.diagnosticServiceManagers(authority).source,
+      { ctx, request } = await sourceContext(f, manager),
+      refresh = jest.fn(async () => {}),
+      body = Readable.from([]),
+      service = new AttachmentUploadService(
+        {} as any,
+        {} as any,
+        parseAttachmentCapabilities({}),
+        { controlled: manager },
+      );
+    await expect(
+      service.upload({ ...request, body, reauthorize: refresh }, ctx),
+    ).rejects.toThrow();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(() =>
+      manager.inspectDiagnosticContext(ctx, f.composition.active),
+    ).toThrow();
+  } finally {
+    await processor.shutdown();
+  }
+});
+it.each(['actorId','sessionId','initiationFingerprint'])('same-policy genuine source context with wrong private %s cannot receive diagnostic authority',async key=>{const f=await realComposition(),processor=new ImageProcessor();try{const authority=f.b.claimServiceAuthority(f.composition,{imageProcessor:processor}),manager=authorityAPI.diagnosticServiceManagers(authority).source,value=key==='initiationFingerprint'?'0'.repeat(64):crypto.randomUUID(),{ctx}=await sourceContext(f,manager,'UPLOAD',{[key]:value});expect(()=>authorityAPI.beginDiagnosticSourceUpload(authority,manager,ctx)).toThrow();}finally{await processor.shutdown();}});
+
+it.each(['actorId','sessionId','fingerprint'])('same-policy initiation with wrong private %s cannot receive diagnostic authority',async key=>{
+ const f=await realComposition(),processor=new ImageProcessor();
+ try{
+  const authority=f.b.claimServiceAuthority(f.composition,{imageProcessor:processor});
+  const {ctx}=await sourceContext(f,undefined,'INITIATE',{[key]:key==='fingerprint'?'0'.repeat(64):crypto.randomUUID()});
+  expect(()=>authorityAPI.beginDiagnosticInitiation(authority,f.composition.ledger,ctx)).toThrow();
+ }finally{await processor.shutdown();}
+});
