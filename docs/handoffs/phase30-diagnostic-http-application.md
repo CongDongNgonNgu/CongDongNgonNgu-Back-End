@@ -1,4 +1,4 @@
-# Diagnostic HTTP application — in-progress native seam
+# Diagnostic HTTP application ï¿½ in-progress native seam
 
 UNMERGED / NOT A COMPLETE FEATURE. This first connected-source seam is awaiting
 the fixed private application owner and genuine startup/resource binding consumer.
@@ -34,3 +34,13 @@ retain failed/late construction and original HTTP/task closure. Follow the close
 custody spec. Actual Render launch, private TEST/provider/resource/headroom/full
 runtime drain remain distinct open gates. No network/provider/DB/deployment was
 used in this seam's local verification.
+
+Root review found reflected design:returntype differed despite unchanged route/
+guard/parameter metadata. Meaningful RED:6failed28passed8.392s (first six native
+async routes lost Promise metadata). Keep wrappers nonasync but annotate those
+six Promise<Awaited<ReturnType<originalDelegate>>>; omit annotations on the four
+originally nonasync READ routes. This preserves both exact task identity and
+baseline reflection: actual Nest compiled Reflect metadata10/10 checked. Final
+58tests/six suites PASS10.073s with detectOpenHandles; typecheck/build PASS. The
+earlier metadata claim was limited by missing returntype checks and is corrected
+by this regression. No native body or decorator was changed.

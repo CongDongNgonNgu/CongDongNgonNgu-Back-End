@@ -75,14 +75,14 @@ export class AttachmentController {
   @ApiResponse({ status: 201, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @ApiBody({ required: true, description: 'Reserves a draft under existing scope, ownership, format and quota policies; capabilities may be disabled', schema: {"type":"object","additionalProperties":false,"required":["clientUploadId","scope","filename","mime","bytes"],"properties":{"clientUploadId":{"type":"string","format":"uuid"},"scope":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","postType","languageId","visibility"],"properties":{"kind":{"type":"string","enum":["COMMUNITY"]},"postType":{"type":"string","enum":["DISCUSSION","QUESTION","RESOURCE","LEARNING_JOURNAL","CULTURE","PRONUNCIATION_REQUEST","CORRECTION_REQUEST","CHALLENGE"]},"languageId":{"type":"string","format":"uuid"},"visibility":{"type":"string","enum":["PUBLIC","PRIVATE"]}}},{"type":"object","additionalProperties":false,"required":["kind","groupId"],"properties":{"kind":{"type":"string","enum":["STUDY_GROUP"]},"groupId":{"type":"string","format":"uuid"}}},{"type":"object","additionalProperties":false,"required":["kind","conversationId"],"properties":{"kind":{"type":"string","enum":["DIRECT_MESSAGE"]},"conversationId":{"type":"string","format":"uuid"}}}]},"filename":{"type":"string","minLength":1,"maxLength":180,"description":"Normalized filename; path separators and control characters are rejected"},"mime":{"type":"string","enum":["image/jpeg","image/png","image/webp","text/plain","video/mp4"]},"bytes":{"type":"integer","minimum":1,"maximum":4194304,"description":"Source bytes; format-specific and parent-budget limits also apply"},"caption":{"type":"string","maxLength":500},"alt":{"type":"string","maxLength":300}}} })
   @Post() @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- initiate(@Req()req:AuthenticatedRequest,@Body()input:unknown,@Query()query:Record<string,unknown>,@Res({passthrough:true})response:Response):ReturnType<AttachmentController['originalInitiate']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.initiate(this,req,input,query,response):this.originalInitiate(req,input,query,response);}
+ initiate(@Req()req:AuthenticatedRequest,@Body()input:unknown,@Query()query:Record<string,unknown>,@Res({passthrough:true})response:Response):Promise<Awaited<ReturnType<AttachmentController['originalInitiate']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.initiate(this,req,input,query,response):this.originalInitiate(req,input,query,response);}
  @ApiOperation({ summary: "Metadata - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required before metadata lookup', schema: { $ref: '#/components/schemas/ApiError' } })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Get(':id') @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>,@Res()response?:Response):ReturnType<AttachmentController['originalMetadata']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.metadata(this,req,id,query,response):this.originalMetadata(req,id,query,response);}
+ metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>,@Res()response?:Response):Promise<Awaited<ReturnType<AttachmentController['originalMetadata']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.metadata(this,req,id,query,response):this.originalMetadata(req,id,query,response);}
 
  @ApiOperation({ summary: "Metadata Patch - Attachments" })
   @ApiBearerAuth('bearer')
@@ -93,7 +93,7 @@ export class AttachmentController {
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @ApiBody({ required: true, description: 'Optimistic metadata update for an owned unbound draft', schema: {"type":"object","additionalProperties":false,"required":["expectedMetadataVersion","caption","alt"],"properties":{"expectedMetadataVersion":{"type":"integer","minimum":0},"caption":{"type":"string","maxLength":500},"alt":{"type":"string","maxLength":300}}} })
   @Patch(':id/metadata') @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- metadataPatch(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Body()input:unknown,@Query()query:Record<string,unknown>):ReturnType<AttachmentController['originalMetadataPatch']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.metadataPatch(this,req,id,input,query):this.originalMetadataPatch(req,id,input,query);}
+ metadataPatch(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Body()input:unknown,@Query()query:Record<string,unknown>):Promise<Awaited<ReturnType<AttachmentController['originalMetadataPatch']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.metadataPatch(this,req,id,input,query):this.originalMetadataPatch(req,id,input,query);}
  @ApiOperation({ summary: "Remove - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
@@ -102,7 +102,7 @@ export class AttachmentController {
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Delete(':id') @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- remove(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):ReturnType<AttachmentController['originalRemove']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.remove(this,req,id,query):this.originalRemove(req,id,query);}
+ remove(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):Promise<Awaited<ReturnType<AttachmentController['originalRemove']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.remove(this,req,id,query):this.originalRemove(req,id,query);}
  @ApiOperation({ summary: "Upload - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
@@ -114,7 +114,7 @@ export class AttachmentController {
   @ApiHeader({ name: 'Content-Length', required: true, schema: { type: 'integer', minimum: 1, maximum: ATTACHMENT_LIMITS.imageBytes } })
   @ApiBody({ required: true, description: 'Raw bytes matching the draft declaration, subject to capability and source-byte limits', schema: { type: 'string', format: 'binary' } })
   @Put(':id/content') @UseGuards(AccessTokenGuard) @HttpCode(200) @Header('Cache-Control','private, no-store')
- upload(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):ReturnType<AttachmentController['originalUpload']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.upload(this,req,response,id,query):this.originalUpload(req,response,id,query);}
+ upload(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):Promise<Awaited<ReturnType<AttachmentController['originalUpload']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.upload(this,req,response,id,query):this.originalUpload(req,response,id,query);}
  @ApiOperation({ summary: "Finalize - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
@@ -123,7 +123,7 @@ export class AttachmentController {
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Post(':id/finalize') @UseGuards(AccessTokenGuard) @HttpCode(200) @Header('Cache-Control','private, no-store')
- finalize(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):ReturnType<AttachmentController['originalFinalize']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.finalize(this,req,response,id,query):this.originalFinalize(req,response,id,query);}
+ finalize(@Req()req:AuthenticatedRequest,@Res({passthrough:true})response:Response,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>):Promise<Awaited<ReturnType<AttachmentController['originalFinalize']>>>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.finalize(this,req,response,id,query):this.originalFinalize(req,response,id,query);}
  @ApiOperation({ summary: "Head Content - Attachments", security: [{}, { bearer: [] }] })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'Range', required: false, description: 'Optional byte range', schema: { type: 'string' } })
@@ -131,7 +131,7 @@ export class AttachmentController {
   @ApiResponse({ status: 206, description: 'Partial attachment content' })
   @ApiResponse({ status: 416, description: 'Requested byte range is not satisfiable' })
   @Head(':id/content') @UseGuards(OptionalAccessTokenGuard)
- headContent(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>):ReturnType<AttachmentController['originalHeadContent']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.headContent(this,req,res,id,q):this.originalHeadContent(req,res,id,q);}
+ headContent(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>){return this.diagnosticHttpHooks?this.diagnosticHttpHooks.headContent(this,req,res,id,q):this.originalHeadContent(req,res,id,q);}
  @ApiOperation({ summary: "Get Content - Attachments", security: [{}, { bearer: [] }] })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'Range', required: false, description: 'Optional byte range', schema: { type: 'string' } })
@@ -139,7 +139,7 @@ export class AttachmentController {
   @ApiResponse({ status: 206, description: 'Partial attachment content' })
   @ApiResponse({ status: 416, description: 'Requested byte range is not satisfiable' })
   @Get(':id/content') @UseGuards(OptionalAccessTokenGuard)
- getContent(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>):ReturnType<AttachmentController['originalGetContent']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.getContent(this,req,res,id,q):this.originalGetContent(req,res,id,q);}
+ getContent(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>){return this.diagnosticHttpHooks?this.diagnosticHttpHooks.getContent(this,req,res,id,q):this.originalGetContent(req,res,id,q);}
  @ApiOperation({ summary: "Head Preview - Attachments", security: [{}, { bearer: [] }] })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'Range', required: false, description: 'Optional byte range', schema: { type: 'string' } })
@@ -147,7 +147,7 @@ export class AttachmentController {
   @ApiResponse({ status: 206, description: 'Partial attachment content' })
   @ApiResponse({ status: 416, description: 'Requested byte range is not satisfiable' })
   @Head(':id/preview') @UseGuards(OptionalAccessTokenGuard)
- headPreview(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>):ReturnType<AttachmentController['originalHeadPreview']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.headPreview(this,req,res,id,q):this.originalHeadPreview(req,res,id,q);}
+ headPreview(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>){return this.diagnosticHttpHooks?this.diagnosticHttpHooks.headPreview(this,req,res,id,q):this.originalHeadPreview(req,res,id,q);}
  @ApiOperation({ summary: "Get Preview - Attachments", security: [{}, { bearer: [] }] })
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiHeader({ name: 'Range', required: false, description: 'Optional byte range', schema: { type: 'string' } })
@@ -155,7 +155,7 @@ export class AttachmentController {
   @ApiResponse({ status: 206, description: 'Partial attachment content' })
   @ApiResponse({ status: 416, description: 'Requested byte range is not satisfiable' })
   @Get(':id/preview') @UseGuards(OptionalAccessTokenGuard)
- getPreview(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>):ReturnType<AttachmentController['originalGetPreview']>{return this.diagnosticHttpHooks?this.diagnosticHttpHooks.getPreview(this,req,res,id,q):this.originalGetPreview(req,res,id,q);}
+ getPreview(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>){return this.diagnosticHttpHooks?this.diagnosticHttpHooks.getPreview(this,req,res,id,q):this.originalGetPreview(req,res,id,q);}
  private async bytes(req:AuthenticatedRequest,res:Response,id:string,method:'GET'|'HEAD',variant:'normalized'|'thumbnail',query:Record<string,unknown>){
   const transfer=this.transfer(req,res);try{this.query(query);const admission=await this.requestPolicy?.bind(req,{kind:'READ',attachmentId:id,method,variant,range:req.headers.range});if(this.requestPolicy&&!admission?.context)throw new AttachmentInitiationUnavailable();const result=await this.application.read(this.identity(req),id,method,{variant,...(admission?.context?{controlled:admission.context}:{}),...(admission?.constraint?{constraint:admission.constraint}:{}),range:req.headers.range,trustedIpHash:req.user?undefined:this.ip(req),signal:transfer.signal});const send=async()=>{res.status(result.status);for(const [key,value]of Object.entries(result.headers)){if(key.toLowerCase()==='vary')res.vary(value);else res.setHeader(key,value);}if(method==='HEAD'){result.body?.destroy();res.end();}else if(result.body)await pipeline(result.body,res,{signal:transfer.signal});else throw new Error('Attachment stream missing');};if(admission?.context)await handoffControlledRead(result,admission.context,send);else await send();}
   catch(error){if(res.headersSent){res.destroy();return;}throw attachmentHttpError(error);}finally{transfer.release();}

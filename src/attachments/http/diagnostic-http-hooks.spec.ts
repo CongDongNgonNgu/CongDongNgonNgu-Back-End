@@ -33,3 +33,8 @@ it.each([[AccessTokenGuard,'requiredGuard'],[OptionalAccessTokenGuard,'optionalG
  expect(guard.canActivate(context)).toBe(pending);expect(hook).toHaveBeenCalledWith(guard,context);expect(native).not.toHaveBeenCalled();
  const failure=Error('closed-owner');hook.mockImplementationOnce(()=>{throw failure;});expect(()=>guard.canActivate(context)).toThrow(failure);expect(native).not.toHaveBeenCalled();
 });
+
+it.each(routes)('retains baseline reflected return metadata on %s',name=>{
+ const expected=['initiate','metadata','metadataPatch','remove','upload','finalize'].includes(name)?Promise:undefined;
+ expect(Reflect.getMetadata('design:returntype',AttachmentController.prototype,name)).toBe(expected);
+});
