@@ -1,3 +1,6 @@
+import { AttachmentReadService } from "../../src/attachments/service/attachment-read-service";
+import { ReadPolicyBinding } from "../../src/attachments/test-admission/read-policy-binding";
+import { ATTACHMENT_REQUEST_POLICY } from "../../src/attachments/http/attachment-request-policy.port";
 import { createMixedMediaPlanRoot } from "./pinned-mixed-media-plan-fixture";
 import sharp from "sharp";
 import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
@@ -190,6 +193,13 @@ export function createControlledMediaHttpSqlFixture(
       replayAttempts?: number;
       moderation?: { review: () => Promise<"ALLOW" | "REJECT" | "QUARANTINE"> };
       beforeSend?: (command: unknown) => Promise<void>;
+      controlledMetadata?: { attempts?: number };
+      controlledRead?: {
+        method: "GET" | "HEAD";
+        variant: "normalized" | "thumbnail";
+        range?: string;
+        attempts?: number;
+      };
       mixedStatus?: "TEXT" | "IMAGE" | "VIDEO";
       video?: SqlVideoOptions;
       processorFactory?: (
@@ -286,12 +296,24 @@ export function createControlledMediaHttpSqlFixture(
           throw Object.assign(Error("synthetic missing object"), {
             $metadata: { httpStatusCode: 404 },
           });
+        const range =
+          command instanceof GetObjectCommand && command.input.Range
+            ? /^bytes=(\d+)-(\d+)$/.exec(command.input.Range)
+            : null;
+        const delivered = range
+          ? value.bytes.subarray(Number(range[1]), Number(range[2]) + 1)
+          : value.bytes;
         return {
-          ContentLength: value.bytes.length,
+          ContentLength: delivered.length,
+          ...(range
+            ? {
+                ContentRange: `bytes ${range[1]}-${range[2]}/${value.bytes.length}`,
+              }
+            : {}),
           Metadata: { ...value.Metadata },
           ETag: value.ETag,
           ...(command instanceof GetObjectCommand
-            ? { Body: Readable.from([Buffer.from(value.bytes)]) }
+            ? { Body: Readable.from([Buffer.from(delivered)]) }
             : {}),
         };
       }
@@ -342,6 +364,10 @@ export function createControlledMediaHttpSqlFixture(
         temporaryRoot,
         workerFile: path.join(compiled, "processing/image-worker.js"),
       });
+    let readPolicy: ReadPolicyBinding | undefined,
+      readService: AttachmentReadService | undefined;
+    let readManager:
+      ReturnType<RunLedger["controlledAttachmentReads"]> | undefined;
     let finalizations:
       ControlledImageFinalizations | ControlledVideoFinalizations;
     let finalizeService: AttachmentFinalizeService;
@@ -349,6 +375,15 @@ export function createControlledMediaHttpSqlFixture(
       binder: SourceUploadPolicyBinding | undefined,
       finalizeBinder: FinalizePolicyBinding | undefined;
     const adapter = {
+      metadata: (...args: Parameters<AttachmentReadService["metadata"]>) => {
+        if (ordinary) return ordinaryRuntime.metadata(...args);
+        if (!readService) throw Error("proof not ready");
+        return readService.metadata(...args);
+      },
+      read: (...args: Parameters<AttachmentReadService["read"]>) => {
+        if (!readService) throw Error("proof not ready");
+        return readService.read(...args);
+      },
       upload: (
         input: Parameters<AttachmentUploadService["upload"]>[0],
         context: ControlledSourceUploadContext,
@@ -374,6 +409,19 @@ export function createControlledMediaHttpSqlFixture(
         AccessTokenService,
         OptionalAccessTokenGuard,
         { provide: ATTACHMENT_HTTP_APPLICATION, useValue: adapter },
+        ...(proofOptions.controlledRead || proofOptions.controlledMetadata
+          ? [
+              {
+                provide: ATTACHMENT_REQUEST_POLICY,
+                useValue: {
+                  bind: (...args: Parameters<ReadPolicyBinding["bind"]>) => {
+                    if (!readPolicy) throw Error("proof not ready");
+                    return readPolicy.bind(...args);
+                  },
+                },
+              },
+            ]
+          : []),
         {
           provide: ATTACHMENT_FINALIZE_POLICY,
           useValue: {
@@ -542,6 +590,91 @@ export function createControlledMediaHttpSqlFixture(
         id: user.id,
         sessionIds: [credentials.sessionId],
       };
+      let readPost: string | undefined;
+      if (proofOptions.controlledRead) {
+        readPost = (
+          await db.pool.query(
+            "INSERT INTO community_posts(author_user_id,target_language_id,post_type,content,visibility) VALUES($1,$2,'DISCUSSION','Synthetic controlled read context','PUBLIC') RETURNING id",
+            [user.id, language],
+          )
+        ).rows[0].id;
+        root.inventory.attachments[0].parent = {
+          kind: "COMMUNITY",
+          postId: readPost!,
+        };
+        const read = proofOptions.controlledRead,
+          cap =
+            read.variant === "thumbnail"
+              ? 262144
+              : format === "VIDEO"
+                ? 3145728
+                : 4194304;
+        root.operations.push({
+          key: "controlled-read",
+          kind: "READ",
+          attachmentId: draft.id,
+          principal: {
+            kind: "ACTOR",
+            actorId: user.id,
+            sessionId: credentials.sessionId,
+          },
+          assertion: "NORMAL_AUTHORIZATION",
+          attemptKeys: Array.from(
+            { length: read.attempts ?? 2 },
+            (_, i) => "controlled-read-" + i,
+          ),
+          charges: {
+            authenticatedRequests: 1,
+            anonymousRequests: 0,
+            ingressBytes: 0,
+            authenticatedEgressBytes: cap,
+            anonymousEgressBytes: 0,
+            processingAttempts: 0,
+          },
+          slotKeys: [],
+          method: read.method,
+          variant: read.variant,
+          range: read.range ?? null,
+        });
+      }
+      if (proofOptions.controlledMetadata) {
+        if (!readPost) {
+          readPost = (
+            await db.pool.query(
+              "INSERT INTO community_posts(author_user_id,target_language_id,post_type,content,visibility) VALUES($1,$2,'DISCUSSION','Synthetic controlled metadata context','PUBLIC') RETURNING id",
+              [user.id, language],
+            )
+          ).rows[0].id;
+          root.inventory.attachments[0].parent = {
+            kind: "COMMUNITY",
+            postId: readPost!,
+          };
+        }
+        root.operations.push({
+          kind: "METADATA",
+          key: "controlled-metadata",
+          attachmentId: draft.id,
+          principal: {
+            kind: "ACTOR",
+            actorId: user.id,
+            sessionId: credentials.sessionId,
+          },
+          assertion: "NORMAL_AUTHORIZATION",
+          attemptKeys: Array.from(
+            { length: proofOptions.controlledMetadata.attempts ?? 2 },
+            (_, i) => "controlled-metadata-" + i,
+          ),
+          charges: {
+            authenticatedRequests: 1,
+            anonymousRequests: 0,
+            ingressBytes: 0,
+            authenticatedEgressBytes: 0,
+            anonymousEgressBytes: 0,
+            processingAttempts: 0,
+          },
+          slotKeys: [],
+        });
+      }
       for (const operation of root.operations) {
         operation.principal = {
           kind: "ACTOR",
@@ -756,6 +889,23 @@ export function createControlledMediaHttpSqlFixture(
         await ledger.activateControlled(tuple),
         lowered.coarse,
       );
+      if (proofOptions.controlledRead || proofOptions.controlledMetadata) {
+        readManager = ledger.controlledAttachmentReads(declarations, lowered);
+        readService = new AttachmentReadService(
+          pool,
+          storage,
+          undefined,
+          undefined,
+          readManager,
+        );
+        readPolicy = new ReadPolicyBinding(
+          declarations,
+          lowered,
+          accounting,
+          ledger,
+          readManager,
+        );
+      }
       binder = new SourceUploadPolicyBinding(
         declarations,
         lowered,
@@ -822,6 +972,14 @@ export function createControlledMediaHttpSqlFixture(
         close,
         video,
         format,
+        readManager,
+        bindReadParent: async () => {
+          if (!readPost) throw Error("no read fixture");
+          await db.pool.query(
+            "INSERT INTO attachment_bindings(attachment_id,uploader_id,scope,scope_id,community_post_id,position) VALUES($1,$2,'COMMUNITY',$3,$4,0)",
+            [draft.id, user.id, language, readPost],
+          );
+        },
         families,
         selector,
         declarations,

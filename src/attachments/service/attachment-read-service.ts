@@ -1,3 +1,5 @@
+import {ControlledAttachmentReads,type ControlledMetadataContext,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
+import type {TransferObservedAttachmentStorage} from "../storage/attachment-storage.port";
 import type { ControlledInitiationContext } from "../initiation/controlled-initiation.port";
 ﻿import type { Pool } from "pg";
 import type { Readable } from "node:stream";
@@ -28,7 +30,8 @@ import {
 /** Internal existing-session refresh. Supplied invalid credentials MUST reject;
  * null means genuinely anonymous. No fallback/catch converts failure to null. */
 export type RefreshAttachmentIdentity = () => Promise<string | null>;
-interface ReadOptions {
+export interface ReadOptions {
+  controlled?:ControlledReadContext;
   /** Internal only; no controller request field maps to this constraint. */
   constraint?: AttachmentReadConstraint;
   variant?: "normalized" | "thumbnail";
@@ -51,6 +54,7 @@ export class AttachmentReadService {
     private readonly storage: AttachmentStorage,
     private readonly quotas = new AttachmentQuotaLedger(),
     private readonly lifecycle = new AttachmentLifecycleLedger(),
+    private readonly controlled?:ControlledAttachmentReads,
   ) {}
   private async actor(
     refresh: RefreshAttachmentIdentity,
@@ -85,7 +89,10 @@ export class AttachmentReadService {
     refresh: RefreshAttachmentIdentity,
     id: string,
     trustedIpHash?: string,
+    context?:ControlledMetadataContext,
+    signal?:AbortSignal,
   ): Promise<AttachmentDraftStatus> {
+    if(arguments.length>=4){if(!this.controlled?.ownsMetadata(context))throw new AttachmentStorageError("UNAVAILABLE");return this.controlled.runMetadata(context,id,{refresh:()=>this.actor(refresh,true),rate:(c,actor)=>this.quotas.consumeRead(c,actor,trustedIpHash),select:(c,actor)=>selectAttachmentMetadata(c,actor,id)},signal);}
     const actor = await this.actor(refresh, true);
     await this.readRate(actor, trustedIpHash);
     return transaction(this.pool, (c) =>
@@ -177,6 +184,24 @@ export class AttachmentReadService {
     const constraint = options.constraint === undefined ? "CURRENT_PARENT" : options.constraint;
     if (constraint !== "CURRENT_PARENT" && constraint !== "AUTHENTICATED_PUBLIC_COMMUNITY")
       throw opaqueAttachmentAuthorizationError();
+    if(Object.prototype.hasOwnProperty.call(options,"controlled")){
+      if(!this.controlled?.owns(options.controlled))throw new AttachmentStorageError("UNAVAILABLE");
+      const storage=this.storage as TransferObservedAttachmentStorage;
+      if(typeof storage.headTransfer!=="function"||typeof storage.openReadTransfer!=="function")throw new AttachmentStorageError("UNAVAILABLE");
+      return this.controlled.run(options.controlled,{
+        request:{attachmentId:id,method,variant:options.variant??"normalized",range:options.range,constraint},
+        refresh:()=>this.actor(refresh,constraint==="AUTHENTICATED_PUBLIC_COMMUNITY"),
+        rate:(c,actor)=>this.quotas.consumeRead(c,actor,options.trustedIpHash),
+        select:(c,actor)=>admitAttachmentRead(c,actor,id,options.variant??"normalized",constraint),
+      },async access=>{
+        const expected=access.selected.object,range=attachmentRange(options.range,expected.sizeBytes),responseBytes=range?range.end-range.start+1:expected.sizeBytes;
+        const headers={...attachmentDownloadHeaders(access.selected.format,options.variant??"normalized",""),"Content-Length":String(responseBytes),...(range?{"Content-Range":`bytes ${range.start}-${range.end}/${expected.sizeBytes}`}:{})};
+        if(method==="HEAD"){this.matches(expected,await storage.headTransfer(expected.locator,access.ticket("HEAD"),access.signal));return {status:range?206:200,headers};}
+        const opened=await storage.openReadTransfer(expected,range,{get head(){return access.ticket("HEAD");},get get(){return access.ticket("GET");}},access.signal);
+        try{this.matches(expected,opened);if(opened.responseBytes!==responseBytes)throw new AttachmentStorageError("INTEGRITY");return {status:range?206:200,headers,body:opened.body};}
+        catch(error){opened.body.destroy();throw error;}
+      },options.signal);
+    }
     const actor = await this.actor(refresh, constraint === "AUTHENTICATED_PUBLIC_COMMUNITY");
     await this.readRate(actor, options.trustedIpHash);
     if (method !== "GET" && method !== "HEAD")

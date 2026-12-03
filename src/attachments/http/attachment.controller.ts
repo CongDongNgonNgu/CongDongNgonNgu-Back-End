@@ -1,3 +1,4 @@
+import {handoffControlledMetadata,handoffControlledRead} from "../test-admission/controlled-attachment-reads";
 import type {ControlledCompletedUploadReplayContext} from '../test-admission/controlled-completed-upload-replay';
 import type {ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import type {ControlledTextFinalizationContext,ControlledImageFinalizationContext,ControlledVideoFinalizationContext} from '../test-admission/controlled-text-finalize';
@@ -80,7 +81,25 @@ export class AttachmentController {
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Get(':id') @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- async metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>){try{this.query(query);await this.requestPolicy?.bind(req,{kind:'METADATA',attachmentId:id});return success(await this.application.metadata(this.identity(req),id,req.user?undefined:this.ip(req)));}catch(e){throw attachmentHttpError(e);}}
+ async metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>,@Res()response?:Response){
+  try{this.query(query);
+   if(this.requestPolicy){
+    if(!response)throw new AttachmentInitiationUnavailable();const transfer=this.transfer(req,response),retirement=new AbortController();
+    try{const admission=await this.requestPolicy.bind(req,{kind:'METADATA',attachmentId:id});if(!admission.metadataContext)throw new AttachmentInitiationUnavailable();
+     const value=await this.application.metadata(this.identity(req),id,undefined,admission.metadataContext,AbortSignal.any([transfer.signal,retirement.signal]));
+     await handoffControlledMetadata(value,admission.metadataContext,(serialized,signal)=>new Promise<void>((resolve,reject)=>{
+      let responseError:unknown,endStarted=false;
+      const cleanup=()=>{response.removeListener('finish',finished);response.removeListener('close',closed);response.removeListener('error',failed);signal.removeEventListener('abort',abort);};
+      const finished=()=>{cleanup();if(responseError)reject(responseError);else resolve();},closed=()=>{cleanup();if(responseError)reject(responseError);else if(response.writableFinished)resolve();else reject(new AttachmentInitiationUnavailable());},failed=(error:unknown)=>{responseError=error;retirement.abort();response.destroy();},abort=()=>response.destroy();
+      response.once('finish',finished);response.once('close',closed);response.on('error',failed);signal.addEventListener('abort',abort,{once:true});
+      try{if(signal.aborted||response.destroyed||response.headersSent)throw new AttachmentInitiationUnavailable();response.status(200);response.setHeader('Content-Type','application/json; charset=utf-8');response.setHeader('Content-Length',Buffer.byteLength(serialized,'utf8'));response.setHeader('Cache-Control','private, no-store');response.vary('Authorization');response.vary('Cookie');endStarted=true;response.end(serialized);}catch(error){if(endStarted)failed(error);else{cleanup();reject(error);}}
+     }));return;
+    }finally{retirement.abort();transfer.release();}
+   }
+   const value=success(await this.application.metadata(this.identity(req),id,req.user?undefined:this.ip(req)));if(response){response.json(value);return;}return value;
+  }catch(error){if(response?.headersSent){response.destroy();return;}throw attachmentHttpError(error);}
+ }
+
  @ApiOperation({ summary: "Metadata Patch - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
@@ -156,7 +175,7 @@ export class AttachmentController {
   @Get(':id/preview') @UseGuards(OptionalAccessTokenGuard)
  getPreview(@Req()req:AuthenticatedRequest,@Res()res:Response,@Param('id',uuid())id:string,@Query()q:Record<string,unknown>){return this.bytes(req,res,id,'GET','thumbnail',q);}
  private async bytes(req:AuthenticatedRequest,res:Response,id:string,method:'GET'|'HEAD',variant:'normalized'|'thumbnail',query:Record<string,unknown>){
-  const transfer=this.transfer(req,res);try{this.query(query);const admission=await this.requestPolicy?.bind(req,{kind:'READ',attachmentId:id,method,variant,range:req.headers.range});const result=await this.application.read(this.identity(req),id,method,{variant,...(admission?.constraint?{constraint:admission.constraint}:{}),range:req.headers.range,trustedIpHash:req.user?undefined:this.ip(req),signal:transfer.signal});res.status(result.status);for(const [key,value]of Object.entries(result.headers)){if(key.toLowerCase()==='vary')res.vary(value);else res.setHeader(key,value);}if(method==='HEAD'){result.body?.destroy();res.end();}else if(result.body)await pipeline(result.body,res,{signal:transfer.signal});else throw new Error('Attachment stream missing');}
+  const transfer=this.transfer(req,res);try{this.query(query);const admission=await this.requestPolicy?.bind(req,{kind:'READ',attachmentId:id,method,variant,range:req.headers.range});if(this.requestPolicy&&!admission?.context)throw new AttachmentInitiationUnavailable();const result=await this.application.read(this.identity(req),id,method,{variant,...(admission?.context?{controlled:admission.context}:{}),...(admission?.constraint?{constraint:admission.constraint}:{}),range:req.headers.range,trustedIpHash:req.user?undefined:this.ip(req),signal:transfer.signal});const send=async()=>{res.status(result.status);for(const [key,value]of Object.entries(result.headers)){if(key.toLowerCase()==='vary')res.vary(value);else res.setHeader(key,value);}if(method==='HEAD'){result.body?.destroy();res.end();}else if(result.body)await pipeline(result.body,res,{signal:transfer.signal});else throw new Error('Attachment stream missing');};if(admission?.context)await handoffControlledRead(result,admission.context,send);else await send();}
   catch(error){if(res.headersSent){res.destroy();return;}throw attachmentHttpError(error);}finally{transfer.release();}
  }
 }
