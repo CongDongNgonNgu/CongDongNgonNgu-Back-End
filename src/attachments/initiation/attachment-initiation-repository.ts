@@ -15,9 +15,9 @@ const originalInitiationContinue = RunLedger.prototype.continueInitiation as <
   this: RunLedger,
   context: ControlledInitiationContext,
   facts: { actorId: string; fingerprint: string },
-  rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+  rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
   domain: (
-    client: PoolClient,
+    client: SqlClient,
     access: ControlledInitiationAccess,
   ) => Promise<T>,
   projection: ControlledInitiationProjection<R>,
@@ -31,7 +31,7 @@ import type {
   InitiationMode,
 } from "./controlled-initiation.port";
 import { randomUUID } from "node:crypto";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import { transaction } from "../../study-groups/study-group.store";
 import {
   AttachmentQuotaLedger,
@@ -76,7 +76,7 @@ import { AttachmentInitiationUnavailable } from "./attachment-initiation-error";
 export { AttachmentInitiationUnavailable } from "./attachment-initiation-error";
 export class AttachmentInitiationRepository {
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     private readonly capabilities: ReturnType<
       typeof parseAttachmentCapabilities
     >,
@@ -85,7 +85,7 @@ export class AttachmentInitiationRepository {
     private readonly diagnosticAuthority?: DiagnosticServiceAuthority,
   ) {}
   private async admission(
-    client: PoolClient,
+    client: SqlClient,
     actor: string,
     input: ParsedInitiation,
   ): Promise<Admission> {
@@ -217,7 +217,7 @@ export class AttachmentInitiationRepository {
     // never acquire account, scope or attachment locks. Failed NEW domain work
     // remains durably charged; immutable retries share the same admission.
     const rate = async (
-      client: PoolClient,
+      client: SqlClient,
       mode: InitiationMode = "CREATE_ALLOWED",
     ) => {
       if (mode === "REPLAY_ONLY") {
@@ -241,7 +241,7 @@ export class AttachmentInitiationRepository {
         await this.quotas.consumeInitiation(client, actor, input.bytes);
     };
     const domain = async (
-      client: PoolClient,
+      client: SqlClient,
       access?: ControlledInitiationAccess,
     ) => {
       if (this.controlled && !access)

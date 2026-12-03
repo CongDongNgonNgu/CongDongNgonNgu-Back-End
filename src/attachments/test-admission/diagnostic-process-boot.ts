@@ -17,7 +17,7 @@ import {
 } from "./controlled-text-finalize";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
-import type { Pool } from "pg";
+import type { SqlPool } from "../../common/sql.port";
 import {
   compileColdPinnedManifest,
   type ColdManifestCompilation,
@@ -59,7 +59,7 @@ export type DiagnosticBootState =
   | "STOPPED"
   | "DEBT";
 export interface DiagnosticBootOptions {
-  readonly pool: Pool;
+  readonly pool: SqlPool;
   readonly manifest: Buffer;
   readonly activation: {
     readonly expectedSourceSha: string;
@@ -673,8 +673,8 @@ export class DiagnosticProcessBoot {
         input,
         cold,
         expectedDeploymentId: a.expectedDeploymentId,
-        ledger: new RunLedger(o.pool as Pool),
-        controls: new ActivationControlRepository(o.pool as Pool),
+        ledger: new RunLedger(o.pool as SqlPool),
+        controls: new ActivationControlRepository(o.pool as SqlPool),
         deadline,
       };
       originals.set(this, f);

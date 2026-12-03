@@ -1,7 +1,7 @@
 ﻿import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import type { PoolClient } from "pg";
+import type {SqlClient} from "../../src/common/sql.port";
 import { SqlHarness } from "../phase22/sql-harness";
 import { transaction } from "../../src/study-groups/study-group.store";
 import { bindNewParent } from "../../src/attachments/binding/attachment-binding";
@@ -98,7 +98,7 @@ describe("Phase30 internal atomic initial binding", () => {
     return id;
   }
   async function post(
-    c: PoolClient,
+    c: SqlClient,
     id: string,
     options: { author?: string; postType?: string; visibility?: string } = {},
   ) {

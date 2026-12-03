@@ -1,5 +1,5 @@
 ﻿import {randomUUID} from 'node:crypto';
-import type {PoolClient} from 'pg';
+import type {SqlClient} from "../../common/sql.port";
 import type {CommunityPostType,CommunityVisibility} from '../../community/community.types';
 import {authorizeDraftScope,opaqueAttachmentAuthorizationError,type AttachmentDraftIntent} from '../authorization/attachment-authorization';
 import {AttachmentObjectLedger,type AttachmentPutClaim} from '../attachment-object-ledger';
@@ -54,7 +54,7 @@ function exact(a:AttachmentStoredObject,b:AttachmentStoredObject):boolean{return
  */
 export class AttachmentFinalizationLedger {
  constructor(private readonly quotas=new AttachmentQuotaLedger(),private readonly objects=new AttachmentObjectLedger()){}
- private async locked(client:PoolClient,actor:string,id:string):Promise<Row>{
+ private async locked(client:SqlClient,actor:string,id:string):Promise<Row>{
   uuid(actor);uuid(id);const candidate=(await client.query<Row>('SELECT * FROM attachments WHERE id=$1 AND uploader_id=$2',[id,actor])).rows[0];if(!candidate)throw opaqueAttachmentAuthorizationError();
   await authorizeDraftScope(client,actor,intent(candidate),candidate.scope_generation);
   const row=(await client.query<Row>('SELECT *,expires_at>clock_timestamp() AS valid,lease_expires_at>clock_timestamp() AS lease_valid FROM attachments WHERE id=$1 AND uploader_id=$2 FOR UPDATE',[id,actor])).rows[0];
@@ -64,15 +64,15 @@ export class AttachmentFinalizationLedger {
  private fence(row:Row,fence:AttachmentProcessingFence):void{
   uuid(fence.leaseOwner);if(row.id!==fence.attachmentId||row.state!=='PENDING'||!row.pending_slot_held||!row.lease_valid||row.lease_owner!==fence.leaseOwner||!Number.isSafeInteger(fence.attachmentVersion)||Number(row.version)!==fence.attachmentVersion||row.source_object_id!==fence.source.locator.objectId)return conflict();
  }
- private async singleton(client:PoolClient,row:Row,fence:AttachmentProcessingFence):Promise<void>{
+ private async singleton(client:SqlClient,row:Row,fence:AttachmentProcessingFence):Promise<void>{
   const lease=(await client.query<{owner:string|null;attachment_id:string|null;valid:boolean}>('SELECT *,expires_at>clock_timestamp() AS valid FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];
   if(!lease||lease.owner!==fence.leaseOwner||lease.attachment_id!==row.id||!lease.valid)return conflict();
  }
- private async source(client:PoolClient,row:Row):Promise<AttachmentStoredObject>{
+ private async source(client:SqlClient,row:Row):Promise<AttachmentStoredObject>{
   const source=(await client.query<ObjectRow>("SELECT * FROM attachment_objects WHERE attachment_id=$1 AND id=$2 AND variant='source' FOR UPDATE",[row.id,row.source_object_id])).rows[0];
   if(!source||source.content_type!=='application/octet-stream'||Number(source.byte_count)!==Number(row.expected_bytes))return conflict();return stored(source);
  }
- async claimProcessing(client:PoolClient,actor:string,attachmentId:string,planned?:{processingOwner:string}):Promise<AttachmentProcessingFence>{
+ async claimProcessing(client:SqlClient,actor:string,attachmentId:string,planned?:{processingOwner:string}):Promise<AttachmentProcessingFence>{
   if(arguments.length>=4&&(!planned||Reflect.ownKeys(planned).length!==1||!Object.hasOwn(planned,'processingOwner')))return conflict();if(planned)uuid(planned.processingOwner);
   const row=await this.locked(client,actor,attachmentId);
   if(row.state!=='PENDING'||!row.pending_slot_held||row.lease_owner!==null||row.normalized_object_id||row.thumbnail_object_id)return conflict();
@@ -84,7 +84,7 @@ export class AttachmentFinalizationLedger {
   await client.query('UPDATE attachment_processing_lease SET owner=$1,attachment_id=$2,expires_at=$3 WHERE singleton',[leaseOwner,row.id,next.lease_expires_at]);
   return {attachmentId:row.id,attachmentVersion:Number(next.version),leaseOwner,source};
  }
- async prepareArtifacts(client:PoolClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:PlannedArtifacts):Promise<AttachmentPreparedArtifacts>{
+ async prepareArtifacts(client:SqlClient,actor:string,fence:AttachmentProcessingFence,proof:ValidatedProcessorProof,bindSupervision?:(claim:AttachmentPutClaim)=>Promise<AttachmentPutClaim>,planned?:PlannedArtifacts):Promise<AttachmentPreparedArtifacts>{
   const selected=arguments.length>=6?parsePlanned(planned):undefined;
   const facts=processorProofFacts(proof),media=selected&&'format'in selected?selected:undefined,text=selected&&!('format'in selected)?selected:undefined;
   if(media&&(typeof bindSupervision!=='function'||facts.format!==media.format||facts.artifacts.length!==2||facts.artifacts.filter(a=>a.variant==='normalized').length!==1||facts.artifacts.filter(a=>a.variant==='thumbnail').length!==1||facts.artifacts.some(a=>a.sizeBytes>(a.variant==='thumbnail'?262144:media.format==='VIDEO'?3145728:4194304))))return conflict();
@@ -98,7 +98,7 @@ export class AttachmentFinalizationLedger {
   const frozen=Object.freeze({claims:Object.freeze(structuredClone(claims))}) as unknown as AttachmentPreparedArtifacts;
   plans.set(frozen,{fence:structuredClone(fence),facts,claims:structuredClone(claims)});return frozen;
  }
- async publishReady(client:PoolClient,actor:string,prepared:AttachmentPreparedArtifacts,verifiedHeads:readonly AttachmentStoredObject[],controlled?:{ensureSource:()=>Promise<void>}):Promise<{state:'READY'}>{
+ async publishReady(client:SqlClient,actor:string,prepared:AttachmentPreparedArtifacts,verifiedHeads:readonly AttachmentStoredObject[],controlled?:{ensureSource:()=>Promise<void>}):Promise<{state:'READY'}>{
   if(arguments.length>=5&&(!controlled||typeof controlled.ensureSource!=='function'))return conflict();
   const plan=plans.get(prepared);if(!plan)return conflict();const {fence,facts,claims}=plan,row=await this.locked(client,actor,fence.attachmentId);
   const selected=Object.fromEntries(claims.map(claim=>[claim.manifest.locator.kind,claim.objectId]));

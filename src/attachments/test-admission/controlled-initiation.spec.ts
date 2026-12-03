@@ -1,4 +1,5 @@
-import type { Pool, PoolClient } from "pg";
+import type { Pool } from "pg";
+import type {SqlClient} from "../../common/sql.port";
 import { RunLedger } from "./run-ledger";
 import type { ControlledInitiationAccess } from "../initiation/controlled-initiation.port";
 const id = (n: number) =>
@@ -124,11 +125,11 @@ describe("private controlled INITIATE continuation", () => {
       release = r;
     });
     let access: ControlledInitiationAccess | undefined;
-    const rate = jest.fn(async (c: PoolClient) => {
+    const rate = jest.fn(async (c: SqlClient) => {
         expect(c).toBe(f.client);
         await gate;
       }),
-      domain = jest.fn(async (c: PoolClient, a: ControlledInitiationAccess) => {
+      domain = jest.fn(async (c: SqlClient, a: ControlledInitiationAccess) => {
         access = a;
         expect(c).toBe(f.client);
         await a.fresh();
@@ -430,12 +431,12 @@ it("retains consumed private facts through four gated transactions and returns o
       expect(f.sql.filter((q) => q === "COMMIT")).toHaveLength(2);
       order.push("refresh");
     }),
-    rate = jest.fn(async (c: PoolClient, id: string) => {
+    rate = jest.fn(async (c: SqlClient, id: string) => {
       expect(c).toBe(f.client);
       expect(id).toBe(f.handle.attachmentId);
       order.push("read-rate");
     }),
-    select = jest.fn(async (c: PoolClient, id: string) => {
+    select = jest.fn(async (c: SqlClient, id: string) => {
       expect(c).toBe(f.client);
       expect(id).toBe(f.handle.attachmentId);
       order.push("select");

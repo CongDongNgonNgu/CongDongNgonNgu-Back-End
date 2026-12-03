@@ -1,5 +1,5 @@
 ﻿import {createHash} from 'node:crypto';import {Readable} from 'node:stream';import {finished} from 'node:stream/promises';
-import type {Pool,PoolClient} from 'pg';import {transaction} from '../../study-groups/study-group.store';
+import type {SqlPool,SqlClient,SqlQuery} from "../../common/sql.port";import {transaction} from '../../study-groups/study-group.store';
 import {ATTACHMENT_LIMITS as L} from '../attachment-policy';import type {AttachmentPutClaim} from '../attachment-object-ledger';
 import {originalPutSettlement} from '../storage/put-supervision-proof';
 import type {AttachmentPutSupervision} from '../storage/attachment-storage.port';
@@ -102,13 +102,13 @@ function ignore():void{}
  * an intervening nonterminal observation cannot acknowledge or release authority.
  */
 export class PostgresAttachmentPutRecoveryRepository implements AttachmentPutRecoveryRepository {
- constructor(private readonly pool:Pool,private readonly lifecycle=new AttachmentLifecycleLedger()){}
- private async matchesTerminal(queryable:Pick<Pool,'query'>|Pick<PoolClient,'query'>,claim:AttachmentPutClaim,lock=false):Promise<boolean>{
+ constructor(private readonly pool:SqlPool,private readonly lifecycle=new AttachmentLifecycleLedger()){}
+ private async matchesTerminal(queryable:SqlQuery,claim:AttachmentPutClaim,lock=false):Promise<boolean>{
   const row=(await queryable.query<{state:string;put_claim:string|null;variant:string;attempt_id:string;byte_count:string;sha256:string;put_supervision_id:string|null;put_abandoned_at:Date|null}>(`SELECT a.state,o.put_claim,o.variant,o.attempt_id,o.byte_count,o.sha256,o.put_supervision_id,o.put_abandoned_at FROM attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.id=$1 AND o.id=$2${lock?' FOR UPDATE OF o':''}`,[claim.attachmentId,claim.objectId])).rows[0];
   return !!row&&['DELETED','REJECTED'].includes(row.state)&&!row.put_abandoned_at&&row.put_claim===claim.claimId&&row.variant===claim.manifest.locator.kind&&row.attempt_id===claim.manifest.locator.attemptId&&Number(row.byte_count)===claim.manifest.sizeBytes&&row.sha256===claim.manifest.sha256&&(row.put_supervision_id??undefined)===claim.supervisionId;
  }
  async verifyTerminalClaim(claim:AttachmentPutClaim):Promise<boolean>{validate(claim);return this.matchesTerminal(this.pool,claim);}
- private async lockExactTerminal(client:PoolClient,claim:AttachmentPutClaim):Promise<void>{
+ private async lockExactTerminal(client:SqlClient,claim:AttachmentPutClaim):Promise<void>{
   // Same immutable original identity is checked under account/domain -> attachment
   // -> object locks before positive acknowledgment OR any quota/lease release.
   await this.lifecycle.lockForTerminalRetention(client,claim.attachmentId);

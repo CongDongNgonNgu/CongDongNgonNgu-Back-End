@@ -1,4 +1,4 @@
-import type { PoolClient } from "pg";
+import type { SqlClient } from "../../common/sql.port";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 export type RetirementPurpose =
   | "UPLOAD_FAILURE"
@@ -7,7 +7,7 @@ export type RetirementPurpose =
   | "FINALIZE_SOURCE_ORPHAN";
 /** Called only with an already verified original private process proof. No provider or quiescence authority. */
 export async function ensureControlledCleanupJob(
-  c: PoolClient,
+  c: SqlClient,
   entry: Record<string, any>,
   facts: {
     operationKey: string;

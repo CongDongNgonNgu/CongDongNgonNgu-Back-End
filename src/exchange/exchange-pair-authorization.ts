@@ -1,3 +1,4 @@
+import type {SqlQuery} from '../common/sql.port';
 import type { PoolClient } from 'pg';
 import { ExchangeFailure } from './exchange.errors';
 
@@ -16,7 +17,7 @@ export const EXCHANGE_ELIGIBLE_PREFERENCE_PREDICATE=`p.exchange_opt_in
 
 // All pair operations take account locks before the canonical pair lock.
 // Profile/preferences writers use the same account boundary.
-export async function lockExchangeUsers(client: PoolClient, first: string, second: string) {
+export async function lockExchangeUsers(client: SqlQuery, first: string, second: string) {
   return (await client.query(
     `SELECT id, status, email_verified_at FROM users
       WHERE id IN ($1::uuid,$2::uuid) ORDER BY id FOR UPDATE`, [first,second],

@@ -12,9 +12,9 @@ import {
 import {ControlledCompletedUploadReplays,type ControlledCompletedUploadReplayContext,CompletedUploadReplayAccess} from '../test-admission/controlled-completed-upload-replay';
 import {originalPutState} from '../storage/put-supervision-proof';
 import {ControlledSourceUploads,type ControlledSourceUploadContext,SourceUploadAccess} from '../test-admission/controlled-source-upload';
-import type {PoolClient as UploadClient} from 'pg';
+import type {SqlClient as UploadClient} from "../../common/sql.port";
 import {AttachmentValidationError} from '../validation/validation-error';
-﻿import type {Pool,PoolClient} from 'pg';
+﻿import type {SqlPool,SqlClient} from "../../common/sql.port";
 import {AttachmentQuotaLedger} from '../attachment-quota-ledger';
 import {createReadStream} from 'node:fs';
 import {Readable} from 'node:stream';
@@ -76,7 +76,7 @@ export class AttachmentUploadService {
    return attempt;
  }
  private readonly unresolvedWrites=new Set<AttachmentPutSession>();
- constructor(private readonly pool:Pool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={},private readonly uploads=new AttachmentUploadLedger(),private readonly lifecycle=new AttachmentLifecycleLedger(),private readonly quotas=new AttachmentQuotaLedger()){if(options.controlledReplays&&!options.controlled)throw new AttachmentInitiationUnavailable();}
+ constructor(private readonly pool:SqlPool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={},private readonly uploads=new AttachmentUploadLedger(),private readonly lifecycle=new AttachmentLifecycleLedger(),private readonly quotas=new AttachmentQuotaLedger()){if(options.controlledReplays&&!options.controlled)throw new AttachmentInitiationUnavailable();}
  async upload(
    request: UploadRequest,
    context?: ControlledSourceUploadContext|ControlledCompletedUploadReplayContext,
@@ -181,7 +181,7 @@ export class AttachmentUploadService {
  }
  private async executeCompletedReplay(request:UploadRequest,access:CompletedUploadReplayAccess,invocation?:DiagnosticServiceInvocation):Promise<{state:'PENDING'|'READY'}>{
   if(invocation)assertDiagnosticUploadForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
-  const preflight=async(c:PoolClient)=>{
+  const preflight=async(c:SqlClient)=>{
     const row=await lockAuthorizedDraft(c,request.actorId,request.attachmentId),history=access.history,expected=history.source;
     if(!['PENDING','READY'].includes(row.state))throw new AttachmentUploadError('INTEGRITY');
     if(invocation)assertDiagnosticUploadFormat(invocation,row.format);else if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
@@ -216,7 +216,7 @@ export class AttachmentUploadService {
    request.body.on('error',onInputError);
    if(invocation)assertDiagnosticUploadForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
    live();await request.reauthorize();live();
-   const preflight=async(client:PoolClient)=>{
+   const preflight=async(client:SqlClient)=>{
     const row=await lockAuthorizedDraft(client,request.actorId,request.attachmentId);
     if(controlled&&row.init_fingerprint!==controlled.initiationFingerprint)throw new AttachmentUploadError('INTEGRITY');
     const enabled=this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'];
