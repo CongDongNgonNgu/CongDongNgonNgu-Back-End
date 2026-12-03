@@ -178,10 +178,9 @@ export function createControlledMediaSqlFixture(
       reserve?: boolean;
       status?: boolean;
       video?: SqlVideoOptions;
+      videoInput?: Buffer;
       /** Test-owned startup hook for a later real packaged native/SQL case. */
-      videoProcessor?: (
-        input: Buffer,
-      ) => Promise<{
+      videoProcessor?: (input: Buffer) => Promise<{
         processor: ControlledVideoProcessor;
         close: () => Promise<void>;
       }>;
@@ -191,7 +190,9 @@ export function createControlledMediaSqlFixture(
     ledger = new RunLedger(proofPool);
     const input =
       format === "VIDEO"
-        ? Buffer.from(syntheticMp4.videoOnly.base64, "base64")
+        ? options.videoInput
+          ? Buffer.from(options.videoInput)
+          : Buffer.from(syntheticMp4.videoOnly.base64, "base64")
         : await sharp({
             create: {
               width: 1200,

@@ -256,6 +256,30 @@ jobs:
         env:
           PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
 
+      - name: Owned PostgreSQL18 with actual pinned VIDEO native originals
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_env=(
+            PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C NODE_ENV=test
+            PHASE22_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+            PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors"
+            PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256"
+            PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256"
+            PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256"
+            PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256"
+            PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256"
+            PHASE30_NORMALIZE_VIDEO_BROKER_SHA256="$PHASE30_NORMALIZE_VIDEO_BROKER_SHA256"
+            PHASE30_NORMALIZE_AUDIO_BROKER_SHA256="$PHASE30_NORMALIZE_AUDIO_BROKER_SHA256"
+            PHASE30_OUTPUT_PROBE_BROKER_SHA256="$PHASE30_OUTPUT_PROBE_BROKER_SHA256"
+            PHASE30_OUTPUT_DECODE_BROKER_SHA256="$PHASE30_OUTPUT_DECODE_BROKER_SHA256"
+            PHASE30_THUMBNAIL_BROKER_SHA256="$PHASE30_THUMBNAIL_BROKER_SHA256"
+            PHASE30_THUMBNAIL_DECODE_BROKER_SHA256="$PHASE30_THUMBNAIL_DECODE_BROKER_SHA256"
+            PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256"
+          )
+          sudo -n unshare --pid --fork --mount-proc --kill-child=SIGKILL -- env -i "${native_env[@]}" "$(command -v node)" --experimental-vm-modules "$GITHUB_WORKSPACE/node_modules/jest/bin/jest.js" --config test/phase30/jest-sql.json --testMatch '**/attachment-controlled-video.native-spec.ts' '**/native-video-gate-trace.fixture.spec.ts' --runInBand
+
       - name: PostgreSQL18 connection transactions and notification privacy
         run: npm run test:connections
         env:
