@@ -1,3 +1,4 @@
+import {ControlledAttachmentReads} from "./controlled-attachment-reads";
 import {ControlledCompletedUploadReplays} from './controlled-completed-upload-replay';
 import {ControlledFinalizeStatuses} from './controlled-finalize-status';
 import type {PinnedDeclarations} from './pinned-declarations';
@@ -113,6 +114,12 @@ export class RunLedger {
   if(this.statusExecutor){if(this.statusExecutor.declarations!==declarations||this.statusExecutor.lowered!==lowered)return fail();return this.statusExecutor.executor;}
   const executor=new ControlledFinalizeStatuses(this.pool,declarations,lowered,handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});
   this.statusExecutor={declarations,lowered,executor};return executor;
+ }
+ private readExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;executor:ControlledAttachmentReads};
+ controlledAttachmentReads(declarations:PinnedDeclarations,lowered:LoweredRequestPlan):ControlledAttachmentReads{
+  const prior=this.readExecutor;if(prior){if(prior.declarations!==declarations||prior.lowered!==lowered)return fail();return prior.executor;}
+  const executor=new ControlledAttachmentReads(this.pool,declarations,lowered,h=>{const handle=this.requireMatchedBoundOperation(h);return {handle,active:this.matchedBindings.get(handle)!.active};});
+  this.readExecutor={declarations,lowered,executor};return executor;
  }
  private imageFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ImageProcessor;executor:ControlledImageFinalizations};
  private videoFinalizationExecutor?:{declarations:PinnedDeclarations;lowered:LoweredRequestPlan;processor:ControlledVideoProcessor;executor:ControlledVideoFinalizations};

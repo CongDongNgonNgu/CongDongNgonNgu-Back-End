@@ -270,7 +270,7 @@ describe("native-principal READ policy to original controlled reservation bindin
     await expect(f.binder.bind(f.req, f.action)).rejects.toThrow();
     expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
   });
-  it("binds authenticated metadata without requiring a READ route", async () => {
+  it("fails controlled metadata closed until its original projection is wired", async () => {
     const raw = createPinnedPlanRoot();
     raw.operations.push({
       key: "read",
@@ -293,8 +293,9 @@ describe("native-principal READ policy to original controlled reservation bindin
         kind: "METADATA",
         attachmentId: f.action.attachmentId,
       }),
-    ).resolves.toEqual({ constraint: "CURRENT_PARENT" });
-    expect(f.binder.take(f.req)).toBe(f.handle);
+    ).rejects.toThrow();
+    expect(f.binder.take(f.req)).toBeUndefined();
+    expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
   });
   it("rejects a lost ledger commit without publishing a local handle", async () => {
     const f = fixture();
