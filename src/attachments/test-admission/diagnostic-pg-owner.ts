@@ -364,13 +364,16 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
         const client = await connect(),
           lease = facadeLeases.get(client)!;
         let queryError: Error | undefined;
+        let queryFailed = false;
         try {
           return await query<R>(lease, text, values, signal, true);
         } catch (error) {
+          queryFailed = true;
           queryError = error instanceof Error ? error : unavailable();
           throw error;
         } finally {
-          release(lease, queryError);
+          try { release(lease, queryError); }
+          catch (releaseError) { if (!queryFailed) throw releaseError; }
         }
       })();
       task.original = actual;

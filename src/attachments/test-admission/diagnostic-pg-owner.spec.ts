@@ -353,3 +353,19 @@ it("keeps exact release failure debt and does not mark a borrowed lease released
   raw.emit("end");
   expect(owner.snapshot().leasedClients).toBe(1);
 });
+
+it.each([true,false])("preserves direct query outcome when release independently fails (queryFailed=%s)",async(queryFailed)=>{
+ const {owner,pool}=fixture(), queryError=Error("ORIGINAL_QUERY_FAILED"),releaseError=Error("ORIGINAL_RELEASE_FAILED");
+ const pending=owner.sql.query("SELECT 1"), raw=pool.pending[0].client;
+ raw.release=jest.fn(()=>{throw releaseError;});
+ pool.pending[0].callback(undefined,raw);
+ await Promise.resolve();
+ raw.queries[0].callback(queryFailed?queryError:undefined,{rows:[],rowCount:0});
+ await expect(pending).rejects.toBe(queryFailed?queryError:releaseError);
+ expect(raw.release).toHaveBeenCalledTimes(1);
+ expect(owner.snapshot()).toMatchObject({state:"DEBT",leasedClients:1});
+ const ended=owner.finishResourcePhase();
+ void ended.catch(()=>undefined);
+ pool.endCallback();raw.emit("end");
+ expect(owner.snapshot().leasedClients).toBe(1);
+});
