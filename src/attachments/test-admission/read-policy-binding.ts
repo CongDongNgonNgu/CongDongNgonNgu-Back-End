@@ -1,7 +1,4 @@
-import type {
-  ControlledAttachmentReads,
-  ControlledReadContext,
-} from "./controlled-attachment-reads";
+import type {ControlledAttachmentReads,ControlledMetadataContext,ControlledReadContext} from "./controlled-attachment-reads";
 import type { AuthenticatedRequest } from "../../auth/guards/access-token.guard";
 import type {
   AttachmentRequestPolicy,
@@ -63,7 +60,8 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
     action: AttachmentPolicyAction,
   ): Promise<{
     constraint?: "CURRENT_PARENT" | "AUTHENTICATED_PUBLIC_COMMUNITY";
-    context?: ControlledReadContext;
+    context?:ControlledReadContext;
+    metadataContext?:ControlledMetadataContext;
   }> {
     try {
       if (this.used.has(req)) return fail();
@@ -72,9 +70,9 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       if (!receipt || receipt.runId !== this.declarations.envelope.runId)
         return fail();
       const { kind, attachmentId } = action;
-      if (kind === "METADATA") return fail();
-      const cancellation = new AbortController();
-      req.once?.("aborted", () => cancellation.abort());
+      if(kind === "METADATA"&&!this.reads)return fail();
+      const cancellation=new AbortController();
+      req.once?.("aborted",()=>cancellation.abort());
       const method = kind === "READ" ? action.method : "GET",
         variant = kind === "READ" ? action.variant : undefined,
         range = kind === "READ" ? (action.range ?? null) : null;
@@ -122,7 +120,8 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       if (
         expected.method !== method ||
         expected.path !== path ||
-        expected.authClass !== (supplied ? "AUTH" : "ANON")
+        expected.authClass !==
+          (supplied || kind === "METADATA" ? "AUTH" : "ANON")
       )
         return fail();
       const handle = await this.ledger.bindMatchedPolicy(receipt, {
@@ -154,16 +153,22 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       )
         return fail();
       if (req.aborted || !this.reads) return fail();
-      const context = this.reads.issue(
-        handle,
-        { actorId: actorId ?? null, sessionId },
-        { method: action.method, variant: action.variant, range: action.range },
-        cancellation.signal,
-      );
-      if (!context) return fail();
+      const admission = action.kind === "READ"
+        ? { context: this.reads.issue(
+            handle,
+            { actorId: actorId ?? null, sessionId },
+            { method: action.method, variant: action.variant, range: action.range },
+            cancellation.signal,
+          ) }
+        : { metadataContext: this.reads.issueMetadata(
+            handle,
+            { actorId: actorId ?? null, sessionId },
+            cancellation.signal,
+          ) };
+      if (!admission.context && !admission.metadataContext) return fail();
       this.bound.set(req, handle);
       return {
-        context,
+        ...admission,
         constraint:
           operation.principal.kind === "PUBLIC_AUTHENTICATED"
             ? "AUTHENTICATED_PUBLIC_COMMUNITY"

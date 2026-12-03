@@ -55,7 +55,8 @@ function fixture(declarations = createPinnedPlanFixture(now).declarations) {
   };
   // Unit issuer verifies forwarding only; this opaque stub is not real READ authority.
   const context = Object.freeze({}),
-    reads = { issue: jest.fn(() => context) };
+    metadataContext = Object.freeze({}),
+    reads = { issue: jest.fn(() => context), issueMetadata: jest.fn(() => metadataContext) };
   const binder = new ReadPolicyBinding(
     declarations,
     lowered,
@@ -74,6 +75,7 @@ function fixture(declarations = createPinnedPlanFixture(now).declarations) {
     declarations,
     lowered,
     context,
+    metadataContext,
     reads,
     req,
     policy,
@@ -285,7 +287,8 @@ describe("native-principal READ policy to original controlled reservation bindin
     await expect(f.binder.bind(f.req, f.action)).rejects.toThrow();
     expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
   });
-  it("fails controlled metadata closed until its original projection is wired", async () => {
+  it.each(["success", "missing-manager", "issuer-rejection", "missing-context"])(
+    "requires original metadata issuance before publishing a binding: %s", async (mode) => {
     const raw = createPinnedPlanRoot();
     raw.operations.push({
       key: "read",
@@ -303,14 +306,25 @@ describe("native-principal READ policy to original controlled reservation bindin
     const f = fixture(
       validatePinnedDeclarations(createPinnedPlanOptions(raw))!,
     );
-    await expect(
-      f.binder.bind(f.req, {
-        kind: "METADATA",
-        attachmentId: f.action.attachmentId,
-      }),
-    ).rejects.toThrow();
-    expect(f.binder.take(f.req)).toBeUndefined();
-    expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
+    const binder = mode === "missing-manager"
+      ? new ReadPolicyBinding(f.declarations, f.lowered, f.accounting, f.ledger)
+      : f.binder;
+    if (mode === "issuer-rejection") f.reads.issueMetadata.mockImplementationOnce(() => { throw Error("UNIT_ISSUER_FAILURE"); });
+    if (mode === "missing-context") f.reads.issueMetadata.mockReturnValueOnce(undefined as never);
+    const result = binder.bind(f.req, { kind: "METADATA", attachmentId: f.action.attachmentId });
+    if (mode === "success") {
+      await expect(result).resolves.toEqual({ metadataContext: f.metadataContext, constraint: "CURRENT_PARENT" });
+      expect(f.reads.issueMetadata).toHaveBeenCalledWith(f.handle, {
+        actorId: f.req.user!.user.id, sessionId: f.req.user!.claims.sid,
+      }, expect.any(AbortSignal));
+      expect(binder.take(f.req)).toBe(f.handle);
+      expect(binder.take(f.req)).toBeUndefined();
+    } else {
+      await expect(result).rejects.toThrow();
+      expect(binder.take(f.req)).toBeUndefined();
+    }
+    expect(f.ledger.bindMatchedPolicy).toHaveBeenCalledTimes(mode === "missing-manager" ? 0 : 1);
+    expect(f.reads.issue).not.toHaveBeenCalled();
   });
   it("rejects a lost ledger commit without publishing a local handle", async () => {
     const f = fixture();
