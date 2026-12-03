@@ -202,8 +202,55 @@ export function createOwnedSdkHttpTransport(destination: string) {
     if (d) throw failure();
     return undefined;
   }
+  function captureQuery(query: unknown) {
+    if (query === undefined) return undefined;
+    if (
+      !query ||
+      typeof query !== "object" ||
+      types.isProxy(query) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(query))
+    )
+      throw failure();
+    const captured: Record<string, string | readonly string[] | null> =
+      Object.create(null);
+    for (const key of Reflect.ownKeys(query)) {
+      const descriptor = Object.getOwnPropertyDescriptor(query, key)!;
+      if (typeof key !== "string" || !("value" in descriptor)) throw failure();
+      const value = descriptor.value;
+      if (value === null || typeof value === "string") {
+        captured[key] = value;
+        continue;
+      }
+      if (
+        !Array.isArray(value) ||
+        types.isProxy(value) ||
+        Object.getPrototypeOf(value) !== Array.prototype
+      )
+        throw failure();
+      const length = Object.getOwnPropertyDescriptor(value, "length")!.value;
+      if (Reflect.ownKeys(value).length !== length + 1) throw failure();
+      const values: string[] = [];
+      for (let index = 0; index < length; index++) {
+        const item = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!item || !("value" in item) || typeof item.value !== "string")
+          throw failure();
+        values.push(item.value);
+      }
+      captured[key] = Object.freeze(values);
+    }
+    return Object.freeze(captured);
+  }
   function validate(request: HttpRequest) {
     if (!request || typeof request !== "object" || types.isProxy(request))
+      throw failure();
+    const method = data(request, "method"),
+      path = data(request, "path"),
+      fragment = data(request, "fragment");
+    if (
+      typeof method !== "string" ||
+      typeof path !== "string" ||
+      (fragment !== undefined && typeof fragment !== "string")
+    )
       throw failure();
     const requestPort = data(request, "port");
     if (
@@ -249,6 +296,7 @@ export function createOwnedSdkHttpTransport(destination: string) {
       }
       copy.headers = Object.freeze(captured);
     }
+    copy.query = captureQuery(data(request, "query"));
     return Object.freeze(copy) as HttpRequest;
   }
   function seal() {

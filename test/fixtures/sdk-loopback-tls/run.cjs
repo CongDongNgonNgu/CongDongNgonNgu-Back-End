@@ -5,8 +5,8 @@ const {HttpRequest}=require('@smithy/core/protocols');
 const {S3Client,HeadObjectCommand}=require('@aws-sdk/client-s3');
 const {createOwnedSdkHttpTransport}=require(process.argv[2]);
 const key=fs.readFileSync(process.argv[3]),cert=fs.readFileSync(process.argv[4]);
-let held=0;
-const server=https.createServer({key,cert},(req,res)=>{req.resume();if(req.url==='/hold'){held++;return;}if(req.url==='/body'){res.write('partial');return;}res.end('ok');});
+let held=0;const paths=[];
+const server=https.createServer({key,cert},(req,res)=>{paths.push(req.url);req.resume();if(req.url==='/hold'){held++;return;}if(req.url==='/body'){res.write('partial');return;}res.end('ok');});
 server.on('checkContinue',(req,res)=>{res.writeContinue();req.resume();req.once('end',()=>res.end('ok'));});
 const accepted=new Set();server.on('connection',socket=>{accepted.add(socket);socket.once('close',()=>accepted.delete(socket));});
 function consume(body){return new Promise((resolve,reject)=>{body.on('error',reject);body.on('end',resolve);body.resume();});}
@@ -27,6 +27,13 @@ function consume(body){return new Promise((resolve,reject)=>{body.on('error',rej
    await consume(response.body);
   }
   assert.equal(owner.observation.snapshot().socketsCreated,1,'keepalive reuses exact owned TLS socket');
+  const values=['before'],query={q:values},queryOwner=createOwnedSdkHttpTransport(origin);
+  const capturedQuery=queryOwner.handler.handle(new HttpRequest({protocol:'https:',hostname:'127.0.0.1',port,path:'/',method:'GET',query}));
+  values[0]='after';query.q=['replacement'];
+  await consume((await capturedQuery).response.body);
+  assert(paths.includes('/?q=before'),'query string arrays detached before first stock config await');
+  assert(!paths.some(path=>path.includes('after')||path.includes('replacement')),'later query mutation never selects outgoing request');
+  queryOwner.observation.sealAndAbort();await queryOwner.observation.observeOriginalSettlement();
   const {response}=await owner.handler.handle(new HttpRequest({protocol:'https:',hostname:'127.0.0.1',port,path:'/',method:'PUT',headers:{Expect:'100-continue','content-length':'1'},body:Buffer.from('x')}));
   await consume(response.body);
   assert.equal(owner.observation.snapshot().socketsCreated,1,'Expect100 must not create an unowned ad hoc Agent');

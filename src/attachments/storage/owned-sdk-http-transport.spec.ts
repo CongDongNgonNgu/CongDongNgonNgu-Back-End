@@ -163,3 +163,79 @@ it("retains UNKNOWN when the originally captured socket-creation call throws, ne
   expect(owned!.observation.snapshot().state).toBe("UNKNOWN");
   expect(resolved).toBe(false);
 });
+it.each(["getter", "array-getter", "fragment-coercion"])(
+  "rejects %s query/URI callbacks before invoking them",
+  async (mode) => {
+    const owner = createOwnedSdkHttpTransport("https://localhost");
+    let calls = 0;
+    const callback = () => {
+      calls++;
+      throw Error("URI_CALLBACK_EXECUTED");
+    };
+    const request = new HttpRequest({
+      protocol: "https:",
+      hostname: "localhost",
+      method: "GET",
+      path: "/",
+    });
+    if (mode === "getter")
+      request.query = Object.defineProperty({}, "q", {
+        enumerable: true,
+        get: callback,
+      });
+    if (mode === "array-getter") {
+      const array: any = [];
+      Object.defineProperty(array, "0", { enumerable: true, get: callback });
+      request.query = { q: array };
+    }
+    if (mode === "fragment-coercion")
+      (request as any).fragment = { toString: callback };
+    const task = owner.handler.handle(request);
+    void task.catch(() => undefined);
+    try {
+      await expect(task).rejects.toThrow("OWNED_SDK_TRANSPORT_UNAVAILABLE");
+      expect(calls).toBe(0);
+    } finally {
+      owner.observation.sealAndAbort();
+    }
+  },
+);
+it.each([
+  "query-proxy",
+  "inherited-query",
+  "query-value",
+  "method-object",
+  "path-object",
+])("rejects %s shapes before the config await", async (mode) => {
+  const owner = createOwnedSdkHttpTransport("https://localhost"),
+    signal = new AbortController();
+  signal.abort();
+  const request = new HttpRequest({
+    protocol: "https:",
+    hostname: "localhost",
+    method: "GET",
+    path: "/",
+  });
+  if (mode === "query-proxy") request.query = new Proxy({ q: "a" }, {});
+  if (mode === "inherited-query") request.query = Object.create({ q: "a" });
+  if (mode === "query-value") (request as any).query = { q: 37 };
+  if (mode === "method-object")
+    (request as any).method = {
+      toString: () => {
+        throw Error("METHOD_CALLBACK");
+      },
+    };
+  if (mode === "path-object")
+    (request as any).path = {
+      toString: () => {
+        throw Error("PATH_CALLBACK");
+      },
+    };
+  try {
+    await expect(
+      owner.handler.handle(request, { abortSignal: signal.signal }),
+    ).rejects.toThrow("OWNED_SDK_TRANSPORT_UNAVAILABLE");
+  } finally {
+    owner.observation.sealAndAbort();
+  }
+});
