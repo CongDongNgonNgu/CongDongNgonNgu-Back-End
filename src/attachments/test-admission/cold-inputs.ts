@@ -1,0 +1,104 @@
+/** Capture cold inputs without invoking caller accessors; no I/O/authority. */
+import { types } from "node:util";
+import type { ColdActivationInputs } from "./guard";
+const fail = (): never => {
+  throw Error("TEST_ADMISSION_DECLARATIONS");
+};
+function plain(v: unknown): v is Record<string, unknown> {
+  return (
+    !!v &&
+    typeof v === "object" &&
+    !types.isProxy(v) &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(v))
+  );
+}
+function data(v: unknown, allowed: readonly string[]): Record<string, unknown> {
+  if (
+    !plain(v) ||
+    Reflect.ownKeys(v).some(
+      (k) => typeof k !== "string" || !allowed.includes(k),
+    )
+  )
+    return fail();
+  const out: Record<string, unknown> = {};
+  for (const k of Reflect.ownKeys(v) as string[]) {
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    if (!d?.enumerable || !("value" in d)) return fail();
+    out[k] = d.value;
+  }
+  return out;
+}
+export function captureColdInputs(
+  raw?: ColdActivationInputs,
+): ColdActivationInputs | null {
+  if (raw === undefined || raw === null) return null;
+  if (!plain(raw)) return fail();
+  const a = Object.getOwnPropertyDescriptor(raw, "activation");
+  if (a && (!a.enumerable || !("value" in a))) return fail();
+  if (!a || a.value === undefined) return null;
+  const r = data(raw, [
+    "activation",
+    "env",
+    "config",
+    "platform",
+    "arch",
+    "execArgv",
+    "manifest",
+    "nowMs",
+  ]);
+  r.activation = data(a.value, ["expectedSourceSha", "expectedManifestSha256"]);
+  const envKeys = [
+    "NODE_ENV",
+    "RENDER_SERVICE_ID",
+    "RENDER_GIT_BRANCH",
+    "RENDER_GIT_COMMIT",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "ATTACHMENTS_ENABLED",
+    "ATTACHMENTS_IMAGE_ENABLED",
+    "ATTACHMENTS_VIDEO_ENABLED",
+    "ATTACHMENTS_TEXT_ENABLED",
+  ];
+  if (!plain(r.env)) return fail();
+  const env: Record<string, unknown> = {};
+  for (const key of envKeys) {
+    const d = Object.getOwnPropertyDescriptor(r.env, key);
+    if (!d) continue;
+    if (
+      !d.enumerable ||
+      !("value" in d) ||
+      (d.value !== undefined && typeof d.value !== "string")
+    )
+      return fail();
+    env[key] = d.value;
+  }
+  r.env = env;
+  const config = data(r.config, ["environment", "attachments"]);
+  config.attachments = data(config.attachments, [
+    "enabled",
+    "image",
+    "video",
+    "text",
+  ]);
+  r.config = config;
+  if (
+    types.isProxy(r.execArgv) ||
+    !Array.isArray(r.execArgv) ||
+    Object.getPrototypeOf(r.execArgv) !== Array.prototype ||
+    r.execArgv.length !== 0
+  )
+    return fail();
+  r.execArgv = [];
+  if (
+    types.isProxy(r.manifest) ||
+    !Buffer.isBuffer(r.manifest) ||
+    Object.getPrototypeOf(r.manifest) !== Buffer.prototype ||
+    r.manifest.length < 1 ||
+    r.manifest.length > 65536
+  )
+    return fail();
+  // The existing guard owns the single bounded original literal copy/hash.
+  return r as unknown as ColdActivationInputs;
+}
