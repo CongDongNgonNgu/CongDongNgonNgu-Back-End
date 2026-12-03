@@ -1,3 +1,4 @@
+import { runWithCleanupDebt } from "./fixture-cleanup-debt";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -162,72 +163,75 @@ describe("owned PostgreSQL18 plus actual pinned controlled VIDEO native pipeline
         forward++;
       return c.query(sql, values);
     });
-    try {
-      expect(f.video).toBeUndefined(); // real startup branch, no createSqlVideoProcessor/WholeJob mock
-      expect((await f.service.finalize(request(f), f.context)).state).toBe(
-        "READY",
-      );
-      // two initial observed reads +22 actual worker/native gates +moderation +two PUTs +three publication HEADs
-      expect(trace.gates).toHaveLength(22);
-      expect(unlocked).toBe(22);
-      expect(trace.entries.map((entry) => entry.state)).toEqual(
-        Array(22).fill("SUCCEEDED"),
-      );
-      expect(trace.gates.slice(0, 2).map((g) => g.phase)).toEqual([
-        "WORKER_BROKER",
-        "WORKER",
-      ]);
-      for (let sequence = 0; sequence < 10; sequence++) {
-        const [broker, command] = trace.gates.slice(
-          2 + sequence * 2,
-          4 + sequence * 2,
+    await runWithCleanupDebt(
+      async () => {
+        expect(f.video).toBeUndefined(); // real startup branch, no createSqlVideoProcessor/WholeJob mock
+        expect((await f.service.finalize(request(f), f.context)).state).toBe(
+          "READY",
         );
-        expect(broker.phase).toBe("NATIVE_BROKER");
-        expect(command.phase).toBe("NATIVE_COMMAND");
-        expect(broker.ticket).toBe(command.ticket);
-        expect(broker.request).toBe(command.request);
-        expect(broker.request!.sequence).toBe(sequence);
-      }
-      expect(forward).toBe(30);
-      expect(f.calls.filter((c) => c.method === "PUT")).toHaveLength(3);
-      expect(f.calls.filter((c) => c.method === "GET")).toHaveLength(1);
-      expect(f.calls.filter((c) => c.method === "HEAD")).toHaveLength(4);
-      const objects = (
-        await db.pool.query(
-          "SELECT id,variant,status,put_claim,put_supervision_id FROM attachment_objects WHERE attachment_id=$1",
-          [f.id],
-        )
-      ).rows;
-      expect(objects).toHaveLength(3);
-      for (const variant of ["normalized", "thumbnail"]) {
-        const expected = (f.p.internalCleanup! as any[]).find(
-          (e) => e.kind === variant.toUpperCase(),
+        // two initial observed reads +22 actual worker/native gates +moderation +two PUTs +three publication HEADs
+        expect(trace.gates).toHaveLength(22);
+        expect(unlocked).toBe(22);
+        expect(trace.entries.map((entry) => entry.state)).toEqual(
+          Array(22).fill("SUCCEEDED"),
         );
-        expect(objects.find((o) => o.variant === variant)).toMatchObject({
-          id: expected.objectId,
-          status: "WRITTEN",
-          put_claim: expected.claimId,
-          put_supervision_id: expected.supervisionId,
-        });
-      }
-      await retired(f);
-      expect(
-        (
+        expect(trace.gates.slice(0, 2).map((g) => g.phase)).toEqual([
+          "WORKER_BROKER",
+          "WORKER",
+        ]);
+        for (let sequence = 0; sequence < 10; sequence++) {
+          const [broker, command] = trace.gates.slice(
+            2 + sequence * 2,
+            4 + sequence * 2,
+          );
+          expect(broker.phase).toBe("NATIVE_BROKER");
+          expect(command.phase).toBe("NATIVE_COMMAND");
+          expect(broker.ticket).toBe(command.ticket);
+          expect(broker.request).toBe(command.request);
+          expect(broker.request!.sequence).toBe(sequence);
+        }
+        expect(forward).toBe(30);
+        expect(f.calls.filter((c) => c.method === "PUT")).toHaveLength(3);
+        expect(f.calls.filter((c) => c.method === "GET")).toHaveLength(1);
+        expect(f.calls.filter((c) => c.method === "HEAD")).toHaveLength(4);
+        const objects = (
           await db.pool.query(
-            "SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton",
+            "SELECT id,variant,status,put_claim,put_supervision_id FROM attachment_objects WHERE attachment_id=$1",
+            [f.id],
           )
-        ).rows[0],
-      ).toEqual({ owner: null, attachment_id: null });
-    } catch (error) {
+        ).rows;
+        expect(objects).toHaveLength(3);
+        for (const variant of ["normalized", "thumbnail"]) {
+          const expected = (f.p.internalCleanup! as any[]).find(
+            (e) => e.kind === variant.toUpperCase(),
+          );
+          expect(objects.find((o) => o.variant === variant)).toMatchObject({
+            id: expected.objectId,
+            status: "WRITTEN",
+            put_claim: expected.claimId,
+            put_supervision_id: expected.supervisionId,
+          });
+        }
+        await retired(f);
+        expect(
+          (
+            await db.pool.query(
+              "SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton",
+            )
+          ).rows[0],
+        ).toEqual({ owner: null, attachment_id: null });
+      },
+      async () => {
+        trace.restore();
+        await f.close();
+      },
+    ).catch((error) => {
       console.error(
         "NATIVE_SQL_BOUNDED_RESOURCE_DIAGNOSTIC=" +
           JSON.stringify(trace.diagnostic()),
       );
       throw error;
-    } finally {
-      trace.restore();
-      await f.close();
-    }
+    });
   }, 90000);
   it("commits run revocation after the actual SOURCE_PROBE broker gate and denies its command before derivative PUT, then retires genuine originals", async () => {
     const { f } = await prepare();
@@ -257,55 +261,60 @@ describe("owned PostgreSQL18 plus actual pinned controlled VIDEO native pipeline
       }
       return result;
     });
-    try {
-      await expect(f.service.finalize(request(f), f.context)).rejects.toThrow();
-      expect(trace.gates).toHaveLength(10);
-      expect(trace.entries.map((entry) => entry.state)).toEqual([
-        ...Array(9).fill("SUCCEEDED"),
-        "REJECTED",
-      ]);
-      expect(trace.gates[9]).toMatchObject({
-        phase: "NATIVE_COMMAND",
-        request: { kind: "SOURCE_PROBE", sequence: 3 },
-      });
-      expect(revoked).toBe(true);
-      expect(forward).toBe(11);
-      expect(f.calls.filter((c) => c.method === "PUT")).toHaveLength(1);
-      await retired(f);
-      expect(
-        (
-          await db.pool.query(
-            "SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton",
-          )
-        ).rows[0],
-      ).toEqual({ owner: null, attachment_id: null });
-      expect(
-        (
-          await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
-            f.id,
-          ])
-        ).rows[0].state,
-      ).toBe("REJECTED");
-      const expected = (f.p.internalCleanup! as any[]).find(
-        (e) => e.kind === "SOURCE",
-      );
-      expect(
-        (
-          await db.pool.query(
-            "SELECT object_id FROM attachment_cleanup_jobs WHERE attachment_id=$1",
-            [f.id],
-          )
-        ).rows,
-      ).toEqual([{ object_id: expected.objectId }]);
-    } catch (error) {
+    await runWithCleanupDebt(
+      async () => {
+        await expect(
+          f.service.finalize(request(f), f.context),
+        ).rejects.toThrow();
+        expect(trace.gates).toHaveLength(10);
+        expect(trace.entries.map((entry) => entry.state)).toEqual([
+          ...Array(9).fill("SUCCEEDED"),
+          "REJECTED",
+        ]);
+        expect(trace.gates[9]).toMatchObject({
+          phase: "NATIVE_COMMAND",
+          request: { kind: "SOURCE_PROBE", sequence: 3 },
+        });
+        expect(revoked).toBe(true);
+        expect(forward).toBe(11);
+        expect(f.calls.filter((c) => c.method === "PUT")).toHaveLength(1);
+        await retired(f);
+        expect(
+          (
+            await db.pool.query(
+              "SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton",
+            )
+          ).rows[0],
+        ).toEqual({ owner: null, attachment_id: null });
+        expect(
+          (
+            await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
+              f.id,
+            ])
+          ).rows[0].state,
+        ).toBe("REJECTED");
+        const expected = (f.p.internalCleanup! as any[]).find(
+          (e) => e.kind === "SOURCE",
+        );
+        expect(
+          (
+            await db.pool.query(
+              "SELECT object_id FROM attachment_cleanup_jobs WHERE attachment_id=$1",
+              [f.id],
+            )
+          ).rows,
+        ).toEqual([{ object_id: expected.objectId }]);
+      },
+      async () => {
+        trace.restore();
+        await f.close();
+      },
+    ).catch((error) => {
       console.error(
         "NATIVE_SQL_BOUNDED_RESOURCE_DIAGNOSTIC=" +
           JSON.stringify(trace.diagnostic()),
       );
       throw error;
-    } finally {
-      trace.restore();
-      await f.close();
-    }
+    });
   }, 90000);
 });
