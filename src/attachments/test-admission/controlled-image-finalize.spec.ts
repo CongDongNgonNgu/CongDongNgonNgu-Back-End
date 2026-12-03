@@ -9,19 +9,22 @@ import { lowerPinnedRequestPlan } from "./request-plan-lowering";
 import { resolveImageFinalizationProfiles } from "./image-finalization-profile";
 import { ImageProcessor } from "../processing/image-processor";
 import * as finalization from "./controlled-text-finalize";
-function fixture() {
+import { createControlledVideoPlanRoot } from "../../../test/phase30/pinned-video-plan-fixture";
+import { createColdVideoProcessor } from "../../../test/phase30/cold-video-processor-fixture";
+import { resolveVideoFinalizationProfiles } from "./video-finalization-profile";
+function fixture<F extends "IMAGE" | "VIDEO" = "IMAGE">(format: F = "IMAGE" as F) {
   const d = JSON.parse(
       JSON.stringify(
         validatePinnedDeclarations(
-          createPinnedPlanOptions(createControlledImagePlanRoot()),
+          createPinnedPlanOptions(format === "VIDEO" ? createControlledVideoPlanRoot() : createControlledImagePlanRoot()),
         )!,
       ),
     ),
     p = lowerPinnedRequestPlan(d),
-    processor = new ImageProcessor({
+    processor = format === "VIDEO" ? createColdVideoProcessor() : new ImageProcessor({
       workerFile: resolve("never-dispatched.js"),
     }),
-    resolved = resolveImageFinalizationProfiles(d, p, processor),
+    resolved = format === "VIDEO" ? resolveVideoFinalizationProfiles(d,p,processor as ReturnType<typeof createColdVideoProcessor>) : resolveImageFinalizationProfiles(d, p, processor as ImageProcessor),
     profile = resolved.entries[0];
   const op = p.prepared.bindings!.operations.find(
     (o) => o.key === profile.operationKey,
@@ -62,8 +65,8 @@ function fixture() {
     return { handle: h, active };
   });
   const connect = jest.fn();
-  const C = (finalization as any).ControlledImageFinalizations;
-  const manager = new C({ connect }, d, p, processor, source, original);
+  const C = format === "VIDEO" ? finalization.ControlledVideoFinalizations : finalization.ControlledImageFinalizations;
+  const manager = new (C as any)({ connect }, d, p, processor, source, original);
   const facts = {
     actorId: profile.actorId,
     sessionId: profile.sessionId,
@@ -72,7 +75,7 @@ function fixture() {
   return {
     d,
     p,
-    processor,
+    processor: processor as F extends "IMAGE" ? ImageProcessor : ReturnType<typeof createColdVideoProcessor>,
     resolved,
     profile,
     h,
@@ -228,7 +231,7 @@ function projectLedger(
         slot_count: 8,
         processing_attempts: 1,
         finalization_mode: "PRODUCER",
-        finalization_format: "IMAGE",
+        finalization_format: e.format,
         source_upload_mode: null,
         ingress_bytes: "0",
         egress_bytes: "0",
@@ -260,7 +263,7 @@ function projectLedger(
     attachment: [
       {
         state: "PENDING",
-        format: "IMAGE",
+        format: e.format,
         init_fingerprint: e.initiationFingerprint,
         lease_owner: e.processingOwner,
       },
@@ -463,4 +466,24 @@ it("pins the configured IMAGE factory to original declaration, lowering and proc
     manager.issue(f.h, f.facts, new AbortController().signal),
   ).toThrow();
   expect(connect).not.toHaveBeenCalled();
+});
+it.each([3145728,3145729])("enforces exact VIDEO normalized claim cap before provider registration: %i",async bytes=>{
+  const f=fixture("VIDEO");projectLedger(f);const ctx=f.manager.issue(f.h,f.facts,new AbortController().signal);
+  await f.manager.run(ctx,{actorId:f.facts.actorId,attachmentId:f.h.attachmentId},async()=>{},async(a:any)=>{
+    await a.claim(async()=>1);const p=a.artifacts.normalized,locator={attachmentId:f.h.attachmentId,objectId:p.objectId,attemptId:p.attemptId,kind:"normalized" as const};
+    const authority=createPutSupervisionAuthority(locator,()=>{},p.supervisionIdentity);
+    const claim={attachmentId:f.h.attachmentId,objectId:p.objectId,claimId:p.claimId,leaseOwner:f.profile.processingOwner,attachmentVersion:1,objectVersion:1,supervisionId:p.supervisionId,
+      manifest:{locator,sizeBytes:bytes,sha256:"a".repeat(64)}};
+    if(bytes>3145728)expect(()=>a.registerClaim(claim,authority.handle)).toThrow();else expect(()=>a.registerClaim(claim,authority.handle)).not.toThrow();
+    authority.handle.release();
+  });
+});
+it("memoizes the configured VIDEO factory only for original declaration, lowering and genuine processor identities",()=>{
+  const f=fixture("VIDEO"),ledger=new RunLedger({connect:jest.fn()} as any);
+  const create=(ledger as any).controlledVideoFinalizations;expect(typeof create).toBe("function");
+  const manager=create.call(ledger,f.d,f.p,f.processor);expect(create.call(ledger,f.d,f.p,f.processor)).toBe(manager);
+  expect(()=>create.call(ledger,JSON.parse(JSON.stringify(f.d)),f.p,f.processor)).toThrow();
+  expect(()=>create.call(ledger,f.d,JSON.parse(JSON.stringify(f.p)),f.processor)).toThrow();
+  expect(()=>create.call(ledger,f.d,f.p,createColdVideoProcessor())).toThrow();
+  expect(()=>manager.issue({...f.h},f.facts,new AbortController().signal)).toThrow();expect(f.connect).not.toHaveBeenCalled();
 });

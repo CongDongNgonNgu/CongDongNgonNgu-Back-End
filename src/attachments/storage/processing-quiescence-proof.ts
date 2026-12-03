@@ -6,6 +6,9 @@ import {
   type ProcessedImage,
 } from "../processing/image-processor";
 import { Readable } from "node:stream";
+import { ControlledVideoProcessor, isControlledVideoProcessor, type ControlledVideoInvocation } from "../video-processing/controlled-video-processor";
+import type { ProcessedVideo } from "../video-processing/video-processor";
+import type { VideoCommandTicket, VideoCommandRequest } from "../video-processing/video-command-admission";
 import { AttachmentStorageError } from "./attachment-storage.port";
 import {
   originalPutState,
@@ -73,16 +76,30 @@ export interface ImageProcessingObservationOptions extends ProcessingObservation
   processor: ImageProcessor;
   admitNative: () => Promise<number>;
 }
+export interface VideoProcessingGate {
+  readonly phase: "WORKER_BROKER" | "WORKER" | "NATIVE_BROKER" | "NATIVE_COMMAND";
+  readonly deadline: number;
+  readonly ticket?: VideoCommandTicket;
+  readonly request?: Readonly<VideoCommandRequest>;
+}
+export interface VideoProcessingObservationScope extends Omit<ImageProcessingObservationScope, "runImage"> {
+  runVideo(bytes: Buffer, declaration: { filename: string; mime: string }): Promise<ProcessedVideo>;
+}
+export interface VideoProcessingObservationOptions extends ProcessingObservationOptions {
+  processor: ControlledVideoProcessor;
+  admitNative: (gate: Readonly<VideoProcessingGate>) => Promise<number>;
+}
 interface NativeFacts {
   state: "ISSUED" | "STARTED" | "SETTLED" | "UNSENT";
-  deadline: ImageProcessor["observationDeadline"];
-  prepare: ImageProcessor["prepareObserved"];
-  run: ImageProcessor["runObserved"];
-  retire: ImageProcessor["retireObserved"];
-  verify: ImageProcessor["verifyObserved"];
+  deadline: (deadline: number) => number;
+  prepare: (bytes: Buffer, declaration: { filename: string; mime: string }, options: { owner: object; signal: AbortSignal; deadline: number; admitSpawn: () => Promise<number> }) => object;
+  run: (invocation: object) => Promise<ProcessedImage | ProcessedVideo>;
+  retire: (invocation: object) => void;
+  verify: (invocation: object, owner: object, purpose: "SUCCESS" | "RETIREMENT", result?: ProcessedImage | ProcessedVideo) => boolean;
+  original?: (invocation: object) => Promise<unknown>;
   admit: () => Promise<number>;
-  invocation?: ObservedImageInvocation;
-  result?: ProcessedImage;
+  invocation?: object;
+  result?: ProcessedImage | ProcessedVideo;
   quiet: boolean;
 }
 // Capture actual implementation methods, never caller-overridden promise adapters.
@@ -93,6 +110,7 @@ const imageMethods = Object.freeze({
   retire: ImageProcessor.prototype.retireObserved,
   verify: ImageProcessor.prototype.verifyObserved,
 });
+const videoMethods = Object.freeze({ prepare: ControlledVideoProcessor.prototype.prepareObserved, run: ControlledVideoProcessor.prototype.runObserved, retire: ControlledVideoProcessor.prototype.retireObserved, verify: ControlledVideoProcessor.prototype.verifyObserved, original: ControlledVideoProcessor.prototype.observeOriginal });
 export interface ProcessingObservationOptions {
   owner: object;
   source: AttachmentStoredObject;
@@ -124,11 +142,13 @@ interface Entry {
   response: boolean;
   bodySeen: boolean;
   bodyClosed: boolean;
+  bodyEnded?: boolean;
+  bodyFailed?: boolean;
   successful: boolean;
   expected: Readonly<AttachmentStoredObject>;
 }
 interface Facts {
-  profile: "TEXT" | "IMAGE";
+  profile: "TEXT" | "IMAGE" | "VIDEO";
   requiredSlots: readonly ProcessingReadSlot[];
   native?: NativeFacts;
   thumbnail?: Readonly<AttachmentStoredObject>;
@@ -181,7 +201,7 @@ const sameReceipt = (a: AttachmentStoredObject, b: AttachmentStoredObject) =>
 function receipt(
   value: AttachmentStoredObject,
   kind: "source" | "normalized" | "thumbnail",
-  profile: "TEXT" | "IMAGE" = "TEXT",
+  profile: "TEXT" | "IMAGE" | "VIDEO" = "TEXT",
 ): Readonly<AttachmentStoredObject> {
   const id = (v: unknown) =>
     typeof v === "string" &&
@@ -200,7 +220,7 @@ function receipt(
     !Number.isSafeInteger(value.sizeBytes) ||
     value.sizeBytes < 1 ||
     value.sizeBytes >
-      (profile === "TEXT" ? 65536 : kind === "thumbnail" ? 262144 : 4194304) ||
+      (profile === "TEXT" ? 65536 : kind === "thumbnail" ? 262144 : profile === "VIDEO" ? 3145728 : 4194304) ||
     !/^[a-f0-9]{64}$/.test(value.sha256) ||
     typeof value.version !== "string" ||
     !/^[\x21-\x7e]{1,256}$/.test(value.version)
@@ -261,9 +281,10 @@ export function createImageProcessingObservationScope(
 ): ImageProcessingObservationScope {
   return createScope(options, "IMAGE") as ImageProcessingObservationScope;
 }
+export function createVideoProcessingObservationScope(options: VideoProcessingObservationOptions): VideoProcessingObservationScope { return createScope(options, "VIDEO") as VideoProcessingObservationScope; }
 function createScope(
-  options: ProcessingObservationOptions | ImageProcessingObservationOptions,
-  profile: "TEXT" | "IMAGE",
+  options: ProcessingObservationOptions | ImageProcessingObservationOptions | VideoProcessingObservationOptions,
+  profile: "TEXT" | "IMAGE" | "VIDEO",
 ): ProcessingObservationScope {
   if (
     !options ||
@@ -278,7 +299,7 @@ function createScope(
     "deadline",
     "signal",
     "admit",
-    ...(profile === "IMAGE" ? ["processor", "admitNative"] : []),
+    ...(profile !== "TEXT" ? ["processor", "admitNative"] : []),
   ];
   if (
     Reflect.ownKeys(options).length !== names.length ||
@@ -306,8 +327,8 @@ function createScope(
     return fail();
   if (owners.has(own.owner as object)) return fail();
   if (
-    profile === "IMAGE" &&
-    (!(own.processor instanceof ImageProcessor) ||
+    profile !== "TEXT" &&
+    (!((profile === "IMAGE" && own.processor instanceof ImageProcessor) || (profile === "VIDEO" && own.processor instanceof ControlledVideoProcessor && isControlledVideoProcessor(own.processor))) ||
       typeof own.admitNative !== "function")
   )
     return fail();
@@ -316,7 +337,7 @@ function createScope(
     owner: own.owner,
     source: receipt(own.source as AttachmentStoredObject, "source", profile),
     profile,
-    requiredSlots: profile === "IMAGE" ? imageSlots : slots,
+    requiredSlots: profile !== "TEXT" ? imageSlots : slots,
     derivatives: new Map(),
     deadline: own.deadline,
     signal: AbortSignal.any([own.signal, abort.signal]),
@@ -336,11 +357,48 @@ function createScope(
       state: "ISSUED",
       quiet: false,
       deadline: imageMethods.deadline.bind(processor),
-      prepare: imageMethods.prepare.bind(processor),
-      run: imageMethods.run.bind(processor),
-      retire: imageMethods.retire.bind(processor),
-      verify: imageMethods.verify.bind(processor),
+      prepare: (bytes, declaration, options) => imageMethods.prepare.call(processor, bytes, declaration, options),
+      run: invocation => imageMethods.run.call(processor, invocation as ObservedImageInvocation),
+      retire: invocation => imageMethods.retire.call(processor, invocation as ObservedImageInvocation),
+      verify: (invocation, owner, purpose, result) => imageMethods.verify.call(processor, invocation as ObservedImageInvocation, owner, purpose, result as ProcessedImage | undefined),
       admit: own.admitNative as () => Promise<number>,
+    };
+  }
+  if (profile === "VIDEO") {
+    const processor = own.processor as ControlledVideoProcessor;
+    const admit = own.admitNative as VideoProcessingObservationOptions["admitNative"];
+    let phase = 0, activeTicket: VideoCommandTicket | undefined, activeRequest: Readonly<VideoCommandRequest> | undefined;
+    const seen = new WeakSet<object>();
+    const kinds = ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE", "NORMALIZE", "OUTPUT_PROBE", "OUTPUT_DECODE", "THUMBNAIL", "THUMBNAIL_DECODE"];
+    const fresh = async (kind: VideoProcessingGate["phase"], deadline: number, ticket?: VideoCommandTicket, request?: Readonly<VideoCommandRequest>) => {
+      forward(f);
+      const expected = phase < 2 ? phase === 0 ? "WORKER_BROKER" : "WORKER" : phase % 2 === 0 ? "NATIVE_BROKER" : "NATIVE_COMMAND";
+      if (kind !== expected || phase >= 22 || typeof deadline !== "number" || !Number.isFinite(deadline) || deadline > f.deadline || performance.now() >= deadline) return fail();
+      if (phase >= 2) {
+        const sequence = Math.floor((phase - 2) / 2);
+        if (!ticket || !request || request.kind !== kinds[sequence] || request.sequence !== sequence || !/^[a-f0-9]{64}$/.test(request.nonce)) return fail();
+        if (kind === "NATIVE_BROKER") { if (seen.has(ticket)) return fail(); seen.add(ticket); activeTicket = ticket; activeRequest = request; }
+        else if (ticket !== activeTicket || request !== activeRequest) return fail();
+      }
+      phase++;
+      const limit = await admit(Object.freeze({ phase: kind, deadline, ...(ticket ? { ticket, request } : {}) }));
+      forward(f);
+      if (typeof limit !== "number" || !Number.isFinite(limit) || limit > deadline || performance.now() >= limit) return fail();
+      return limit;
+    };
+    f.native = {
+      state: "ISSUED", quiet: false, deadline: external => Math.min(external, performance.now() + 15000),
+      prepare: (bytes, declaration, options) => videoMethods.prepare.call(processor, bytes, declaration, {
+        owner: options.owner, signal: options.signal, deadline: options.deadline,
+        admitWorkerBroker: () => fresh("WORKER_BROKER", options.deadline), admitWorker: () => fresh("WORKER", options.deadline),
+        admitNativeBroker: (ticket, request, deadline) => fresh("NATIVE_BROKER", deadline, ticket, request),
+        admitNativeCommand: (ticket, request, deadline) => fresh("NATIVE_COMMAND", deadline, ticket, request),
+      }),
+      run: invocation => videoMethods.run.call(processor, invocation as ControlledVideoInvocation),
+      retire: invocation => videoMethods.retire.call(processor, invocation as ControlledVideoInvocation),
+      verify: (invocation, owner, purpose, result) => (purpose !== "SUCCESS" || phase === 22) && videoMethods.verify.call(processor, invocation as ControlledVideoInvocation, owner, purpose, result as ProcessedVideo | undefined),
+      original: invocation => videoMethods.original.call(processor, invocation as ControlledVideoInvocation),
+      admit: async () => f.deadline,
     };
   }
   const retryNative = () => {
@@ -371,7 +429,7 @@ function createScope(
     forward(f);
     if (
       (kind === "normalized" ? f.normalized : f.thumbnail) ||
-      (kind === "thumbnail" && profile !== "IMAGE") ||
+      (kind === "thumbnail" && profile === "TEXT") ||
       claim.manifest.locator.kind !== kind ||
       claim.attachmentId !== f.source.locator.attachmentId ||
       claim.manifest.locator.attachmentId !== claim.attachmentId ||
@@ -381,7 +439,7 @@ function createScope(
       !verifyPutLocalClosure(claim, handle, closure)
     )
       return fail();
-    if (profile === "IMAGE") {
+    if (profile !== "TEXT") {
       if (!nativeSuccess()) return fail();
       const bytes = f.native!.result![kind];
       if (
@@ -443,14 +501,14 @@ function createScope(
     if (f.quiet) return f.quiet;
     if (typeof localClosed !== "function")
       return Promise.reject(new AttachmentStorageError("CONFLICT"));
-    if (profile === "IMAGE" && purpose === "SUCCESS" && !imageSuccessReady()) {
+    if (profile !== "TEXT" && purpose === "SUCCESS" && !imageSuccessReady()) {
       const quiet = seal(localClosed, "RETIREMENT");
       void quiet.catch(() => undefined);
       return Promise.reject(new AttachmentStorageError("CONFLICT"));
     }
     f.sealed = true;
     f.sealPurpose = purpose;
-    if (profile === "IMAGE" && purpose === "RETIREMENT") retryNative();
+    if (profile !== "TEXT" && purpose === "RETIREMENT") retryNative();
     f.localPending = true;
     f.quiet = new Promise((resolve, reject) => {
       f.resolve = resolve;
@@ -560,17 +618,17 @@ function createScope(
       }
     },
     seal: (localClosed: () => Promise<void>) => seal(localClosed, "RETIREMENT"),
-    ...(profile === "IMAGE"
+    ...(profile !== "TEXT"
       ? {
-          runImage: async (
+          [profile === "VIDEO" ? "runVideo" : "runImage"]: async (
             bytes: Buffer,
             declaration: { filename: string; mime: string },
-          ): Promise<ProcessedImage> => {
+          ): Promise<ProcessedImage | ProcessedVideo> => {
             const n = f.native!;
             forward(f);
             if (n.state !== "ISSUED") return fail();
             n.state = "STARTED";
-            let actual: Promise<ProcessedImage> | undefined;
+            let actual: Promise<ProcessedImage | ProcessedVideo> | undefined;
             try {
               const get = f.reads.get("SOURCE_GET");
               if (
@@ -579,6 +637,7 @@ function createScope(
                 !get.successful ||
                 !get.bodySeen ||
                 !get.bodyClosed ||
+                (profile === "VIDEO" && (!get.bodyEnded || get.bodyFailed)) ||
                 !Buffer.isBuffer(bytes) ||
                 bytes.length !== f.source.sizeBytes ||
                 createHash("sha256").update(bytes).digest("hex") !==
@@ -604,7 +663,11 @@ function createScope(
               });
               // Only settlement of the captured original task can close native
               // bookkeeping. Foreground cancellation must not impersonate it.
-              actual = n.run(n.invocation).then(
+              const original = n.original?.(n.invocation);
+              const run = n.run(n.invocation);
+              // Foreground rejection never settles the original process/cleanup task.
+              const outcome = run.then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }));
+              actual = (original ? Promise.all([outcome, original]).then(([result]) => result) : outcome).then(result => { if (!result.ok) throw result.error; return result.value; }).then(
                 (result) => {
                   n.result = result;
                   n.state = "SETTLED";
@@ -656,7 +719,9 @@ function createScope(
                   )
                     stop();
                 });
-                const result = await Promise.race([actual, foreground]);
+                const earlyFailure = run.then(() => new Promise<never>(() => {}));
+                void actual.catch(() => {});
+                const result = await Promise.race([actual, foreground, earlyFailure]);
                 forward(f);
                 return result;
               } finally {
@@ -730,7 +795,7 @@ export function verifyProcessingQuiescence(
   if (purpose !== "SUCCESS") return false;
   return (
     !!f.normalized &&
-    (f.profile !== "IMAGE" ||
+    (f.profile === "TEXT" ||
       (f.sealPurpose === "SUCCESS" &&
         !!f.thumbnail &&
         !!f.native?.invocation &&
@@ -813,6 +878,14 @@ export function processingReadResponse(
     e.bodySeen = true;
     e.bodyClosed = false;
     if (body instanceof Readable) {
+      if (e.scope.profile === "VIDEO" && e.slot === "SOURCE_GET") {
+        const ended = () => { e.bodyEnded = true; changed(e.scope); };
+        const failed = () => { e.bodyFailed = true; changed(e.scope); };
+        // Registered on the exact original response before consumer iteration.
+        // Existing getter state or destroy/close does not supply a past EOF.
+        body.once("end", ended); body.once("error", failed);
+        body.once("close", () => { body.removeListener("end", ended); body.removeListener("error", failed); });
+      }
       if (body.closed) e.bodyClosed = true;
       else
         body.once("close", () => {

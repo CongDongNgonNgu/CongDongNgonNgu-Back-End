@@ -1,3 +1,6 @@
+import { syntheticMp4 } from "../video/synthetic-fixtures";
+import { validateMp4Structure } from "../video/mp4";
+import { stripImageMetadata } from "../processing/strip-image-metadata";
 import { randomUUID, createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import type { PoolClient } from "pg";
@@ -105,26 +108,31 @@ it("snapshots original moderation for an IMAGE-only installation", async () => {
   expect(original).toHaveBeenCalledTimes(1);
   expect(policy.review).not.toHaveBeenCalled();
 });
-async function imageExecution(rowFormat = "IMAGE") {
+async function imageExecution(rowFormat = "IMAGE", selectedFormat: "IMAGE" | "VIDEO" = "IMAGE") {
   const sharp = (await import("sharp")).default,
-    bytes = await sharp({
+    imageBytes = await sharp({
       create: { width: 2, height: 2, channels: 3, background: "red" },
     })
       .png()
       .toBuffer(),
-    webp = await sharp(bytes).webp().toBuffer();
+    webp = await sharp(imageBytes).webp().toBuffer();
+  const bytes = selectedFormat === "VIDEO" ? Buffer.from(syntheticMp4.videoOnly.base64,"base64") : imageBytes;
+  const metadata = selectedFormat === "VIDEO" ? validateMp4Structure(bytes,{filename:"x.mp4",mime:"video/mp4"}) : undefined;
+  const jpeg = selectedFormat === "VIDEO" ? stripImageMetadata(await sharp(imageBytes).jpeg().toBuffer(),"jpeg").bytes : webp;
   const result = {
-    normalized: webp,
-    thumbnail: webp,
-    width: 2,
-    height: 2,
+    normalized: selectedFormat === "VIDEO" ? Buffer.from(bytes) : webp,
+    thumbnail: jpeg,
+    width: metadata?.width ?? 2,
+    height: metadata?.height ?? 2,
+    durationSeconds: metadata?.durationSeconds ?? 1,
+    nativeRssObserved: selectedFormat === "VIDEO",
     thumbnailWidth: 2,
     thumbnailHeight: 2,
     peakRssBytes: 1000000,
   };
   const client = {
     query: jest.fn(async () => ({
-      rows: [{ declared_mime: "image/png", lease_owner: null }],
+      rows: [{ declared_mime: selectedFormat === "VIDEO" ? "video/mp4" : "image/png", lease_owner: null }],
       rowCount: 1,
     })),
   } as unknown as PoolClient;
@@ -156,6 +164,7 @@ async function imageExecution(rowFormat = "IMAGE") {
     });
   const scope = {
     runImage: jest.fn(async () => result),
+    runVideo: jest.fn(async () => result),
     observeModeration: async (work: () => Promise<string>) => work(),
     readTicket: jest.fn((slot: string) => slot),
     bindNormalized: jest.fn(),
@@ -164,7 +173,7 @@ async function imageExecution(rowFormat = "IMAGE") {
     sealSuccess: jest.fn(async () => ({})),
   };
   const access = {
-    format: "IMAGE",
+    format: selectedFormat,
     ids: { processingOwner: "owner", ...tuples.normalized },
     artifacts: tuples,
     scope,
@@ -195,8 +204,8 @@ async function imageExecution(rowFormat = "IMAGE") {
   const service = new AttachmentFinalizeService(
       {} as any,
       storage as any,
-      caps,
-      { controlledImages: {}, imageProcessor: { process: ordinary } } as any,
+      { ...caps, video: selectedFormat === "VIDEO" },
+      { ...(selectedFormat === "VIDEO" ? {controlledVideos:{}} : {controlledImages:{}}), imageProcessor: { process: ordinary }, videoProcessor: { process: ordinary } } as any,
     ),
     internals = service as any;
   internals.quotas.consumeRead = jest.fn(async () => {});
@@ -213,7 +222,7 @@ async function imageExecution(rowFormat = "IMAGE") {
       id: "attachment",
       format: rowFormat,
       state: "PENDING",
-      display_filename: "x.png",
+      display_filename: selectedFormat === "VIDEO" ? "x.mp4" : "x.png",
     } as never);
   jest
     .spyOn(drafts, "readDraftStatus")
@@ -379,4 +388,21 @@ it("denies disabled IMAGE capability before claiming resources despite a genuine
   );
   expect(f.internals.ledger.claimProcessing).not.toHaveBeenCalled();
   expect(f.scope.runImage).not.toHaveBeenCalled();
+});
+
+it("uses only the original VIDEO scope with exact planned MP4/JPEG pair and five observed reads", async () => {
+ const f=await imageExecution("VIDEO","VIDEO"); await f.internals.execute(request(),f.access);
+ expect(f.scope.runVideo).toHaveBeenCalledTimes(1);expect(f.scope.runImage).not.toHaveBeenCalled();expect(f.ordinary).not.toHaveBeenCalled();
+ expect(f.bind.mock.calls.map(call=>call[2])).toEqual([f.access.artifacts.normalized.supervisionIdentity,f.access.artifacts.thumbnail.supervisionIdentity]);
+ expect(f.access.admitPut.mock.calls).toEqual([["normalized"],["thumbnail"]]);
+ expect(f.scope.bindNormalized).toHaveBeenCalledTimes(1);expect(f.scope.bindThumbnail).toHaveBeenCalledTimes(1);
+ expect(f.scope.readTicket.mock.calls.map(call=>call[0])).toEqual(["SOURCE_PREFLIGHT_HEAD","SOURCE_GET","SOURCE_PUBLICATION_HEAD","NORMALIZED_PUBLICATION_HEAD","THUMBNAIL_PUBLICATION_HEAD"]);
+ expect(f.scope.sealSuccess).toHaveBeenCalledTimes(1);expect(f.scope.seal).not.toHaveBeenCalled();
+});
+it("does not fall back to ordinary VIDEO processing or allocate artifacts after original VIDEO failure",async()=>{
+ const f=await imageExecution("VIDEO","VIDEO"),error=Error("ORIGINAL_VIDEO_FAILED");f.scope.runVideo.mockRejectedValueOnce(error);
+ await expect(f.internals.execute(request(),f.access)).rejects.toBe(error);expect(f.access.failure).toHaveBeenCalledTimes(1);expect(f.ordinary).not.toHaveBeenCalled();expect(f.bind).not.toHaveBeenCalled();
+});
+it.each(["TEXT","IMAGE"])("rejects %s row under VIDEO context before process or allocation",async format=>{
+ const f=await imageExecution(format,"VIDEO");await expect(f.internals.execute(request(),f.access)).rejects.toThrow();expect(f.scope.runVideo).not.toHaveBeenCalled();expect(f.internals.ledger.prepareArtifacts).not.toHaveBeenCalled();
 });
