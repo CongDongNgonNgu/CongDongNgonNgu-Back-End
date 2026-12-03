@@ -11,7 +11,7 @@ import {parseCleanupPreparation,validateCleanupPreparation} from './internal-cle
 import {ControlledSourceUploads} from './controlled-source-upload';
 import type {ControlledInitiationContext,ControlledInitiationAccess,ControlledInitiationProjection,InitiationAttemptPlan,InitiationMode} from '../initiation/controlled-initiation.port';
 import {parseControlTuple,type ControlTuple} from './activation-control';
-import type {Pool, PoolClient} from 'pg';
+import type {SqlPool, SqlClient} from "../../common/sql.port";
 import {RUN_LIMITS,SLOT_ROLES} from './run-ledger-schema';
 export {RUN_LIMITS} from './run-ledger-schema';
 type Role=typeof SLOT_ROLES[number];
@@ -149,9 +149,9 @@ export class RunLedger {
  controlledTextFinalizations():ControlledTextFinalizations{return this.finalizationExecutor??=new ControlledTextFinalizations(this.pool,this.controlledSourceUploads(),handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});}
  private sourceExecutor?:ControlledSourceUploads;
  controlledSourceUploads():ControlledSourceUploads{return this.sourceExecutor??=new ControlledSourceUploads(this.pool,handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});}
- constructor(private readonly pool:Pool){}
- private async transaction<T>(work:(client:PoolClient)=>Promise<T>):Promise<T>{
-  let client:PoolClient|undefined;
+ constructor(private readonly pool:SqlPool){}
+ private async transaction<T>(work:(client:SqlClient)=>Promise<T>):Promise<T>{
+  let client:SqlClient|undefined;
   try{client=await this.pool.connect();await client.query('BEGIN');
    await client.query("SET LOCAL statement_timeout='3000ms'");await client.query("SET LOCAL lock_timeout='2000ms'");
    const value=await work(client);await client.query('COMMIT');return value;
@@ -380,9 +380,9 @@ export class RunLedger {
  continueInitiation<T, R>(
    context: ControlledInitiationContext,
    input: { actorId: string; fingerprint: string },
-   rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+   rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
    domain: (
-     client: PoolClient,
+     client: SqlClient,
      access: ControlledInitiationAccess,
    ) => Promise<T>,
    projection: ControlledInitiationProjection<R>,
@@ -391,18 +391,18 @@ export class RunLedger {
  continueInitiation<T>(
    context: ControlledInitiationContext,
    input: { actorId: string; fingerprint: string },
-   rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+   rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
    domain: (
-     client: PoolClient,
+     client: SqlClient,
      access: ControlledInitiationAccess,
    ) => Promise<T>,
  ): Promise<T>;
  async continueInitiation<T, R>(
    context: ControlledInitiationContext,
    input: { actorId: string; fingerprint: string },
-   rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+   rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
    domain: (
-     client: PoolClient,
+     client: SqlClient,
      access: ControlledInitiationAccess,
    ) => Promise<T>,
    projectionInput?: ControlledInitiationProjection<R>,
@@ -437,7 +437,7 @@ export class RunLedger {
    }
    const h = this.requireMatchedBoundOperation(facts.handle),
      active = this.matchedBindings.get(h)!.active;
-   const locked = async (client: PoolClient) => {
+   const locked = async (client: SqlClient) => {
      if (
        !(
          await client.query(

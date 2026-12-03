@@ -5,7 +5,7 @@ import {
   type ControlledCleanupJob,
 } from "../attachment-object-ledger";
 import { AttachmentLifecycleLedger } from "../lifecycle/attachment-lifecycle-ledger";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import type {
   BoundOperation,
   MatchedBoundOperation,
@@ -80,10 +80,10 @@ export interface SourceUploadAccess {
   readonly initiationFingerprint: string;
   assertForward(): void;
   /** Trusted existing receipt SQL; retains its exact settled version only after acknowledged COMMIT. */
-  recordSourceReceipt<T>(work: (client: PoolClient) => Promise<T>): Promise<T>;
+  recordSourceReceipt<T>(work: (client: SqlClient) => Promise<T>): Promise<T>;
   /** Called only after the real bounded upload/spool callback has completely closed. */
   captureQuiescence(closed: () => Promise<void>): Promise<void>;
-  publishPending<T>(work: (client: PoolClient) => Promise<T>): Promise<T>;
+  publishPending<T>(work: (client: SqlClient) => Promise<T>): Promise<T>;
   /** Cleanup-only historical adoption; never renews forward authority or returns a DTO. */
   reconcilePending(): Promise<boolean>;
   terminalize(
@@ -91,7 +91,7 @@ export interface SourceUploadAccess {
     settleWithoutObject: boolean,
   ): Promise<void>;
   stage<T>(
-    work: (client: PoolClient, fresh: () => Promise<void>) => Promise<T>,
+    work: (client: SqlClient, fresh: () => Promise<void>) => Promise<T>,
     beforeCommit?: () => void,
   ): Promise<T>;
   registerClaim(
@@ -161,7 +161,7 @@ interface SourceCustody {
   source: Facts;
   retirementOperationKey?: string;
   terminalSnapshot?: { attachmentVersion: number; objectVersion: number };
-  inspect?: (client: PoolClient, owner?: string | null) => Promise<void>;
+  inspect?: (client: SqlClient, owner?: string | null) => Promise<void>;
   history?: Readonly<SourceReplayHistory>;
   fact?: SourcePutQuiescence;
   settled?: { version: number; receipt: AttachmentStoredObject };
@@ -183,7 +183,7 @@ export class ControlledSourceUploads {
     Facts
   >();
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     private readonly original: (handle: BoundOperation) => {
       handle: MatchedBoundOperation;
       active: ControlledActiveRun;
@@ -463,7 +463,7 @@ export class ControlledSourceUploads {
   }
   async verifyFinalizationSource(
     custody: SourceFinalizationCustody,
-    client: PoolClient,
+    client: SqlClient,
     owned: boolean,
   ): Promise<void> {
     const f = this.finalizations.get(custody);
@@ -524,7 +524,7 @@ export class ControlledSourceUploads {
       source.busy = true;
       const f = source.source,
         h = f.handle;
-      let c: PoolClient | undefined;
+      let c: SqlClient | undefined;
       try {
         c = await this.pool.connect();
         await c.query("BEGIN");
@@ -726,7 +726,7 @@ export class ControlledSourceUploads {
         return fail();
     };
     const stage = async <R>(
-      callback: (c: PoolClient, fresh: () => Promise<void>) => Promise<R>,
+      callback: (c: SqlClient, fresh: () => Promise<void>) => Promise<R>,
       beforeCommit?: () => void,
       afterCommit?: () => void,
       opaqueCommit = false,
@@ -843,7 +843,7 @@ export class ControlledSourceUploads {
         c.release();
       }
     };
-    const sourceSnapshot = async (c: PoolClient) => {
+    const sourceSnapshot = async (c: SqlClient) => {
       if (!registered) return fail();
       const o = (
         await c.query(
@@ -881,7 +881,7 @@ export class ControlledSourceUploads {
       });
     };
     const pendingPredicate = async (
-      c: PoolClient,
+      c: SqlClient,
       owner: string | null = null,
     ) => {
       if (
@@ -996,7 +996,7 @@ export class ControlledSourceUploads {
         return fail();
       if (!custody.fact) return false;
       custody.busy = true;
-      let c: PoolClient | undefined;
+      let c: SqlClient | undefined;
       try {
         c = await this.pool.connect();
         await c.query("BEGIN");
@@ -1081,7 +1081,7 @@ export class ControlledSourceUploads {
       sha256: f.inputSha256,
       initiationFingerprint: f.initiationFingerprint,
       stage,
-      recordSourceReceipt: async <R>(work: (c: PoolClient) => Promise<R>) => {
+      recordSourceReceipt: async <R>(work: (c: SqlClient) => Promise<R>) => {
         if (!registered || custody.settled || custody.busy) return fail();
         custody.busy = true;
         let snapshot: SourceCustody["settled"];
@@ -1130,7 +1130,7 @@ export class ControlledSourceUploads {
           custody.busy = false;
         }
       },
-      publishPending: async <R>(work: (c: PoolClient) => Promise<R>) => {
+      publishPending: async <R>(work: (c: SqlClient) => Promise<R>) => {
         if (
           custody.busy ||
           custody.state !== "QUIESCED_UNPUBLISHED" ||

@@ -1,3 +1,4 @@
+import type {SqlClient,SqlPool} from '../../common/sql.port';
 import { Pool, Client } from "pg";
 import type { QueryResult, QueryResultRow } from "pg";
 import { EventEmitter } from "node:events";
@@ -13,7 +14,7 @@ const constructPool = Pool,
   clientQuery = Client.prototype.query,
   clientEnd = Client.prototype.end,
   on = EventEmitter.prototype.on;
-export interface DiagnosticPgClient {
+export interface DiagnosticPgClient extends SqlClient {
   query<R extends QueryResultRow = QueryResultRow>(
     text: string,
     values?: unknown[],
@@ -22,7 +23,7 @@ export interface DiagnosticPgClient {
   release(error?: Error | boolean): void;
 }
 /** Deliberately NOT a Pool: no callback/config queries, raw clients, end or mutable driver API. */
-export interface DiagnosticPgSql {
+export interface DiagnosticPgSql extends SqlPool<DiagnosticPgClient> {
   connect(signal?: AbortSignal): Promise<DiagnosticPgClient>;
   query<R extends QueryResultRow = QueryResultRow>(
     text: string,
@@ -74,6 +75,7 @@ function foreground<T>(actual: Promise<T>, signal?: AbortSignal): Promise<T> {
 /** Dedicated trusted diagnostic-startup resource owner. Construction performs no connection. */
 export function createDiagnosticPgOwner(options: { connectionString: string }) {
   if (
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
     !options ||
     typeof options !== "object" ||
     types.isProxy(options) ||

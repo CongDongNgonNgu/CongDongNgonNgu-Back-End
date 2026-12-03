@@ -1,4 +1,4 @@
-﻿import type { PoolClient } from "pg";
+﻿import type { SqlClient } from "../../common/sql.port";
 import { ATTACHMENT_LIMITS as L } from "../attachment-policy";
 export interface AttachmentRetentionResult {
   admissionsPurged: number;
@@ -24,7 +24,7 @@ const invalid = (): never => {
  */
 export class AttachmentRetentionLedger {
   async purge(
-    client: PoolClient,
+    client: SqlClient,
     limit: number = L.cleanupBatch,
   ): Promise<AttachmentRetentionResult> {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > L.cleanupBatch)

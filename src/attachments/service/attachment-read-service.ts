@@ -1,7 +1,7 @@
 import {ControlledAttachmentReads,type ControlledMetadataContext,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
 import type {TransferObservedAttachmentStorage} from "../storage/attachment-storage.port";
 import type { ControlledInitiationContext } from "../initiation/controlled-initiation.port";
-﻿import type { Pool } from "pg";
+﻿import type { SqlPool } from "../../common/sql.port";
 import type { Readable } from "node:stream";
 import { SessionFailure } from "../../auth/session/session.service";
 import { transaction } from "../../study-groups/study-group.store";
@@ -50,7 +50,7 @@ export interface AttachmentReadResponse {
  * this service; no URLs or source-byte fallback are returned. */
 export class AttachmentReadService {
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     private readonly storage: AttachmentStorage,
     private readonly quotas = new AttachmentQuotaLedger(),
     private readonly lifecycle = new AttachmentLifecycleLedger(),

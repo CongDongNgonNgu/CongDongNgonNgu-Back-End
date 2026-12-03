@@ -1,4 +1,4 @@
-import type {PoolClient} from 'pg';
+import type {SqlClient} from "../../common/sql.port";
 import {authorizeBoundParent,opaqueAttachmentAuthorizationError,type AttachmentBoundParent} from '../authorization/attachment-authorization';
 import {readDraftStatus,projectDraft,type DraftRow,type AttachmentDraftStatus} from '../initiation/attachment-draft-repository';
 import {assertParentBudget,AttachmentPolicyError,type AttachmentFormat} from '../attachment-policy';
@@ -13,7 +13,7 @@ function parent(binding:Binding):AttachmentBoundParent{
  return deny();
 }
 const uuid=(v:string)=>{if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v))deny();};
-async function lockBound(client:PoolClient,actor:string|null,id:string,constraint:AttachmentReadConstraint='CURRENT_PARENT'):Promise<DraftRow>{
+async function lockBound(client:SqlClient,actor:string|null,id:string,constraint:AttachmentReadConstraint='CURRENT_PARENT'):Promise<DraftRow>{
  if(constraint!=='CURRENT_PARENT'&&constraint!=='AUTHENTICATED_PUBLIC_COMMUNITY')return deny();
  if(constraint==='AUTHENTICATED_PUBLIC_COMMUNITY'&&actor===null)return deny();
  uuid(id);if(actor!==null)uuid(actor);
@@ -30,12 +30,12 @@ async function lockBound(client:PoolClient,actor:string|null,id:string,constrain
 /** Fresh exact-parent admission only. Caller owns the transaction, refreshes session
  * at HTTP admission, then releases SQL locks before bounded provider transfer.
  */
-export async function selectAttachmentMetadata(client:PoolClient,actor:string|null,id:string):Promise<AttachmentDraftStatus>{
+export async function selectAttachmentMetadata(client:SqlClient,actor:string|null,id:string):Promise<AttachmentDraftStatus>{
  uuid(id);const binding=(await client.query('SELECT 1 FROM attachment_bindings WHERE attachment_id=$1',[id])).rowCount;
  if(binding)return projectDraft(await lockBound(client,actor,id));
  if(!actor)return deny();return readDraftStatus(client,actor,id);
 }
-export async function admitAttachmentRead(client:PoolClient,actor:string|null,id:string,variant:'normalized'|'thumbnail',constraint:AttachmentReadConstraint='CURRENT_PARENT'):Promise<{format:AttachmentFormat;object:AttachmentStoredObject}>{
+export async function admitAttachmentRead(client:SqlClient,actor:string|null,id:string,variant:'normalized'|'thumbnail',constraint:AttachmentReadConstraint='CURRENT_PARENT'):Promise<{format:AttachmentFormat;object:AttachmentStoredObject}>{
  if(!['normalized','thumbnail'].includes(variant))return deny();
  const row=await lockBound(client,actor,id,constraint);if(row.format==='TEXT'&&variant==='thumbnail')return deny();
  // The selected derivative identity is write-once; never infer newest by timestamp.

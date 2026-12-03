@@ -1,4 +1,4 @@
-﻿import type { PoolClient } from "pg";
+﻿import type { SqlClient } from "../common/sql.port";
 import { ATTACHMENT_LIMITS } from "./attachment-policy";
 import type {
   AttachmentObjectLocator,
@@ -89,7 +89,7 @@ function snapshot(o: ObjectRow) {
  * Commit before provider I/O. Never settle uncertain writes from absence; never release quotas here.
  */
 export class AttachmentCleanupLedger {
-  private async locked(client: PoolClient, id: AttachmentCleanupIdentity) {
+  private async locked(client: SqlClient, id: AttachmentCleanupIdentity) {
     [id.attachmentId, id.objectId, id.jobId].forEach(uuid);
     const a = (
       await client.query<{state:string;format:string;source_object_id:string|null;normalized_object_id:string|null;thumbnail_object_id:string|null;lease_owner:string|null}>(
@@ -132,7 +132,7 @@ export class AttachmentCleanupLedger {
     return { o, j };
   }
   async claim(
-    client: PoolClient,
+    client: SqlClient,
     id: AttachmentCleanupIdentity,
     leaseOwner: string,
   ): Promise<AttachmentCleanupClaim> {
@@ -202,7 +202,7 @@ export class AttachmentCleanupLedger {
       return reject("CLAIM_CONFLICT");
   }
   async finish(
-    client: PoolClient,
+    client: SqlClient,
     c: AttachmentCleanupClaim,
     absence: AttachmentCleanupAbsence,
   ): Promise<void> {
@@ -242,7 +242,7 @@ export class AttachmentCleanupLedger {
     );
   }
   async fail(
-    client: PoolClient,
+    client: SqlClient,
     c: AttachmentCleanupClaim,
     code: AttachmentCleanupFailure,
   ): Promise<void> {

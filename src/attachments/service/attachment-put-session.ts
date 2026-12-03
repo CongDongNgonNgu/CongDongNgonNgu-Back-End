@@ -1,5 +1,5 @@
 import type {PlannedPutSupervisionIdentity} from '../storage/put-supervision-proof';
-import type {PoolClient} from 'pg';
+import type {SqlClient} from "../../common/sql.port";
 import {AttachmentObjectLedger,type AttachmentPutClaim} from '../attachment-object-ledger';
 import {AttachmentStorageError,type AttachmentStorage,type SupervisableAttachmentStorage,type AttachmentPutSupervision} from '../storage/attachment-storage.port';
 import {supervisionIdentity,createPutLocalClosure,type PutLocalClosure,type PutUnsentCertificate} from '../storage/put-supervision-proof';
@@ -17,7 +17,7 @@ export class AttachmentPutSession {
   if(typeof storage.supervisePut!=='function'||typeof storage.putSupervised!=='function')throw new AttachmentStorageError('UNAVAILABLE');
   return storage;
  }
- async bind(client:PoolClient,claim:AttachmentPutClaim,plannedSupervisionId?:PlannedPutSupervisionIdentity):Promise<AttachmentPutClaim>{
+ async bind(client:SqlClient,claim:AttachmentPutClaim,plannedSupervisionId?:PlannedPutSupervisionIdentity):Promise<AttachmentPutClaim>{
   if(this.entries.has(claim.objectId))throw new AttachmentStorageError('CONFLICT');
   const handle=this.supervised().supervisePut(claim.manifest.locator,plannedSupervisionId);
   try{if(plannedSupervisionId!==undefined&&handle.id!==plannedSupervisionId.id)throw new AttachmentStorageError('CONFLICT');const bound=await this.objects.bindSupervision(client,claim,handle);this.entries.set(bound.objectId,{claim:bound,handle,committed:false,commitAttempted:false,dispatched:false,positive:false,abandoned:false});return bound;}

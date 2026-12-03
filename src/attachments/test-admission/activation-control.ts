@@ -1,4 +1,4 @@
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 export interface ControlTuple {
   readonly runId: string;
   readonly activationId: string;
@@ -148,12 +148,12 @@ const runLock =
  * Receipt booleans record procedure, not cryptographic upstream attestation.
  * No consume/activate/poll/worker API, runtime grant, provider or fixture operation. */
 export class ActivationControlRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: SqlPool) {}
   private async transaction<T>(
-    work: (c: PoolClient) => Promise<T>,
+    work: (c: SqlClient) => Promise<T>,
     readOnly = false,
   ): Promise<T> {
-    let c: PoolClient | undefined;
+    let c: SqlClient | undefined;
     try {
       c = await this.pool.connect();
       await c.query(readOnly ? "BEGIN READ ONLY" : "BEGIN");

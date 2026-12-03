@@ -1,6 +1,6 @@
 import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import { SessionFailure } from "../../auth/session/session.service";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import { AttachmentAuthorizationError } from "../authorization/attachment-authorization";
@@ -40,9 +40,9 @@ export interface CompletedUploadReplayAccess {
   readonly owner: string;
   readonly history: Readonly<SourceReplayHistory>;
   readonly signal: AbortSignal;
-  stage<T>(work: (client: PoolClient) => Promise<T>): Promise<T>;
+  stage<T>(work: (client: SqlClient) => Promise<T>): Promise<T>;
   admit(
-    work: (client: PoolClient) => Promise<AttachmentReplayFence>,
+    work: (client: SqlClient) => Promise<AttachmentReplayFence>,
   ): Promise<AttachmentReplayFence>;
   withBody<T>(
     work: (
@@ -135,7 +135,7 @@ export class ControlledCompletedUploadReplays {
   private readonly retirements = new Set<Retirement>();
   private readonly anchor!: Omit<ControlledActiveRun, "mode" | "bootId">;
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     declarations: PinnedDeclarations,
     lowered: LoweredRequestPlan,
     private readonly sourceUploads: Pick<
@@ -427,7 +427,7 @@ export class ControlledCompletedUploadReplays {
       if (!open || signal.aborted || performance.now() >= deadline)
         return fail();
     };
-    const lock = async (c: PoolClient, cleanup: boolean) => {
+    const lock = async (c: SqlClient, cleanup: boolean) => {
       const { active: a, entry: e } = f,
         r = (
           await c.query(
@@ -532,7 +532,7 @@ export class ControlledCompletedUploadReplays {
       )
         return fail();
     };
-    const fresh = async (c: PoolClient) => {
+    const fresh = async (c: SqlClient) => {
       check();
       const started = performance.now(),
         now = (await c.query("SELECT clock_timestamp() AS observed_at")).rows[0]
@@ -552,12 +552,12 @@ export class ControlledCompletedUploadReplays {
       check();
     };
     const transaction = async <R>(
-      callback: (c: PoolClient) => Promise<R>,
+      callback: (c: SqlClient) => Promise<R>,
       cleanup = false,
       beforeCommit?: () => void,
       afterCommit?: () => void,
     ): Promise<R> => {
-      let c: PoolClient | undefined, normal: unknown;
+      let c: SqlClient | undefined, normal: unknown;
       try {
         if (!cleanup) check();
         c = await this.pool.connect();
@@ -598,7 +598,7 @@ export class ControlledCompletedUploadReplays {
       check();
     };
     const stage = async <R>(
-      callback: (c: PoolClient) => Promise<R>,
+      callback: (c: SqlClient) => Promise<R>,
     ): Promise<R> => {
       if (typeof callback !== "function") return fail();
       await refresh();
@@ -663,7 +663,7 @@ export class ControlledCompletedUploadReplays {
       signal,
       stage,
       admit: async (
-        callback: (c: PoolClient) => Promise<AttachmentReplayFence>,
+        callback: (c: SqlClient) => Promise<AttachmentReplayFence>,
       ) => {
         check();
         if (admissionStarted) return fail();
