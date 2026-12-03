@@ -37,7 +37,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       RunLedger,
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
-    private readonly reads?:ControlledAttachmentReads,
+    private readonly reads?: ControlledAttachmentReads,
   ) {
     this.policies = Object.freeze(
       lowered.policies.map((p) =>
@@ -152,10 +152,23 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
         ).some((k) => expected[k] !== handle.candidate[k])
       )
         return fail();
-      if (req.aborted) return fail();
+      if (req.aborted || !this.reads) return fail();
+      const admission = action.kind === "READ"
+        ? { context: this.reads.issue(
+            handle,
+            { actorId: actorId ?? null, sessionId },
+            { method: action.method, variant: action.variant, range: action.range },
+            cancellation.signal,
+          ) }
+        : { metadataContext: this.reads.issueMetadata(
+            handle,
+            { actorId: actorId ?? null, sessionId },
+            cancellation.signal,
+          ) };
+      if (!admission.context && !admission.metadataContext) return fail();
       this.bound.set(req, handle);
       return {
-        ...(this.reads?(action.kind==="READ"?{context:this.reads.issue(handle,{actorId:actorId??null,sessionId},{method:action.method,variant:action.variant,range:action.range},cancellation.signal)}:{metadataContext:this.reads.issueMetadata(handle,{actorId:actorId??null,sessionId},cancellation.signal)}):{}),
+        ...admission,
         constraint:
           operation.principal.kind === "PUBLIC_AUTHENTICATED"
             ? "AUTHENTICATED_PUBLIC_COMMUNITY"

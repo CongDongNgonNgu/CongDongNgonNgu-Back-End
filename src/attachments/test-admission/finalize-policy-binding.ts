@@ -1,3 +1,4 @@
+import type {ControlledFinalizationSelector} from "./controlled-finalization-selector";
 import type {
   ControlledFinalizeStatuses,
   ControlledFinalizeStatusContext,
@@ -33,7 +34,7 @@ export class FinalizePolicyBinding {
       RunLedger,
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
-    private readonly finalizations: ControlledTextFinalizations | ControlledImageFinalizations | ControlledVideoFinalizations,
+    private readonly finalizations: ControlledTextFinalizations | ControlledImageFinalizations | ControlledVideoFinalizations | ControlledFinalizationSelector,
     private readonly statuses?: Pick<ControlledFinalizeStatuses, "issue">,
   ) {
     this.policies = Object.freeze(
