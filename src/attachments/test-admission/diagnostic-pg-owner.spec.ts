@@ -369,3 +369,15 @@ it.each([true,false])("preserves direct query outcome when release independently
  pool.endCallback();raw.emit("end");
  expect(owner.snapshot().leasedClients).toBe(1);
 });
+
+it("rejects process-wide disabled TLS verification before any pool construction", () => {
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    expect(() => createDiagnosticPgOwner({ connectionString: target })).toThrow("DIAGNOSTIC_PG_UNAVAILABLE");
+    expect(driver.pools).toHaveLength(0);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  }
+});
