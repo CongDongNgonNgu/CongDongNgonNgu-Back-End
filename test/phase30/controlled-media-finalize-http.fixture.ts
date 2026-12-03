@@ -129,6 +129,21 @@ export function diagnosticAuthorityProofMode(
     return fail();
   return mode.value;
 }
+/** Test-only setup retirement; retain the primary error and original cleanup debt. */
+export async function rejectAfterMediaFixtureCleanup(
+  original: unknown,
+  close: () => Promise<void>,
+): Promise<never> {
+  try {
+    await close();
+  } catch (cleanup) {
+    throw new AggregateError(
+      [original, cleanup],
+      "MEDIA_FIXTURE_SETUP_AND_CLEANUP_FAILED",
+    );
+  }
+  throw original;
+}
 export function createControlledMediaHttpSqlFixture(
   requestedFormat: "IMAGE" | "VIDEO" | "MIXED" = "IMAGE",
 ) {
@@ -1259,8 +1274,7 @@ export function createControlledMediaHttpSqlFixture(
         state,
       };
     } catch (error) {
-      await close();
-      throw error;
+      return rejectAfterMediaFixtureCleanup(error, close);
     }
   }
 
