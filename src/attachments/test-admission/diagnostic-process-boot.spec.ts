@@ -1130,3 +1130,14 @@ it.each(['actorId','sessionId','fingerprint'])('same-policy initiation with wron
   expect(()=>authorityAPI.beginDiagnosticInitiation(authority,f.composition.ledger,ctx)).toThrow();
  }finally{await processor.shutdown();}
 });
+it('inspects only the exact original live claimed processor composition before resource IO',async()=>{
+ const b=create();await b.start();
+ expect(()=>b.inspectProcessorResources({})).toThrow();inspect.mockResolvedValue(ready(b));
+ const ticket=await b.activate(),composition=b.claimComposition(ticket);
+ // Existing fixture mocks SQL activation; isolate that ledger brand check only.
+ jest.spyOn(RunLedger.prototype,'requireControlled').mockReturnValue(composition.active);
+ expect(b.inspectProcessorResources(composition)).toMatchObject({sourceSha:b.identity().sourceSha,signal:composition.signal});
+ expect(()=>b.inspectProcessorResources({...composition})).toThrow();
+ const foreign=create();expect(()=>foreign.inspectProcessorResources(composition)).toThrow();
+ b.stop();expect(()=>b.inspectProcessorResources(composition)).toThrow();
+});

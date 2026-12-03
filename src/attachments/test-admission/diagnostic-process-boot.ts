@@ -801,6 +801,13 @@ export class DiagnosticProcessBoot {
     claimedCompositions.set(f.composition, f);
     return f.composition;
   }
+  /** Read-only original ACTIVE ownership check; no resource/publication grant. */
+  inspectProcessorResources(composition:DiagnosticComposition){
+    const f=facts(this);revalidate(f);
+    if(f.state!=='ACTIVE'||!f.exported||f.composition!==composition||claimedCompositions.get(composition)!==f)return fail();
+    RunLedger.prototype.requireControlled.call(composition.ledger,composition.active);
+    return Object.freeze({sourceSha:f.tuple!.sourceSha,signal:f.abort.signal,deadline:f.deadline!});
+  }
   /** Source-only internal service gate, minted only after this original composition claim. */
   claimServiceAuthority(
     composition: DiagnosticComposition,

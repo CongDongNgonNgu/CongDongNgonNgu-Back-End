@@ -46,6 +46,7 @@ export class ControlledVideoProcessor {
   readonly #job: ReturnType<typeof createWholeVideoJob>;
   readonly #facts = new WeakMap<object, Facts>();
   #busy?: Facts;
+  #resourceClosed=false;
   constructor(startup: WholeVideoJobStartup) {
     const job = createWholeVideoJob(startup);
     this.#job = Object.freeze({
@@ -66,11 +67,14 @@ export class ControlledVideoProcessor {
     if (this.#busy === f && f.receipt && (!f.used || f.taskSettled))
       this.#busy = undefined;
   }
+  /** Final component seal only; busy clears exclusively after genuine original receipt/task settlement. */
+  sealResourcePhase():boolean{this.#resourceClosed=true;return this.#busy===undefined;}
   prepareObserved(
     bytes: Buffer,
     declaration: { filename: string; mime: string },
     raw: WholeVideoJobPreparation,
   ): ControlledVideoInvocation {
+    if(this.#resourceClosed)return fail();
     const began = performance.now(),
       keys = [
         "owner",
