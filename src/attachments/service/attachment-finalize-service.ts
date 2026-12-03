@@ -19,7 +19,7 @@ import type {ProcessingQuiescence} from '../storage/processing-quiescence-proof'
 import {createHash} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {finished} from 'node:stream/promises';
-import type {Pool} from 'pg';
+import type {SqlPool} from "../../common/sql.port";
 import {transaction} from '../../study-groups/study-group.store';
 import {ATTACHMENT_LIMITS as L,type AttachmentFormat,type parseAttachmentCapabilities} from '../attachment-policy';
 import {AttachmentQuotaLedger} from '../attachment-quota-ledger';
@@ -69,7 +69,7 @@ export class AttachmentFinalizeService {
  private readonly moderation:AttachmentModerationPolicy;
  private readonly controlledReview?:AttachmentModerationPolicy["review"];
  private readonly moderationMs:number;
- constructor(private readonly pool:Pool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={}){
+ constructor(private readonly pool:SqlPool,private readonly storage:AttachmentStorage,private readonly capabilities:ReturnType<typeof parseAttachmentCapabilities>,private readonly options:Options={}){
   if(options.controlledStatuses&&!options.controlled&&!options.controlledImages&&!options.controlledVideos)throw new AttachmentInitiationUnavailable();
   this.moderation=options.moderation??localValidatedMediaPolicy;
   if(options.controlled||options.controlledImages||options.controlledVideos){const descriptor=Object.getOwnPropertyDescriptor(this.moderation,'review');if(!descriptor||!('value'in descriptor)||typeof descriptor.value!=='function')throw new AttachmentInitiationUnavailable();this.controlledReview=descriptor.value.bind(this.moderation);}
@@ -176,11 +176,11 @@ export class AttachmentFinalizeService {
  }
  private async execute(request:Request,controlled?:TextFinalizationAccess|ImageFinalizationAccess|VideoFinalizationAccess,invocation?:DiagnosticServiceInvocation):Promise<AttachmentDraftStatus>{
   const media=controlled&&'format' in controlled&&(controlled.format==='IMAGE'||controlled.format==='VIDEO')?controlled as ImageFinalizationAccess|VideoFinalizationAccess:undefined;
-  const tx=<T>(work:(c:import('pg').PoolClient)=>Promise<T>)=>controlled?controlled.stage(work):transaction(this.pool,work);
+  const tx=<T>(work:(c:import("../../common/sql.port").SqlClient)=>Promise<T>)=>controlled?controlled.stage(work):transaction(this.pool,work);
   const {actorId:actor,attachmentId:id,signal}=request;await request.reauthorize();this.live(signal);
   if(invocation)assertDiagnosticFinalizationForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
   await tx(c=>this.quotas.consumeRead(c,actor));
-  const admit=async(c:import('pg').PoolClient)=>{
+  const admit=async(c:import("../../common/sql.port").SqlClient)=>{
    const row=await lockAuthorizedDraft(c,actor,id);if(invocation)assertDiagnosticFinalizationFormat(invocation,row.format);else if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
    if(controlled&&(row.format!==(media?.format??'TEXT')||row.state!=='PENDING'))throw new AttachmentFinalizationError();
    if(row.state==='READY'||row.state==='REJECTED')return {status:projectDraft(row)};
@@ -211,7 +211,7 @@ export class AttachmentFinalizeService {
    }
    const proof=createProcessorProof(bytes,declaration,completed,'ALLOW');
    await request.reauthorize();this.live(signal);
-   const prepare=async(c:import('pg').PoolClient)=>this.ledger.prepareArtifacts(c,actor,fence,proof,async claim=>{
+   const prepare=async(c:import("../../common/sql.port").SqlClient)=>this.ledger.prepareArtifacts(c,actor,fence,proof,async claim=>{
     const variant=claim.manifest.locator.kind;
     if(media&&variant!=='normalized'&&variant!=='thumbnail')throw new AttachmentInitiationUnavailable();
     const supervision=media?media.artifacts[variant as 'normalized'|'thumbnail'].supervisionIdentity:controlled?.supervisionIdentity;

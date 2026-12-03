@@ -1,4 +1,4 @@
-import type { PoolClient } from "pg";
+import type { SqlClient } from "../../common/sql.port";
 export type InitiationMode = "CREATE_ALLOWED" | "REPLAY_ONLY";
 export interface InitiationAttemptPlan {
   readonly policyKey: string;
@@ -21,8 +21,8 @@ export interface ControlledInitiationAccess {
  * product rate/select callbacks use only the supplied gated client, with no provider I/O. */
 export interface ControlledInitiationProjection<R> {
   refresh(): Promise<void>;
-  rate(client: PoolClient, attachmentId: string): Promise<void>;
-  select(client: PoolClient, attachmentId: string): Promise<R>;
+  rate(client: SqlClient, attachmentId: string): Promise<void>;
+  select(client: SqlClient, attachmentId: string): Promise<R>;
 }
 /** Trusted repository callbacks only; domain helpers expire with the callback.
  * Four-argument continuation is source/domain proof compatibility only. Controlled
@@ -31,9 +31,9 @@ export interface ControlledInitiationPort {
   continueInitiation<T, R>(
     context: ControlledInitiationContext,
     facts: { actorId: string; fingerprint: string },
-    rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+    rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
     domain: (
-      client: PoolClient,
+      client: SqlClient,
       access: ControlledInitiationAccess,
     ) => Promise<T>,
     projection: ControlledInitiationProjection<R>,
@@ -42,9 +42,9 @@ export interface ControlledInitiationPort {
   continueInitiation<T>(
     context: ControlledInitiationContext,
     facts: { actorId: string; fingerprint: string },
-    rate: (client: PoolClient, mode: InitiationMode) => Promise<void>,
+    rate: (client: SqlClient, mode: InitiationMode) => Promise<void>,
     domain: (
-      client: PoolClient,
+      client: SqlClient,
       access: ControlledInitiationAccess,
     ) => Promise<T>,
   ): Promise<T>;

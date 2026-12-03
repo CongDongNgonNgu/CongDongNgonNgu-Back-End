@@ -369,3 +369,19 @@ it.each([true,false])("preserves direct query outcome when release independently
  pool.endCallback();raw.emit("end");
  expect(owner.snapshot().leasedClients).toBe(1);
 });
+import {transaction} from '../../study-groups/study-group.store';
+it('runs the original shared transaction through this same owner and retains its original lease until COMMIT callback',async()=>{
+ const {owner,pool}=fixture();
+ const task=transaction<number>(owner.sql,async client=>{const result=await client.query<{value:number}>('SELECT $1::int AS value',[37]);return result.rows[0].value;});
+ const raw=deliver(pool);await Promise.resolve();
+ expect(raw.queries[0].text).toBe('BEGIN ISOLATION LEVEL READ COMMITTED');
+ raw.queries[0].callback(null,{rows:[],rowCount:0});await Promise.resolve();
+ expect(raw.queries[1].text).toBe('SELECT $1::int AS value');
+ raw.queries[1].callback(null,{rows:[{value:37}],rowCount:1});
+ await Promise.resolve();await Promise.resolve();
+ expect(raw.queries[2].text).toBe('COMMIT');expect(raw.release).not.toHaveBeenCalled();
+ raw.queries[2].callback(null,{rows:[],rowCount:0});
+ expect(await task).toBe(37);expect(raw.release).toHaveBeenCalledTimes(1);
+ const ended=owner.finishResourcePhase();pool.endCallback();raw.emit('end');
+ expect(owner.inspectClosure(await ended)).toBe('OWNED_PG_CLOSED');
+});

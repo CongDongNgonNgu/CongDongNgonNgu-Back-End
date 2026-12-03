@@ -4,7 +4,7 @@ import {
 } from "./controlled-metadata-projection";
 import type { AttachmentDraftStatus } from "../initiation/attachment-draft-repository";
 import { isDeepStrictEqual } from "node:util";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import type { Readable } from "node:stream";
 import type { PinnedDeclarations } from "./pinned-declarations";
 import {
@@ -91,8 +91,8 @@ interface Domain {
     constraint: AttachmentReadConstraint;
   };
   refresh: () => Promise<string | null>;
-  rate: (c: PoolClient, actor: string | null) => Promise<void>;
-  select: (c: PoolClient, actor: string | null) => Promise<Selection>;
+  rate: (c: SqlClient, actor: string | null) => Promise<void>;
+  select: (c: SqlClient, actor: string | null) => Promise<Selection>;
 }
 const fail = (): never => {
   throw new AttachmentInitiationUnavailable();
@@ -170,7 +170,7 @@ export class ControlledAttachmentReads {
     expiresAt: string;
   }>;
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     declarations: PinnedDeclarations,
     lowered: LoweredRequestPlan,
     private readonly original: (h: BoundOperation) => {
@@ -467,7 +467,7 @@ export class ControlledAttachmentReads {
   private async stage<T>(
     f: Facts,
     domain: Pick<Domain, "refresh">,
-    work: (c: PoolClient) => Promise<T>,
+    work: (c: SqlClient) => Promise<T>,
   ): Promise<T> {
     this.check(f);
     if ((await domain.refresh()) !== f.actor) return fail();
@@ -720,8 +720,8 @@ export class ControlledAttachmentReads {
     attachmentId: string,
     domain: {
       refresh: () => Promise<string | null>;
-      rate: (c: PoolClient, actor: string) => Promise<void>;
-      select: (c: PoolClient, actor: string) => Promise<AttachmentDraftStatus>;
+      rate: (c: SqlClient, actor: string) => Promise<void>;
+      select: (c: SqlClient, actor: string) => Promise<AttachmentDraftStatus>;
     },
     externalSignal?: AbortSignal,
   ): Promise<AttachmentDraftStatus> {
@@ -756,8 +756,8 @@ export class ControlledAttachmentReads {
     f: Facts,
     domain: {
       refresh: () => Promise<string | null>;
-      rate: (c: PoolClient, actor: string) => Promise<void>;
-      select: (c: PoolClient, actor: string) => Promise<AttachmentDraftStatus>;
+      rate: (c: SqlClient, actor: string) => Promise<void>;
+      select: (c: SqlClient, actor: string) => Promise<AttachmentDraftStatus>;
     },
   ): Promise<AttachmentDraftStatus> {
     const select = () =>

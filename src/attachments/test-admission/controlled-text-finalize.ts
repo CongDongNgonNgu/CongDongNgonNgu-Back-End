@@ -19,7 +19,7 @@ import { AttachmentValidationError } from "../validation/validation-error";
 import { AttachmentDraftConflict } from "../initiation/attachment-draft-repository";
 import { AttachmentFinalizationError } from "../finalization/attachment-finalization-ledger";
 import { lockAuthorizedDraft } from "../initiation/attachment-draft-repository";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import type {
   BoundOperation,
   MatchedBoundOperation,
@@ -88,13 +88,13 @@ export interface TextFinalizationAccess {
   ): Promise<void>;
   admitPut(variant?: "normalized" | "thumbnail"): Promise<void>;
   stage<T>(
-    work: (client: PoolClient) => Promise<T>,
+    work: (client: SqlClient) => Promise<T>,
     beforeCommit?: () => void,
   ): Promise<T>;
-  claim<T>(work: (client: PoolClient) => Promise<T>): Promise<T>;
+  claim<T>(work: (client: SqlClient) => Promise<T>): Promise<T>;
   publish<T>(
     proof: ProcessingQuiescence,
-    work: (client: PoolClient, ensureSource: () => Promise<void>) => Promise<T>,
+    work: (client: SqlClient, ensureSource: () => Promise<void>) => Promise<T>,
   ): Promise<T>;
   registerClaim(
     claim: AttachmentPutClaim,
@@ -217,7 +217,7 @@ class ControlledFinalizationContinuation<
   private readonly issued = new WeakSet<MatchedBoundOperation>();
   private readonly contexts = new WeakMap<C, Facts>();
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     private readonly sourceUploads: ControlledSourceUploads,
     private readonly original: (h: BoundOperation) => {
       handle: MatchedBoundOperation;
@@ -450,7 +450,7 @@ class ControlledFinalizationContinuation<
       if (!open || signal.aborted || performance.now() >= deadline)
         return fail();
     };
-    const locks = async (c: PoolClient, cleanup = false) => {
+    const locks = async (c: SqlClient, cleanup = false) => {
       const r = (
         await c.query(
           "SELECT * FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND boot_id=$3 AND activation_control_required AND preparation_sealed AND state " +
@@ -586,7 +586,7 @@ class ControlledFinalizationContinuation<
       )
         return fail();
     };
-    const entries = async (c: PoolClient) => {
+    const entries = async (c: SqlClient) => {
       const rows = (
         await c.query(
           "SELECT i.*,s.id AS job_id,s.state AS slot_state FROM phase30_test_execution.internal_cleanup_entries i JOIN phase30_test_execution.slots s ON s.run_id=i.run_id AND s.slot_key=i.job_slot_key WHERE i.run_id=$1 AND (i.retirement_operation_key=$2 OR i.creator_operation_key=$2) ORDER BY i.entry_key FOR UPDATE OF i,s",
@@ -630,7 +630,7 @@ class ControlledFinalizationContinuation<
       return { source, normalized, thumbnail };
     };
     const stage = async <R>(
-      callback: (c: PoolClient) => Promise<R>,
+      callback: (c: SqlClient) => Promise<R>,
       beforeCommit?: () => void,
       afterCommit?: () => void,
     ): Promise<R> => {
@@ -762,7 +762,7 @@ class ControlledFinalizationContinuation<
         ? createImageProcessingObservationScope({ ...scopeOptions, processor: (this.mediaProfiles as ResolvedImageFinalizationProfiles).processor,
             admitNative: async () => { await admitForward(); return deadline; } })
         : createProcessingObservationScope(scopeOptions);
-    const object = async (c: PoolClient, objectId: string) =>
+    const object = async (c: SqlClient, objectId: string) =>
       (
         await c.query(
           "SELECT * FROM attachment_objects WHERE attachment_id=$1 AND id=$2 FOR UPDATE",
@@ -770,7 +770,7 @@ class ControlledFinalizationContinuation<
         )
       ).rows[0];
     const ensureSource = async (
-      c: PoolClient,
+      c: SqlClient,
       purpose: "FINALIZE_SOURCE_ORPHAN" | "FINALIZE_FAILURE",
     ) => {
       const { source } = await entries(c),
@@ -881,7 +881,7 @@ class ControlledFinalizationContinuation<
         const task = this.startRetirement(owner, e);
         if (!pending) await task;
       },
-      claim: async <R>(callback: (c: PoolClient) => Promise<R>): Promise<R> => {
+      claim: async <R>(callback: (c: SqlClient) => Promise<R>): Promise<R> => {
         if (confirmed || claimAttempted) return fail();
         try {
           return await stage(
@@ -961,7 +961,7 @@ class ControlledFinalizationContinuation<
       },
       publish: async <R>(
         proof: ProcessingQuiescence,
-        callback: (c: PoolClient, ensure: () => Promise<void>) => Promise<R>,
+        callback: (c: SqlClient, ensure: () => Promise<void>) => Promise<R>,
       ): Promise<R> => {
         if (
           !confirmed ||
@@ -1213,7 +1213,7 @@ class ControlledFinalizationContinuation<
               const rp = current.proof;
               const ensure = {
                 ensure: async (
-                  client: PoolClient,
+                  client: SqlClient,
                   attachmentId: string,
                   objectId: string,
                   reason: "REJECTED" | "LATE_WRITE",
@@ -1311,7 +1311,7 @@ class ControlledFinalizationContinuation<
 /** Compatibility facade; all existing TEXT construction and context contracts remain unchanged. */
 export class ControlledTextFinalizations extends ControlledFinalizationContinuation<ControlledTextFinalizationContext> {
   constructor(
-    pool: Pool,
+    pool: SqlPool,
     source: ControlledSourceUploads,
     original: (h: BoundOperation) => {
       handle: MatchedBoundOperation;
@@ -1327,7 +1327,7 @@ export class ControlledImageFinalizations extends ControlledFinalizationContinua
   ImageFinalizationAccess
 > {
   constructor(
-    pool: Pool,
+    pool: SqlPool,
     declarations: PinnedDeclarations,
     lowered: LoweredRequestPlan,
     processor: ImageProcessor,
@@ -1348,7 +1348,7 @@ export class ControlledImageFinalizations extends ControlledFinalizationContinua
 
 /** Configured VIDEO facade; resolved full tuple and artifact plan select the format. */
 export class ControlledVideoFinalizations extends ControlledFinalizationContinuation<ControlledVideoFinalizationContext, VideoFinalizationAccess> {
-  constructor(pool: Pool, declarations: PinnedDeclarations, lowered: LoweredRequestPlan, processor: ControlledVideoProcessor, source: ControlledSourceUploads, original: (h: BoundOperation) => { handle: MatchedBoundOperation; active: ControlledActiveRun }) {
+  constructor(pool: SqlPool, declarations: PinnedDeclarations, lowered: LoweredRequestPlan, processor: ControlledVideoProcessor, source: ControlledSourceUploads, original: (h: BoundOperation) => { handle: MatchedBoundOperation; active: ControlledActiveRun }) {
     super(pool, source, original, resolveVideoFinalizationProfiles(declarations, lowered, processor));
   }
 }

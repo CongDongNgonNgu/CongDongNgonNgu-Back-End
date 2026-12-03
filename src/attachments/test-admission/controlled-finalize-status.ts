@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Pool, PoolClient } from "pg";
+import type { SqlPool, SqlClient } from "../../common/sql.port";
 import { SessionFailure } from "../../auth/session/session.service";
 import { AttachmentAuthorizationError } from "../authorization/attachment-authorization";
 import {
@@ -174,7 +174,7 @@ export class ControlledFinalizeStatuses {
   private readonly anchor!: Omit<ControlledActiveRun, "mode" | "bootId">;
   private readonly quotas = new AttachmentQuotaLedger();
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     declarations: PinnedDeclarations,
     lowered: LoweredRequestPlan,
     private readonly original: (h: BoundOperation) => {
@@ -434,10 +434,10 @@ export class ControlledFinalizeStatuses {
       check();
     };
     const stage = async <T>(
-      work: (c: PoolClient) => Promise<T>,
+      work: (c: SqlClient) => Promise<T>,
     ): Promise<T> => {
       check();
-      let c: PoolClient | undefined, domainFailure: unknown;
+      let c: SqlClient | undefined, domainFailure: unknown;
       try {
         c = await this.pool.connect();
         check();

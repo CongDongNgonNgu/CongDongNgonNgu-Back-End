@@ -1,10 +1,10 @@
-﻿import type {Pool} from 'pg';
+﻿import type {SqlQuery} from "../../common/sql.port";
 import {assertListedObjects,type AttachmentOrphanRepository,type ListedAttachmentObject,type OrphanClassification} from './attachment-orphan-detector';
 interface Row {id:string;attachment_id:string;attempt_id:string;variant:string;byte_count:string;status:string;put_uncertain:boolean;put_claim:string|null;put_settled_at:Date|null;put_abandoned_at:Date|null;etag:string|null}
 /** Read-only exact manifest observation. Never locks, mutates, returns raw keys,
  * performs domain authorization or grants a cleanup/reconciliation claim. */
 export class PostgresAttachmentOrphanRepository implements AttachmentOrphanRepository {
- constructor(private readonly database:Pick<Pool,'query'>){}
+ constructor(private readonly database:SqlQuery){}
  async classify(objects:readonly ListedAttachmentObject[]):Promise<readonly OrphanClassification[]>{
   assertListedObjects(objects);if(!objects.length)return [];
   const rows=(await this.database.query<Row>('SELECT id,attachment_id,attempt_id,variant,byte_count,status,put_uncertain,put_claim,put_settled_at,put_abandoned_at,etag FROM attachment_objects WHERE id=ANY($1::uuid[])',[objects.map(o=>o.locator.objectId)])).rows;
