@@ -58,7 +58,7 @@ const fail = (): never => {
   throw Error("TEST_ADMISSION_MEDIA_PROFILE");
 };
 /** Bounded plain own-DATA snapshot. Accessors are rejected, never evaluated. */
-function snapshot<T>(input: T): T {
+export function snapshotFinalizationData<T>(input: T): T {
   let nodes = 0;
   const ancestors = new Set<object>();
   function visit(value: unknown, depth: number): unknown {
@@ -140,11 +140,11 @@ export function resolveMediaFinalizationData<F extends MediaFinalizationFormat>(
   format: F,
 ): ResolvedMediaFinalizationData<F> {
   try {
-    const d = snapshot(declarations),
-      p = snapshot(lowered);
+    const d = snapshotFinalizationData(declarations),
+      p = snapshotFinalizationData(lowered);
     if (format !== "IMAGE" && format !== "VIDEO") return fail();
     const expected = lowerPinnedRequestPlan(d);
-    if (!isDeepStrictEqual(p, snapshot(expected))) return fail();
+    if (!isDeepStrictEqual(p, snapshotFinalizationData(expected))) return fail();
     const anchor = freeze({
       runId: d.envelope.runId,
       activationId: d.envelope.activationId,
