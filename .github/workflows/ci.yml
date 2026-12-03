@@ -79,7 +79,7 @@ jobs:
         run: npm run typecheck
 
       - name: Native packaging and TEST target guards
-        run: node --test scripts/build-phase30-processors.test.cjs scripts/package-phase30-processors.test.cjs scripts/stage-phase30-archive.test.cjs scripts/package-phase30-time.test.cjs scripts/phase30-sql-target.test.cjs
+        run: node --test scripts/build-phase30-processors.test.cjs scripts/package-phase30-processors.test.cjs scripts/stage-phase30-archive.test.cjs scripts/package-phase30-time.test.cjs scripts/phase30-sql-target.test.cjs scripts/phase30-native-sql-workflow.test.cjs
 
       - name: Package checksum-pinned TEST native processors
         run: npm run build:attachments -- --download
@@ -187,6 +187,52 @@ jobs:
       - name: End-to-end tests
         run: npm run test:e2e -- --runInBand
 
+      - name: Prepare ephemeral PostgreSQL18 baseline extensions
+        run: |
+          node <<'NODE'
+          const { Pool } = require('pg');
+          const url = new URL(process.env.PHASE22_TEST_DATABASE_URL);
+          if (url.hostname !== 'localhost' || url.pathname !== '/congdongngonngu_phase22_ci') throw new Error('CI database identity mismatch');
+          const pool = new Pool({ connectionString: url.toString() });
+          (async () => {
+            try {
+              const { rows } = await pool.query("SELECT current_database() AS db, current_schema() AS schema, current_setting('server_version_num')::int AS version");
+              if (rows[0].db !== 'congdongngonngu_phase22_ci' || rows[0].schema !== 'public' || rows[0].version < 180000) throw new Error('CI PostgreSQL18 preflight failed');
+              await pool.query('CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public');
+            } finally { await pool.end(); }
+          })().catch(() => { console.error('CI baseline extension preparation failed'); process.exitCode = 1; });
+          NODE
+        env:
+          PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+
+      - name: Owned PostgreSQL18 with actual pinned VIDEO native originals
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/compile-native-video-sql-proof.test.cjs scripts/verify-native-video-sql-entry.test.cjs scripts/native-video-sql-watchdog.test.cjs
+          IFS=$'\t' read -r entry manifest_pin <<< "$(node scripts/compile-native-video-sql-proof.cjs)"
+          native_env=(
+            PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C NODE_ENV=test
+            PHASE22_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+            PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors"
+            PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256"
+            PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256"
+            PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256"
+            PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256"
+            PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256"
+            PHASE30_NORMALIZE_VIDEO_BROKER_SHA256="$PHASE30_NORMALIZE_VIDEO_BROKER_SHA256"
+            PHASE30_NORMALIZE_AUDIO_BROKER_SHA256="$PHASE30_NORMALIZE_AUDIO_BROKER_SHA256"
+            PHASE30_OUTPUT_PROBE_BROKER_SHA256="$PHASE30_OUTPUT_PROBE_BROKER_SHA256"
+            PHASE30_OUTPUT_DECODE_BROKER_SHA256="$PHASE30_OUTPUT_DECODE_BROKER_SHA256"
+            PHASE30_THUMBNAIL_BROKER_SHA256="$PHASE30_THUMBNAIL_BROKER_SHA256"
+            PHASE30_THUMBNAIL_DECODE_BROKER_SHA256="$PHASE30_THUMBNAIL_DECODE_BROKER_SHA256"
+            PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256"
+          )
+          for mode in positive revoked; do
+            sudo -n timeout --signal=TERM --kill-after=5s 90s unshare --pid --fork --mount-proc --kill-child=SIGKILL -- env -i "${native_env[@]}" "$(command -v node)" "$GITHUB_WORKSPACE/scripts/verify-native-video-sql-entry.cjs" "$entry" "$manifest_pin" "$mode"
+          done
+
       - name: Build
         run: npm run build
 
@@ -237,24 +283,6 @@ jobs:
         run: npm run test:library-relations
         env:
           PHASE23_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
-
-      - name: Prepare ephemeral PostgreSQL18 baseline extensions
-        run: |
-          node <<'NODE'
-          const { Pool } = require('pg');
-          const url = new URL(process.env.PHASE22_TEST_DATABASE_URL);
-          if (url.hostname !== 'localhost' || url.pathname !== '/congdongngonngu_phase22_ci') throw new Error('CI database identity mismatch');
-          const pool = new Pool({ connectionString: url.toString() });
-          (async () => {
-            try {
-              const { rows } = await pool.query("SELECT current_database() AS db, current_schema() AS schema, current_setting('server_version_num')::int AS version");
-              if (rows[0].db !== 'congdongngonngu_phase22_ci' || rows[0].schema !== 'public' || rows[0].version < 180000) throw new Error('CI PostgreSQL18 preflight failed');
-              await pool.query('CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public');
-            } finally { await pool.end(); }
-          })().catch(() => { console.error('CI baseline extension preparation failed'); process.exitCode = 1; });
-          NODE
-        env:
-          PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
 
       - name: PostgreSQL18 connection transactions and notification privacy
         run: npm run test:connections
