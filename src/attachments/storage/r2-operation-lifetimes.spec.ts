@@ -141,3 +141,13 @@ it('enrolls original call entry before a synchronous transport can seal it',asyn
  await owner.observeOriginalSettlement();
  expect(owner.snapshot().state).toBe('KNOWN_OPERATION_TASKS_SETTLED');
 });
+
+it('observes foreground abort even when the original send throws synchronously',async()=>{
+ let owner!:ReturnType<typeof observe>;
+ const storage=new R2AttachmentStorage(config,{send:()=>{owner.sealAndAbort();throw Error('SYNCHRONOUS_TRANSPORT_FAILURE');},destroy(){}});
+ owner=observe(storage);
+ await expect(storage.head(locator)).rejects.toThrow();
+ await tick();
+ const receipt=await owner.observeOriginalSettlement();
+ expect(owner.inspectReceipt(receipt)).toBe('KNOWN_OPERATION_TASKS_SETTLED');
+});

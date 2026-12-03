@@ -191,6 +191,8 @@ export class R2AttachmentStorage implements AttachmentStorage {
     const abort = () => controller.abort(); const timer = setTimeout(abort, 10000);
     signal?.addEventListener('abort', abort, { once: true });
     const interrupted = new Promise<never>((_resolve, reject) => controller.signal.addEventListener('abort', () => reject(new AttachmentStorageError('UNAVAILABLE')), { once: true }));
+    // A synchronous original send can abort then throw before Promise.race attaches.
+    void interrupted.catch(()=>undefined);
     let actualStarted=false,actualSettled=false;
     try {
       if (signal?.aborted) fail('UNAVAILABLE');
