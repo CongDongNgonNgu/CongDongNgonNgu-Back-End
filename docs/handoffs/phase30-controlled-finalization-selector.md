@@ -38,3 +38,8 @@ status regressions passed (141 tests before the final three rotating-plan cases)
 Typecheck passed. The original IMAGE/VIDEO HTTP assertion files remain unchanged
 relative to the imported test commit. The full proof must pass owned-SQL CI before
 its assertions are recorded as executed evidence.
+
+Final local verification: 144 tests in seven focused suites passed, typecheck and
+Nest build passed, and diff checks passed. The mixed SQL spec contains four cases;
+the integrating coordinator must register its exact path in the SQL runner
+allowlist. No SQL test or database configuration was accessed locally.

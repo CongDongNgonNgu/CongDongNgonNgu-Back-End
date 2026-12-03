@@ -25,18 +25,36 @@ function fixture() {
 it.each(["TEXT", "IMAGE", "VIDEO"] as const)(
   "keeps mixed %s STATUS inside four conservative coarse processing charges",
   (format) => {
-    const d = validatePinnedDeclarations(createPinnedPlanOptions(createMixedMediaPlanRoot(format)))!,
-      p = lowerPinnedRequestPlan(d),max = new Map<string,number>();
-    for(const edge of p.prepared.bindings!.edges) {
-      const operation=p.prepared.bindings!.operations.find(o=>o.key===edge.operationKey)!;
-      max.set(edge.attemptKey,Math.max(max.get(edge.attemptKey)??0,operation.processingAttempts));
+    const d = validatePinnedDeclarations(
+        createPinnedPlanOptions(createMixedMediaPlanRoot(format)),
+      )!,
+      p = lowerPinnedRequestPlan(d),
+      max = new Map<string, number>();
+    for (const edge of p.prepared.bindings!.edges) {
+      const operation = p.prepared.bindings!.operations.find(
+        (o) => o.key === edge.operationKey,
+      )!;
+      max.set(
+        edge.attemptKey,
+        Math.max(max.get(edge.attemptKey) ?? 0, operation.processingAttempts),
+      );
     }
-    expect([...max.values()].reduce((a,b)=>a+b,0)).toBe(4);
-    expect(p.prepared.bindings!.operations.filter(o=>o.processingAttempts===1)).toHaveLength(3);
-    expect(p.prepared.bindings!.operations.filter(o=>o.finalizationMode==="STATUS_ONLY")).toHaveLength(1);
-    const status=p.prepared.bindings!.operations.find(o=>o.finalizationMode==="STATUS_ONLY")!;
-    expect(status).toMatchObject({processingAttempts:0,slotKeys:[]});
-    expect(status.finalizationFormat).toBe(format==="TEXT"?undefined:format);
+    expect([...max.values()].reduce((a, b) => a + b, 0)).toBe(4);
+    expect(
+      p.prepared.bindings!.operations.filter((o) => o.processingAttempts === 1),
+    ).toHaveLength(3);
+    expect(
+      p.prepared.bindings!.operations.filter(
+        (o) => o.finalizationMode === "STATUS_ONLY",
+      ),
+    ).toHaveLength(1);
+    const status = p.prepared.bindings!.operations.find(
+      (o) => o.finalizationMode === "STATUS_ONLY",
+    )!;
+    expect(status).toMatchObject({ processingAttempts: 0, slotKeys: [] });
+    expect(status.finalizationFormat).toBe(
+      format === "TEXT" ? undefined : format,
+    );
     expect(p.prepared.internalCleanup).toHaveLength(8);
   },
 );
