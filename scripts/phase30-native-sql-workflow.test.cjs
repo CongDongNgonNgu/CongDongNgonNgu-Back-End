@@ -48,6 +48,12 @@ test("actual native SQL proof consumes the original packaged graph before Nest d
       assert.match(run, /compile-native-video-sql-proof\.cjs/);
       assert.doesNotMatch(run, /jest\/bin|ts-jest/);
       assert.match(run, /for mode in positive revoked/);
+      assert.match(
+        run,
+        /timeout --signal=TERM --kill-after=5s 90s sudo -n unshare/,
+      );
+      assert.match(run, /verify-native-video-sql-entry\.cjs/);
+      assert.match(run, /\"\$manifest_pin\"/);
       assert.match(run, /env -i/);
       assert.match(run, /--kill-child=SIGKILL/);
       assert.match(

@@ -3,18 +3,7 @@ const fs = require("node:fs/promises"),
   path = require("node:path"),
   crypto = require("node:crypto"),
   ts = require("typescript");
-const files = Object.freeze([
-  "test/phase30/native-video-sql.entry.ts",
-  "test/phase30/controlled-media-finalize.fixture.ts",
-  "test/phase30/native-video-sql-startup.fixture.ts",
-  "test/phase30/native-video-gate-trace.fixture.ts",
-  "test/phase30/owned-native-stage.fixture.ts",
-  "test/phase30/fixture-cleanup-debt.ts",
-  "test/phase30/pinned-video-plan-fixture.ts",
-  "test/phase30/pinned-image-plan-fixture.ts",
-  "test/phase30/pinned-plan-fixture.ts",
-  "test/phase22/sql-harness.ts",
-]);
+const { files } = require("./native-video-sql-members.cjs");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 async function compile(root, parent) {
   root = await fs.realpath(root);
@@ -67,13 +56,21 @@ async function compile(root, parent) {
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fs.writeFile(target, code, { flag: "wx", mode: 0o444 });
     members[file] = {
+      sourceBytes: Buffer.byteLength(source),
       sourceSha256: sha(Buffer.from(source)),
+      compiledBytes: Buffer.byteLength(code),
       compiledSha256: sha(Buffer.from(code)),
     };
   }
   await fs.writeFile(
     path.join(output, "manifest.json"),
-    JSON.stringify({ members }),
+    JSON.stringify({
+      format: 1,
+      root: output,
+      checkout: root,
+      entry: "test/phase30/native-video-sql.entry.ts.js",
+      members,
+    }),
     { flag: "wx", mode: 0o444 },
   );
   return path.join(output, "test/phase30/native-video-sql.entry.ts.js");
@@ -81,7 +78,16 @@ async function compile(root, parent) {
 module.exports = { compile, files };
 if (require.main === module)
   compile(process.cwd(), process.env.RUNNER_TEMP || "")
-    .then((entry) => process.stdout.write(entry + "\n"))
+    .then(async (entry) =>
+      process.stdout.write(
+        entry +
+          "\t" +
+          sha(
+            await fs.readFile(path.resolve(entry, "../../../manifest.json")),
+          ) +
+          "\n",
+      ),
+    )
     .catch(() => {
       console.error("NATIVE_SQL_COMPILE_FAILED");
       process.exitCode = 1;
