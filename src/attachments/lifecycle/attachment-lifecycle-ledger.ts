@@ -125,7 +125,7 @@ export class AttachmentLifecycleLedger {
   if(row.state==='PENDING'){
    if(!row.pending_slot_held)return conflict();
    await client.query("UPDATE attachments SET state='REJECTED',rejection_code=$2,pending_slot_held=false,version=version+1 WHERE id=$1",[id,reason]);
-   if(deferObjects){const rows=(await client.query("SELECT id FROM attachment_objects WHERE attachment_id=$1 AND status<>'DELETED' ORDER BY id FOR UPDATE",[id])).rows;if(deferObjects.length>(row.format==='IMAGE'?3:2)||rows.some(o=>!deferObjects.includes(o.id)))return conflict();await client.query("UPDATE attachment_objects SET status='DELETE_PENDING',object_version=object_version+1 WHERE attachment_id=$1 AND status NOT IN ('DELETE_PENDING','DELETED')",[id]);}else await scheduleTerminalCleanup(client,id,'REJECTED');
+   if(deferObjects){const rows=(await client.query("SELECT id FROM attachment_objects WHERE attachment_id=$1 AND status<>'DELETED' ORDER BY id FOR UPDATE",[id])).rows;if(deferObjects.length>(row.format==='IMAGE'||row.format==='VIDEO'?3:2)||rows.some(o=>!deferObjects.includes(o.id)))return conflict();await client.query("UPDATE attachment_objects SET status='DELETE_PENDING',object_version=object_version+1 WHERE attachment_id=$1 AND status NOT IN ('DELETE_PENDING','DELETED')",[id]);}else await scheduleTerminalCleanup(client,id,'REJECTED');
    await this.quotas.changeCapacity(client,row.uploader_id,{pendingDelta:-1});
   }
   const lease=(await client.query<{owner:string|null;attachment_id:string|null}>('SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];
