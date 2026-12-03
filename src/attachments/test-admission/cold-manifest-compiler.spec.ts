@@ -323,3 +323,59 @@ it.each(["activation", "config", "env"] as const)(
     expect(calls).toBe(0);
   },
 );
+
+it.each(["length", "valueOf", "iterator", "custom-accessor", "toString"])(
+  "rejects Buffer own override %s before any caller callback executes",
+  (mode) => {
+    const options: any = input();
+    let calls = 0;
+    if (mode === "length" || mode === "custom-accessor")
+      Object.defineProperty(
+        options.manifest,
+        mode === "length" ? "length" : "custom",
+        {
+          get() {
+            calls++;
+            throw Error("BUFFER_ACCESSOR_EXECUTED");
+          },
+        },
+      );
+    else
+      Object.defineProperty(
+        options.manifest,
+        mode === "iterator" ? Symbol.iterator : mode,
+        {
+          value() {
+            calls++;
+            throw Error("BUFFER_CALLBACK_EXECUTED");
+          },
+        },
+      );
+    expect(() => api(options)).toThrow("TEST_ADMISSION_DECLARATIONS");
+    expect(calls).toBe(0);
+  },
+);
+
+import { captureColdInputs } from "./cold-inputs";
+it("captures exact original bytes into a detached trusted Buffer before caller mutation", () => {
+  const options: any = input(),
+    original = Buffer.from(options.manifest),
+    captured = captureColdInputs(options)!;
+  expect(captured.manifest).not.toBe(options.manifest);
+  expect(captured.manifest).toEqual(original);
+  options.manifest.fill(0);
+  expect(captured.manifest).toEqual(original);
+  expect(api(captured)).toBeTruthy();
+});
+it("captures a SharedArrayBuffer-backed manifest into ordinary detached bytes before hashing", () => {
+  const options: any = input(),
+    shared = new SharedArrayBuffer(options.manifest.length),
+    original = Buffer.from(options.manifest);
+  options.manifest = Buffer.from(shared);
+  original.copy(options.manifest);
+  const captured = captureColdInputs(options)!;
+  expect(captured.manifest!.buffer).not.toBe(shared);
+  options.manifest.fill(0);
+  expect(captured.manifest).toEqual(original);
+  expect(api(captured)).toBeTruthy();
+});

@@ -1,6 +1,13 @@
 /** Capture cold inputs without invoking caller accessors; no I/O/authority. */
 import { types } from "node:util";
 import type { ColdActivationInputs } from "./guard";
+// Captured intrinsics read/copy typed-array storage without caller length/valueOf/iterator hooks.
+const typedArrayLength = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "length",
+)!.get!;
+const typedArraySet = Uint8Array.prototype.set;
+const allocate = Buffer.alloc;
 const fail = (): never => {
   throw Error("TEST_ADMISSION_DECLARATIONS");
 };
@@ -94,11 +101,32 @@ export function captureColdInputs(
   if (
     types.isProxy(r.manifest) ||
     !Buffer.isBuffer(r.manifest) ||
-    Object.getPrototypeOf(r.manifest) !== Buffer.prototype ||
-    r.manifest.length < 1 ||
-    r.manifest.length > 65536
+    Object.getPrototypeOf(r.manifest) !== Buffer.prototype
   )
     return fail();
-  // The existing guard owns the single bounded original literal copy/hash.
+  const original = r.manifest as Buffer;
+  const length = typedArrayLength.call(original) as number;
+  if (!Number.isSafeInteger(length) || length < 1 || length > 65536)
+    return fail();
+  // A genuine Buffer may still own caller accessors/methods. Only its canonical
+  // byte-index DATA descriptors are admitted, before any copy or direct length read.
+  const keys = Reflect.ownKeys(original);
+  if (keys.length !== length) return fail();
+  for (let index = 0; index < length; index++) {
+    if (keys[index] !== String(index)) return fail();
+    const descriptor = Object.getOwnPropertyDescriptor(original, String(index));
+    if (
+      !descriptor?.enumerable ||
+      !("value" in descriptor) ||
+      !Number.isInteger(descriptor.value) ||
+      descriptor.value < 0 ||
+      descriptor.value > 255
+    )
+      return fail();
+  }
+  const captured = allocate(length);
+  typedArraySet.call(captured, original);
+  r.manifest = captured;
+  // The unchanged receipt/local guard hashes its own copy of this detached capture.
   return r as unknown as ColdActivationInputs;
 }
