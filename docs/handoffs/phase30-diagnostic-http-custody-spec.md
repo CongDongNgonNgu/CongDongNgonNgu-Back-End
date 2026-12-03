@@ -1,4 +1,4 @@
-# Diagnostic original HTTP/task custody — closed next-slice contract
+# Diagnostic original HTTP/task custody ï¿½ closed next-slice contract
 
 SPEC_ONLY. Base origin/dev b3af1ca (merged boot/service authority151). No HTTP
 owner, execution grant, publication slot, server listener or test is implemented
@@ -7,10 +7,10 @@ slice requires an as-yet absent private assembly boundary.
 
 ## Decision and source evidence
 
-Keep HTTP transport/task evidence separate from aggregate runtime QUIET. First
-provide an app-owned private constructor closure that creates the original
-server-side attachment boundary and binds the exact native guards/controller.
-Until that closure exists, do not ship an independently exported registry or
+Keep HTTP transport/task evidence separate from aggregate runtime QUIET. Use the
+private two-stage assembly below to create the original server-side attachment
+boundary and bind the exact native guards/controller. This resolves the earlier
+apparent owner-before-Nest/server dependency without a public registry. Do not ship
 `observe(promise)`, `run(work)`, callback/factory list or manual completion port.
 
 The existing boot composition contains ledger, active run, declarations,
@@ -24,7 +24,7 @@ and useValue policy callbacks; it is test composition, not production provenance
 A transport-only observer could be built now, but claiming the requested complete
 HTTP/native-task slice from it would miss the following actual work:
 
-- RequestAccounting.middleware awaits original reserveRequest at lines81–114.
+- RequestAccounting.middleware awaits original reserveRequest at lines81ï¿½114.
 - AccessTokenGuard.canActivate and OptionalAccessTokenGuard.canActivate await
   native SessionService.authenticate before assigning request.user/returning.
 - AttachmentController.metadata owns exact serialized handoff/send completion;
@@ -55,10 +55,64 @@ method's first asynchronous continuation. A pure leaf hook boundary must avoid
 boot?READ?service circular imports. Ordinary constructors without this private
 binding preserve existing behavior and cold public capabilities.
 
-Because this private constructor and its genuine binding do not yet exist in
-current dev, this increment stops at this reviewed contract and test plan. No
-unused generic registry or fabricated production owner is added. Root can next
-approve the exact constructor/resource boundary alongside connected source hooks.
+### Viable private two-stage Nest12 constructor
+
+Installed nest-factory.js awaits initialize/providers before constructing
+NestApplication; nest-application.js constructor registers/creates its HTTP
+server. create() then awaits preloadLazyPackages and returns without listen.
+Therefore the owner can exist before providers without fabricating a server:
+
+1. The sole internal assembly constructor accepts only genuine original claimed
+   boot composition/authority and reviewed original resource bindings. It closes
+   over an owner in UNBOUND state, one private assembly task, exact provider
+   registrations and an unpublished slot. UNBOUND can neither dispatch nor emit a
+   closure receipt. Import creates none of these objects.
+2. Construct the fixed local DynamicModule with leaf providers only. Its own
+   provider factories create the actual SessionService/native guards/controller
+   from exact approved original instances and register those references privately
+   as constructed. No arbitrary caller module/provider/factory or useValue
+   replacement is accepted. Provider construction must not start child/provider
+   I/O; any asynchronous owned construction is enrolled before invocation.
+3. Native guard and controller classes keep their original decorated methods and
+   route/parameter/guard metadata. Add optional opaque private diagnostic binding
+   only; ordinary no-binding behavior stays unchanged. Their source entry hooks
+   associate the actual instance, actual accepted request and fixed category,
+   then enroll the actual original method task before its first await. Completion
+   follows that exact task, never a public completion callback. Private binding
+   writers cannot escape through exported observer methods or DI service APIs.
+   No wrapper replaces prototype/instance route methods and no interceptor
+   unsubscribe substitutes for the original controller Promise.
+4. Call the original NestFactory.create with this fixed module, bodyParser:false
+   and abortOnError:false. Keep its original create task until actual settlement,
+   even if the app foreground stop wins. Once it resolves, privately attachOnce
+   to its actual original self-created server BEFORE app.init/listen. Validate
+   original guard/controller references against private registrations. Attach
+   all connection/request/error/close listeners synchronously. UNBOUND/foreign
+   or unregistered request hooks fail closed; a pre-serving server cannot attach.
+5. Stop before/during create seals forward immediately and prohibits publication.
+   Late create success still attaches for retirement only; it never listens or
+   publishes. Register and await original app/server/provider teardown tasks,
+   retaining exact transport close separately from app.close acknowledgement.
+6. Rejection from create is not absence of partial resources: Nest constructs its
+   server before awaited preloadLazyPackages. A concrete implementation may
+   privately construct/retain the genuine stock ExpressAdapter BEFORE create
+   (never accept a caller adapter) so that its original server remains reachable
+   even on late create failure. Otherwise unobservable partial app/server state
+   remains UNKNOWN/DEBT. Original resource/provider registrations survive failed
+   creation; an inaccessible container cannot be declared closed from rejection.
+7. After successful attach/configure/init, bind all fixed accounting/parser/
+   policies/application references locally, recheck original boot/window/signal
+   and owner state, then make ONE synchronous private publication assignment.
+   No caller publisher exists. Publication is not implicit in Nest create/init.
+   Stop before that assignment keeps the slot empty; stop afterward clears it
+   first and aborts forward. A consumed boot claim/failed assembly cannot retry.
+
+This is a viable next source seam, not implemented by this docs increment. It
+needs no Render pin-delivery channel, main/module export, public listener or
+activation endpoint. The fixed DynamicModule may be internal implementation of
+the ownership constructor; it is not ordinary AppModule or arbitrary plugin
+assembly. Resource binding details remain dependent on the reviewed PG/R2 owners.
+The HTTP receipt must not claim their separate task/transport/global joins.
 
 ## Exact original observation rules
 
@@ -115,7 +169,9 @@ endpoint, factory or platform override becomes a production API. Required cases:
    result. Stop at each boundary; late close/error preserves original identity.
 7. Reentrant/late errors, unknown references, copied/foreign/reused owner receipts
    fail closed; no public completion writer or task-list injection exists.
-8. Seal during construction or final awaited binding prevents publication. One
+8. Seal before attach, during create, on late create success/failure, after attach
+   and during final awaited binding prevents publication. A real failed create
+   after server construction retains that exact adapter/server or honest debt. One
    original boot claim cannot be reconstructed/retried; partial instances stay
    privately owned for retirement. Atomic bundle publication is a later joined
    constructor concern, not established by this HTTP receipt alone.
