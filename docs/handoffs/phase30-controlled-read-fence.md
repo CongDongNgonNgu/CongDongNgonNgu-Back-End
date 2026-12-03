@@ -23,3 +23,30 @@ Ordinary read behavior remains unchanged; ordinary AttachmentRuntime rejects an
 explicit controlled context. No boot/deployment receiver, public activation,
 provider configuration, deployed DDL or runtime flags are introduced. Owned SQL/
 HTTP tests are prepared for CI only; local SQL/provider execution is NOT_RUN.
+
+The connected source uses `RunLedger.controlledAttachmentReads` with exact factory
+references. Retained capacity derives from the finite compiled READ instances;
+foreign/reused contexts cannot add transfers. Fixed once-only HEAD then optional
+GET observations require original integrity completion. HEAD cannot issue GET.
+The controller permit correlates both the exact original context and response,
+and is removed before its asynchronous freshness work. Foreground cancellation
+can reject while original refresh/SQL/SDK/pipeline continuations remain retained.
+Present unsupported SDK bodies retain UNKNOWN debt and cannot be replaced by a
+different body. Retirement clears dispatch timers without clearing ownership.
+
+Local RED was missing generic observation module; GREEN subsequently covered
+caps (including HEAD/tiny-range cap+1), exact object/hash/size/version, copied or
+reused contexts/tickets/header permits, phase misuse, revocation/server-clock
+expiry, no provider I/O while model SQL is locked, late SDK bodies, UNKNOWN debt,
+pending original refresh and pipeline, native session errors and explicit
+controlled METADATA/cold ordinary-runtime denial. The focused eight-suite run
+passed 121 tests with `--detectOpenHandles`; typecheck and Nest build passed.
+
+`attachment-controlled-read-http.sql-spec.ts` prepares nine actual Nest/owned-SQL
+cases using the existing shared HTTP fixture, real IMAGE processing and synthetic
+R2 transport: full/HEAD/single-byte/preview, independent row-lock probes, run
+revocation before HEAD/GET/header handoff, and cancelled late HEAD. The fixture
+creates one exact synthetic parent prerequisite and binds only its READY object.
+The integrating coordinator owns exact SQL-runner allowlist registration. These
+SQL assertions are NOT_RUN locally and do not establish actual TEST/private R2,
+public transport, retention or physical cleanup acceptance.

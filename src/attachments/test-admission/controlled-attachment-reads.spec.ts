@@ -12,6 +12,7 @@ import {
 } from "./controlled-attachment-reads";
 import { R2AttachmentStorage } from "../storage/r2-attachment-storage";
 import { HeadObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { SessionFailure } from "../../auth/session/session.service";
 import type { ControlledActiveRun, MatchedBoundOperation } from "./run-ledger";
 function fixture(method: "GET" | "HEAD" = "GET", range: string | null = null) {
   const now = Date.now(),
@@ -200,7 +201,9 @@ function fixture(method: "GET" | "HEAD" = "GET", range: string | null = null) {
     setBeforeSend(value: typeof beforeSend) {
       beforeSend = value;
     },
-    setBody(value: unknown) { bodyOverride = value; },
+    setBody(value: unknown) {
+      bodyOverride = value;
+    },
   };
 }
 it.each(["GET", "HEAD"] as const)(
@@ -216,11 +219,16 @@ it.each(["GET", "HEAD"] as const)(
         });
       expect(f.manager.pendingTransfers).toBe(1);
       await expect(
-        handoffControlledRead({ ...response }, send),
+        handoffControlledRead({ ...response }, f.context, send),
       ).rejects.toThrow();
-      await handoffControlledRead(response, send);
+      await expect(
+        handoffControlledRead(response, {} as any, send),
+      ).rejects.toThrow();
+      await handoffControlledRead(response, f.context, send);
       await new Promise((r) => setImmediate(r));
-      await expect(handoffControlledRead(response, send)).rejects.toThrow();
+      await expect(
+        handoffControlledRead(response, f.context, send),
+      ).rejects.toThrow();
       expect(send).toHaveBeenCalledTimes(1);
       expect(f.send).toHaveBeenCalledTimes(method === "GET" ? 2 : 1);
       expect(f.manager.pendingTransfers).toBe(0);
@@ -298,7 +306,9 @@ it.each(["before-head", "before-get", "before-headers", "lock-expiry"])(
         const response = await f.run();
         f.setRevoked();
         const output = jest.fn(async () => {});
-        await expect(handoffControlledRead(response, output)).rejects.toThrow();
+        await expect(
+          handoffControlledRead(response, f.context, output),
+        ).rejects.toThrow();
         expect(output).not.toHaveBeenCalled();
       } else await expect(f.run()).rejects.toThrow();
       await new Promise((r) => setImmediate(r));
@@ -331,6 +341,7 @@ it("keeps actual late SDK work after cancellation and denies duplicate/method-mi
     await expect(
       g.manager.run(g.context, g.domain, async (access) => {
         expect(() => access.ticket("GET")).toThrow();
+        expect(()=>access.ticket("UNREVIEWED" as any)).toThrow();
         const ticket = access.ticket("HEAD");
         expect(() => access.ticket("HEAD")).toThrow();
         await g.storage.headTransfer(
@@ -347,18 +358,41 @@ it("keeps actual late SDK work after cancellation and denies duplicate/method-mi
     g.storage.close();
   }
 });
-it.each([false,true])("retains unsupported original provider body debt when late=%s",async late=>{
-  const f=fixture();f.setBody({getReader(){throw Error("unsupported original body");}});
-  let entered!:()=>void,release!:()=>void;
-  const reached=new Promise<void>(r=>entered=r),pending=new Promise<void>(r=>release=r);
-  if(late)f.setBeforeSend(async command=>{if(command instanceof GetObjectCommand){entered();await pending;}});
-  try {
-    const original=f.run();
-    if(late){await reached;f.cancellation.abort();await expect(original).rejects.toThrow();release();await new Promise(r=>setImmediate(r));}
-    else await expect(original).rejects.toThrow();
-    expect(f.manager.pendingTransfers).toBe(1);
-  }finally{release?.();f.storage.close();}
-});
+it.each([false, true])(
+  "retains unsupported original provider body debt when late=%s",
+  async (late) => {
+    const f = fixture();
+    f.setBody({
+      getReader() {
+        throw Error("unsupported original body");
+      },
+    });
+    let entered!: () => void, release!: () => void;
+    const reached = new Promise<void>((r) => (entered = r)),
+      pending = new Promise<void>((r) => (release = r));
+    if (late)
+      f.setBeforeSend(async (command) => {
+        if (command instanceof GetObjectCommand) {
+          entered();
+          await pending;
+        }
+      });
+    try {
+      const original = f.run();
+      if (late) {
+        await reached;
+        f.cancellation.abort();
+        await expect(original).rejects.toThrow();
+        release();
+        await new Promise((r) => setImmediate(r));
+      } else await expect(original).rejects.toThrow();
+      expect(f.manager.pendingTransfers).toBe(1);
+    } finally {
+      release?.();
+      f.storage.close();
+    }
+  },
+);
 it.each(["method", "range", "constraint", "attachment"])(
   "rejects a mismatched actual service %s before SQL or provider work",
   async (field) => {
@@ -388,8 +422,10 @@ it("consumes the header permit before awaiting fresh SQL and retains the origina
     enter();
     await pending;
   });
-  const original = handoffControlledRead(response, send);
-  await expect(handoffControlledRead(response, send)).rejects.toThrow();
+  const original = handoffControlledRead(response, f.context, send);
+  await expect(
+    handoffControlledRead(response, f.context, send),
+  ).rejects.toThrow();
   await entered;
   f.cancellation.abort();
   expect(f.manager.pendingTransfers).toBe(1);
@@ -399,4 +435,41 @@ it("consumes the header permit before awaiting fresh SQL and retains the origina
   expect(f.manager.pendingTransfers).toBe(0);
   expect(send).toHaveBeenCalledTimes(1);
   f.storage.close();
+});
+it("rejects foreground cancellation while an original refresh continuation remains pending, retaining the original task", async () => {
+  const f = fixture("HEAD");
+  let release!: () => void, enter!: () => void;
+  const pending = new Promise<void>((r) => (release = r)),
+    entered = new Promise<void>((r) => (enter = r));
+  f.domain.refresh.mockImplementation(async () => {
+    enter();
+    await pending;
+    return f.d.inventory.actors[0].id;
+  });
+  const original = f.run();
+  await entered;
+  f.cancellation.abort();
+  await expect(original).rejects.toThrow();
+  expect(f.manager.pendingTransfers).toBe(1);
+  expect(f.send).not.toHaveBeenCalled();
+  release();
+  await new Promise((r) => setImmediate(r));
+  expect(f.manager.pendingTransfers).toBe(0);
+  f.storage.close();
+});
+it("preserves original session failure and rechecks server expiry after original domain lock work", async () => {
+  const f = fixture("HEAD"),
+    failure = new SessionFailure("AUTH_SESSION_EXPIRED");
+  f.domain.refresh.mockRejectedValue(failure);
+  await expect(f.run()).rejects.toBe(failure);
+  expect(f.send).not.toHaveBeenCalled();
+  f.storage.close();
+  const g = fixture("HEAD");
+  g.domain.select.mockImplementation(async () => {
+    g.setTime(Date.parse(g.active.expiresAt));
+    return g.selected;
+  });
+  await expect(g.run()).rejects.toThrow();
+  expect(g.send).not.toHaveBeenCalled();
+  g.storage.close();
 });

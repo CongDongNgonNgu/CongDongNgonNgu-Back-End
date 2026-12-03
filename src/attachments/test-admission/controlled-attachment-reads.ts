@@ -43,6 +43,7 @@ interface Entry {
   locator: AttachmentStoredObject["locator"];
 }
 interface Facts {
+  context: ControlledReadContext;
   handle: MatchedBoundOperation;
   active: ControlledActiveRun;
   entry: Entry;
@@ -64,6 +65,7 @@ interface Facts {
   headValid: boolean;
   getIssued: boolean;
   getValid: boolean;
+  failure?: unknown;
 }
 export interface ControlledReadAccess {
   signal: AbortSignal;
@@ -85,17 +87,40 @@ interface Domain {
 const fail = (): never => {
   throw new AttachmentInitiationUnavailable();
 };
+function foreground<T>(f: Facts, actual: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const aborted = () =>
+      reject(f.failure ?? new AttachmentInitiationUnavailable());
+    f.signal.addEventListener("abort", aborted, { once: true });
+    actual.then(
+      (value) => {
+        f.signal.removeEventListener("abort", aborted);
+        resolve(value);
+      },
+      (error) => {
+        f.signal.removeEventListener("abort", aborted);
+        reject(error);
+      },
+    );
+    if (f.signal.aborted) aborted();
+  });
+}
 const responses = new WeakMap<
   object,
-  { consume: (send: () => Promise<void>) => Promise<void> }
+  {
+    context: ControlledReadContext;
+    consume: (send: () => Promise<void>) => Promise<void>;
+  }
 >();
 /** The controller consumes this exact response once; no reusable freshness token. */
 export function handoffControlledRead(
   response: AttachmentReadResponse,
+  context: ControlledReadContext,
   send: () => Promise<void>,
 ): Promise<void> {
   const f = responses.get(response);
-  if (!f) return Promise.reject(new AttachmentInitiationUnavailable());
+  if (!f || f.context !== context)
+    return Promise.reject(new AttachmentInitiationUnavailable());
   responses.delete(response);
   return f.consume(send);
 }
@@ -247,6 +272,7 @@ export class ControlledAttachmentReads {
     const abort = new AbortController(),
       context = Object.freeze({}) as ControlledReadContext;
     const f: Facts = {
+      context,
       handle,
       active,
       entry,
@@ -318,6 +344,7 @@ export class ControlledAttachmentReads {
     this.check(f);
     const c = await this.pool.connect();
     try {
+      this.check(f);
       await c.query("BEGIN");
       await c.query("SET LOCAL statement_timeout='3000ms'");
       await c.query("SET LOCAL lock_timeout='2000ms'");
@@ -355,6 +382,7 @@ export class ControlledAttachmentReads {
       ).rows[0];
       if (!row) return fail();
       const fresh = async () => {
+        this.check(f);
         const began = performance.now(),
           now = (await c.query("SELECT clock_timestamp() AS observed_at"))
             .rows[0]?.observed_at;
@@ -380,6 +408,7 @@ export class ControlledAttachmentReads {
       const result = await work(c);
       await fresh();
       await c.query("COMMIT");
+      if(await domain.refresh()!==f.actor)return fail();
       this.check(f);
       return result;
     } catch (error) {
@@ -444,7 +473,7 @@ export class ControlledAttachmentReads {
         this.release(f);
       },
     );
-    return actual;
+    return foreground(f, actual);
   }
   private async execute(
     f: Facts,
@@ -473,6 +502,7 @@ export class ControlledAttachmentReads {
         selected: f.selected,
         ticket: (phase) => {
           this.check(f);
+          if(phase!=="HEAD"&&phase!=="GET")return fail();
           if (phase === "HEAD") {
             if (f.headIssued) return fail();
             f.headIssued = true;
@@ -515,24 +545,36 @@ export class ControlledAttachmentReads {
       Object.freeze(result.headers);
       Object.freeze(result);
       responses.set(result, {
-        consume: async (send) => {
+        context: f.context,
+        consume: (send) => {
           if (f.handoffStarted) return fail();
           f.handoffStarted = true;
-          try {
-            await fresh();
-            this.check(f);
-            const original = send();
-            this.retain(f, original);
-            await original;
-            this.check(f);
-          } finally {
-            f.handoffSettled = true;
-            this.stop(f);
-          }
+          const actual = (async () => {
+            try {
+              await fresh();
+              this.check(f);
+              const original = send();
+              this.retain(f, original);
+              await original;
+              this.check(f);
+            } catch (error) {
+              f.failure = error;
+              this.stop(f);
+              throw error;
+            } finally {
+              f.handoffSettled = true;
+              clearTimeout(f.timer);
+              f.retired = true;
+              this.release(f);
+            }
+          })();
+          this.retain(f, actual);
+          return foreground(f, actual);
         },
       });
       return result;
     } catch (error) {
+      f.failure = error;
       f.handoffSettled = true;
       this.stop(f);
       throw error;

@@ -16,6 +16,7 @@ it("retains debt for a present unsupported original SDK body even after actual s
       throw Error("not an observed Node body");
     },
   });
+  expect(()=>readTransferBody(o.ticket,Readable.from([]))).toThrow();
   settleReadTransfer(o.ticket);
   abort.abort();
   let closed = false;

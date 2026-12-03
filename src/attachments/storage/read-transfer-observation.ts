@@ -13,6 +13,7 @@ interface Facts {
   body?: Readable;
   bodyClosed: boolean;
   unknownBody: boolean;
+  responseSeen: boolean;
   resolve: () => void;
   abort: () => void;
 }
@@ -47,6 +48,7 @@ export function createReadTransferObservation(
     settled: false,
     bodyClosed: false,
     unknownBody: false,
+    responseSeen: false,
     resolve,
     abort: () => f.body?.destroy(),
   };
@@ -82,7 +84,8 @@ export function settleReadTransfer(ticket: ReadTransferTicket) {
 }
 export function readTransferBody(ticket: ReadTransferTicket, body: unknown) {
   const f = original(ticket);
-  if (!f.started || f.body) return fail();
+  if (!f.started || f.responseSeen) return fail();
+  f.responseSeen = true;
   if (!(body instanceof Readable)) {
     if (body !== undefined) f.unknownBody = true;
     return;
