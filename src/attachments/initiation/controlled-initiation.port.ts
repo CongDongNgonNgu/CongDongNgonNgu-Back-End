@@ -37,6 +37,7 @@ export interface ControlledInitiationPort {
       access: ControlledInitiationAccess,
     ) => Promise<T>,
     projection: ControlledInitiationProjection<R>,
+    restrictiveSignal?: AbortSignal,
   ): Promise<R>;
   continueInitiation<T>(
     context: ControlledInitiationContext,

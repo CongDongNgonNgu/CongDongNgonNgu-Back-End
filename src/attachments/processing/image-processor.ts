@@ -129,6 +129,11 @@ interface Options {
   deadlineMs?: number;
 }
 /** Resource limits are watchdogs, not an OS process/network sandbox. Enablement requires exact Linux runtime gates. */
+const originalImageProcessors = new WeakSet<object>();
+/** Original successful constructor identity only; no config/liveness/native proof. */
+export function isOriginalImageProcessor(value: unknown): value is ImageProcessor {
+  return !!value && typeof value === 'object' && originalImageProcessors.has(value);
+}
 export class ImageProcessor {
   private closed = false;
   private readonly observations = new WeakMap<
@@ -344,6 +349,7 @@ export class ImageProcessor {
       this.deadline > 30000
     )
       throw new ImageProcessingError("PROCESSING_UNAVAILABLE");
+    originalImageProcessors.add(this);
   }
   process(
     bytes: Buffer,

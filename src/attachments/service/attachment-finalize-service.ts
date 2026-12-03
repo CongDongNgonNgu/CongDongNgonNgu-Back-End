@@ -1,6 +1,18 @@
-import type {ControlledFinalizeStatuses,ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
+import {
+  diagnosticServiceManagers,
+  beginDiagnosticFinalization,
+  beginDiagnosticStatus,
+  diagnosticInvocationSignal,
+  assertDiagnosticFinalizationForward,
+  assertDiagnosticFinalizationFormat,
+  assertDiagnosticStatusForward,
+  closeDiagnosticInvocation,
+  type DiagnosticServiceAuthority,
+  type DiagnosticServiceInvocation,
+} from "../test-admission/diagnostic-process-boot";
+import {ControlledFinalizeStatuses,type ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import {SessionFailure} from '../../auth/session/session.service';
-import type {ControlledTextFinalizations,ControlledTextFinalizationContext,TextFinalizationAccess,ControlledImageFinalizations,ControlledImageFinalizationContext,ImageFinalizationAccess,ControlledVideoFinalizations,ControlledVideoFinalizationContext,VideoFinalizationAccess} from '../test-admission/controlled-text-finalize';
+import {ControlledTextFinalizations,ControlledImageFinalizations,ControlledVideoFinalizations,type ControlledTextFinalizationContext,TextFinalizationAccess,ControlledImageFinalizationContext,ImageFinalizationAccess,ControlledVideoFinalizationContext,VideoFinalizationAccess} from '../test-admission/controlled-text-finalize';
 import type {ObservedAttachmentStorage} from '../storage/attachment-storage.port';
 import {createPutLocalClosure,originalPutState} from '../storage/put-supervision-proof';
 import type {ProcessingQuiescence} from '../storage/processing-quiescence-proof';
@@ -27,7 +39,11 @@ export interface AttachmentModerationPolicy {
  review(input:{attachmentId:string;format:AttachmentFormat;artifacts:readonly ProcessorArtifact[]},signal?:AbortSignal):Promise<'ALLOW'|'REJECT'|'QUARANTINE'>;
 }
 export const localValidatedMediaPolicy:AttachmentModerationPolicy={review:async()=> 'ALLOW'};
-interface Options {controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+const originalStatusRun=ControlledFinalizeStatuses.prototype.run;
+const originalStatusOwns=ControlledFinalizeStatuses.prototype.owns;
+const originalProducerRun=ControlledTextFinalizations.prototype.run;
+const originalProducerOwns=ControlledTextFinalizations.prototype.owns;
+interface Options {diagnosticAuthority?:DiagnosticServiceAuthority;controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 interface Request {actorId:string;attachmentId:string;reauthorize:()=>Promise<void>;signal?:AbortSignal;}
 const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b.sizeBytes&&a.sha256===b.sha256&&a.version===b.version&&Object.entries(a.locator).every(([k,v])=>b.locator[k as keyof typeof a.locator]===v);
 /** Shared internal orchestration. All I/O/native work runs outside SQL locks;
@@ -78,6 +94,79 @@ export class AttachmentFinalizeService {
   finally{if(timer)clearTimeout(timer);signal?.removeEventListener('abort',cancel);controller.abort();}
  }
  async finalize(request:Request,context?:ControlledTextFinalizationContext|ControlledImageFinalizationContext|ControlledVideoFinalizationContext|ControlledFinalizeStatusContext):Promise<AttachmentDraftStatus>{
+    if (this.options.diagnosticAuthority !== undefined) {
+      const authority = this.options.diagnosticAuthority,
+        configured = diagnosticServiceManagers(authority),
+        statuses = this.options.controlledStatuses;
+      if (
+        (this.options.controlled !== undefined &&
+          this.options.controlled !== configured.text) ||
+        (this.options.controlledImages !== undefined &&
+          this.options.controlledImages !== configured.image) ||
+        (this.options.controlledVideos !== undefined &&
+          this.options.controlledVideos !== configured.video) ||
+        (statuses !== undefined && statuses !== configured.statuses)
+      )
+        throw new AttachmentInitiationUnavailable();
+      const status = !!statuses && originalStatusOwns.call(statuses, context);
+      const manager = status
+        ? statuses
+        : [
+            this.options.controlledVideos,
+            this.options.controlledImages,
+            this.options.controlled,
+          ].find((m) => m && originalProducerOwns.call(m, context));
+      if (!manager) throw new AttachmentInitiationUnavailable();
+      const invocation = status
+          ? beginDiagnosticStatus(authority, statuses!, context)
+          : beginDiagnosticFinalization(
+              authority,
+              manager as ControlledTextFinalizations,
+              context,
+            ),
+        native = request.reauthorize,
+        signal = AbortSignal.any([
+          diagnosticInvocationSignal(invocation),
+          ...(request.signal ? [request.signal] : []),
+        ]),
+        forward = status
+          ? assertDiagnosticStatusForward
+          : assertDiagnosticFinalizationForward;
+      const wrapped = {
+        ...request,
+        signal,
+        reauthorize: async () => {
+          forward(invocation);
+          await native();
+          forward(invocation);
+        },
+      };
+      try {
+        if (status)
+          return await originalStatusRun.call(
+            statuses!,
+            context as ControlledFinalizeStatusContext,
+            { actorId: request.actorId, attachmentId: request.attachmentId },
+            wrapped.reauthorize,
+            signal,
+          );
+        return (await originalProducerRun.call(
+          manager as ControlledTextFinalizations,
+          context as ControlledTextFinalizationContext,
+          { actorId: request.actorId, attachmentId: request.attachmentId },
+          wrapped.reauthorize,
+          (access) =>
+            this.execute(
+              { ...wrapped, signal: AbortSignal.any([signal, access.signal]) },
+              access,
+              invocation,
+            ),
+          signal,
+        )) as AttachmentDraftStatus;
+      } finally {
+        closeDiagnosticInvocation(invocation);
+      }
+    }
   if(this.options.controlledStatuses?.owns(context)){const format=this.options.controlledStatuses.format(context);if(!this.capabilities.enabled||!this.capabilities[format==='IMAGE'?'image':format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();return this.options.controlledStatuses.run(context,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,request.signal);}
   if(this.options.controlledVideos?.owns(context))return this.options.controlledVideos.run(context as ControlledVideoFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));
   if(this.options.controlledImages?.owns(context))return this.options.controlledImages.run(context as ControlledImageFinalizationContext,{actorId:request.actorId,attachmentId:request.attachmentId},request.reauthorize,access=>this.execute({...request,signal:request.signal?AbortSignal.any([request.signal,access.signal]):access.signal},access));
@@ -85,14 +174,14 @@ export class AttachmentFinalizeService {
   if(this.options.controlled||this.options.controlledImages||this.options.controlledVideos)throw new AttachmentInitiationUnavailable();
   if(arguments.length>=2)throw new AttachmentInitiationUnavailable();return this.execute(request);
  }
- private async execute(request:Request,controlled?:TextFinalizationAccess|ImageFinalizationAccess|VideoFinalizationAccess):Promise<AttachmentDraftStatus>{
+ private async execute(request:Request,controlled?:TextFinalizationAccess|ImageFinalizationAccess|VideoFinalizationAccess,invocation?:DiagnosticServiceInvocation):Promise<AttachmentDraftStatus>{
   const media=controlled&&'format' in controlled&&(controlled.format==='IMAGE'||controlled.format==='VIDEO')?controlled as ImageFinalizationAccess|VideoFinalizationAccess:undefined;
   const tx=<T>(work:(c:import('pg').PoolClient)=>Promise<T>)=>controlled?controlled.stage(work):transaction(this.pool,work);
   const {actorId:actor,attachmentId:id,signal}=request;await request.reauthorize();this.live(signal);
-  if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
+  if(invocation)assertDiagnosticFinalizationForward(invocation);else if(!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
   await tx(c=>this.quotas.consumeRead(c,actor));
   const admit=async(c:import('pg').PoolClient)=>{
-   const row=await lockAuthorizedDraft(c,actor,id);if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
+   const row=await lockAuthorizedDraft(c,actor,id);if(invocation)assertDiagnosticFinalizationFormat(invocation,row.format);else if(!this.capabilities[row.format==='IMAGE'?'image':row.format==='VIDEO'?'video':'text'])throw new AttachmentInitiationUnavailable();
    if(controlled&&(row.format!==(media?.format??'TEXT')||row.state!=='PENDING'))throw new AttachmentFinalizationError();
    if(row.state==='READY'||row.state==='REJECTED')return {status:projectDraft(row)};
    if(row.state!=='PENDING')throw new AttachmentFinalizationError();
