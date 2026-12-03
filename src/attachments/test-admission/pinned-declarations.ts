@@ -1,3 +1,4 @@
+import { captureColdInputs } from "./cold-inputs";
 import {
   validateSourceCleanupDeclarations,
   validateThumbnailCleanupDeclarations,
@@ -7,6 +8,9 @@ import {
 } from "./source-cleanup-declarations";
 import {
   validatePinnedLiteral,
+  validateColdPinnedLiteral,
+  type ColdActivationInputs,
+  type ColdPinnedLiteral,
   validateEnvelopeValue,
   type ActivationInputs,
   type ActivationEnvelope,
@@ -30,6 +34,10 @@ import {
 import { type RequestCatalogue } from "./request-catalogue";
 import { compileConservativeReadCatalogue } from "./read-ceilings";
 
+export type StructuralPinnedDeclarations = Omit<
+  PinnedDeclarations,
+  "deploymentId"
+>;
 export interface PinnedDeclarations {
   readonly sourceSha: string;
   readonly deploymentId: string;
@@ -129,137 +137,163 @@ export function validatePinnedDeclarations(
   try {
     const pinned = validatePinnedLiteral(options);
     if (pinned === null) return null;
-    const raw = root(pinned.value);
-    const envelope = validateEnvelopeValue(raw.envelope, pinned.nowMs);
-    const inventory = validateFixtureInventory(raw.inventory, envelope);
-    const operations = validateOperationDeclarations(
-      raw.operations,
-      inventory,
-      envelope,
-    );
-    const internalCleanup = validateSourceCleanupDeclarations(
-      raw.internalCleanup,
-      inventory,
-      operations,
-    );
-    const normalizedCleanup = validateNormalizedCleanupDeclarations(
-      raw.normalizedCleanup,
-      inventory,
-      operations,
-      internalCleanup,
-    );
-    const thumbnailCleanup = validateThumbnailCleanupDeclarations(
-      raw.thumbnailCleanup,
-      inventory,
-      operations,
-      internalCleanup,
-      normalizedCleanup,
-    );
-    const refs = operations.map((operation) => ({
-      operationKey: operation.key,
-      attachmentId: operation.attachmentId,
-      slotKeys: operation.slotKeys,
-    }));
-    const allocations = validateAllocationReferences(
-      raw.allocationSlots,
-      inventory,
-      envelope,
-      [
-        ...refs,
-        ...[...internalCleanup, ...normalizedCleanup, ...thumbnailCleanup].map(
-          (e) => ({
-            operationKey: e.key,
-            attachmentId: e.attachmentId,
-            slotKeys: [e.jobSlotKey],
-          }),
-        ),
-      ],
-    );
-    const objectIdentities = validateObjectIdentities(
-      raw.objectIdentities,
-      inventory,
-      allocations,
-    );
-    for (const entry of internalCleanup) {
-      const object = objectIdentities.find(
-          (o) =>
-            o.variant === "source" &&
-            o.operationKey === entry.sourceOperationKey &&
-            o.attachmentId === entry.attachmentId,
-        ),
-        slot = allocations.slots.find((s) => s.key === entry.jobSlotKey);
-      if (
-        !object ||
-        object.objectId !== entry.objectId ||
-        !slot ||
-        slot.role !== "CLEANUP_JOB" ||
-        slot.operationKey !== entry.key ||
-        slot.attachmentId !== entry.attachmentId
-      )
-        return fail();
-    }
-    for (const e of [...normalizedCleanup, ...thumbnailCleanup]) {
-      const object = objectIdentities.find(
-          (o) =>
-            o.variant ===
-              (thumbnailCleanup.includes(e) ? "thumbnail" : "normalized") &&
-            o.operationKey === e.creatorOperationKey &&
-            o.attachmentId === e.attachmentId,
-        ),
-        slot = allocations.slots.find((s) => s.key === e.jobSlotKey);
-      if (
-        !object ||
-        object.objectId !== e.objectId ||
-        !slot ||
-        slot.role !== "CLEANUP_JOB" ||
-        slot.operationKey !== e.key ||
-        slot.attachmentId !== e.attachmentId
-      )
-        return fail();
-    }
-    const byKey = new Map(
-      operations.map((operation) => [operation.key, operation]),
-    );
-    for (const identity of objectIdentities) {
-      const operation = byKey.get(identity.operationKey);
-      if (
-        !operation ||
-        operation.attachmentId !== identity.attachmentId ||
-        operation.kind !==
-          (identity.variant === "source" ? "UPLOAD" : "FINALIZE")
-      )
-        return fail();
-    }
-    for (const slot of allocations.slots) {
-      if (slot.role !== "ATTACHMENT") continue;
-      const operation = byKey.get(slot.operationKey);
-      if (
-        !operation ||
-        operation.kind !== "INITIATE" ||
-        operation.attachmentId !== slot.attachmentId
-      )
-        return fail();
-    }
-    // Revalidate the same frozen raw records. Parsed INITIATE bodies are not raw DTOs.
-    const { catalogue } = compileConservativeReadCatalogue(
-      raw.operations,
-      inventory,
-      envelope,
-    );
+    const declarations = validateStructure(pinned);
     return Object.freeze({
-      sourceSha: pinned.sourceSha,
+      ...declarations,
       deploymentId: pinned.deploymentId,
-      manifestSha256: pinned.manifestSha256,
-      envelope,
-      inventory,
-      operations,
-      allocations,
-      objectIdentities,
-      catalogue,
-      ...(internalCleanup.length ? { internalCleanup } : {}),
-      ...(normalizedCleanup.length ? { normalizedCleanup } : {}),
-      ...(thumbnailCleanup.length ? { thumbnailCleanup } : {}),
     });
+  } catch {
+    return fail();
+  }
+}
+
+function validateStructure(
+  pinned: Pick<
+    ColdPinnedLiteral,
+    "sourceSha" | "manifestSha256" | "nowMs" | "value"
+  >,
+): StructuralPinnedDeclarations {
+  const raw = root(pinned.value);
+  const envelope = validateEnvelopeValue(raw.envelope, pinned.nowMs);
+  const inventory = validateFixtureInventory(raw.inventory, envelope);
+  const operations = validateOperationDeclarations(
+    raw.operations,
+    inventory,
+    envelope,
+  );
+  const internalCleanup = validateSourceCleanupDeclarations(
+    raw.internalCleanup,
+    inventory,
+    operations,
+  );
+  const normalizedCleanup = validateNormalizedCleanupDeclarations(
+    raw.normalizedCleanup,
+    inventory,
+    operations,
+    internalCleanup,
+  );
+  const thumbnailCleanup = validateThumbnailCleanupDeclarations(
+    raw.thumbnailCleanup,
+    inventory,
+    operations,
+    internalCleanup,
+    normalizedCleanup,
+  );
+  const refs = operations.map((operation) => ({
+    operationKey: operation.key,
+    attachmentId: operation.attachmentId,
+    slotKeys: operation.slotKeys,
+  }));
+  const allocations = validateAllocationReferences(
+    raw.allocationSlots,
+    inventory,
+    envelope,
+    [
+      ...refs,
+      ...[...internalCleanup, ...normalizedCleanup, ...thumbnailCleanup].map(
+        (e) => ({
+          operationKey: e.key,
+          attachmentId: e.attachmentId,
+          slotKeys: [e.jobSlotKey],
+        }),
+      ),
+    ],
+  );
+  const objectIdentities = validateObjectIdentities(
+    raw.objectIdentities,
+    inventory,
+    allocations,
+  );
+  for (const entry of internalCleanup) {
+    const object = objectIdentities.find(
+        (o) =>
+          o.variant === "source" &&
+          o.operationKey === entry.sourceOperationKey &&
+          o.attachmentId === entry.attachmentId,
+      ),
+      slot = allocations.slots.find((s) => s.key === entry.jobSlotKey);
+    if (
+      !object ||
+      object.objectId !== entry.objectId ||
+      !slot ||
+      slot.role !== "CLEANUP_JOB" ||
+      slot.operationKey !== entry.key ||
+      slot.attachmentId !== entry.attachmentId
+    )
+      return fail();
+  }
+  for (const e of [...normalizedCleanup, ...thumbnailCleanup]) {
+    const object = objectIdentities.find(
+        (o) =>
+          o.variant ===
+            (thumbnailCleanup.includes(e) ? "thumbnail" : "normalized") &&
+          o.operationKey === e.creatorOperationKey &&
+          o.attachmentId === e.attachmentId,
+      ),
+      slot = allocations.slots.find((s) => s.key === e.jobSlotKey);
+    if (
+      !object ||
+      object.objectId !== e.objectId ||
+      !slot ||
+      slot.role !== "CLEANUP_JOB" ||
+      slot.operationKey !== e.key ||
+      slot.attachmentId !== e.attachmentId
+    )
+      return fail();
+  }
+  const byKey = new Map(
+    operations.map((operation) => [operation.key, operation]),
+  );
+  for (const identity of objectIdentities) {
+    const operation = byKey.get(identity.operationKey);
+    if (
+      !operation ||
+      operation.attachmentId !== identity.attachmentId ||
+      operation.kind !== (identity.variant === "source" ? "UPLOAD" : "FINALIZE")
+    )
+      return fail();
+  }
+  for (const slot of allocations.slots) {
+    if (slot.role !== "ATTACHMENT") continue;
+    const operation = byKey.get(slot.operationKey);
+    if (
+      !operation ||
+      operation.kind !== "INITIATE" ||
+      operation.attachmentId !== slot.attachmentId
+    )
+      return fail();
+  }
+  // Revalidate the same frozen raw records. Parsed INITIATE bodies are not raw DTOs.
+  const { catalogue } = compileConservativeReadCatalogue(
+    raw.operations,
+    inventory,
+    envelope,
+  );
+  return Object.freeze({
+    sourceSha: pinned.sourceSha,
+    manifestSha256: pinned.manifestSha256,
+    envelope,
+    inventory,
+    operations,
+    allocations,
+    objectIdentities,
+    catalogue,
+    ...(internalCleanup.length ? { internalCleanup } : {}),
+    ...(normalizedCleanup.length ? { normalizedCleanup } : {}),
+    ...(thumbnailCleanup.length ? { thumbnailCleanup } : {}),
+  });
+}
+
+/** Complete cold structural data only; receipt-bound callers must revalidate original inputs. */
+export function validateColdPinnedDeclarations(
+  options?: ColdActivationInputs,
+): StructuralPinnedDeclarations | null {
+  try {
+    const input = captureColdInputs(options);
+    if (input === null) return null;
+    const pinned = validateColdPinnedLiteral(input);
+    if (pinned === null) return null;
+    return validateStructure(pinned);
   } catch {
     return fail();
   }
