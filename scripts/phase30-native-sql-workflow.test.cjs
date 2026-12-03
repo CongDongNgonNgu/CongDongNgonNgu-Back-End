@@ -50,7 +50,7 @@ test("actual native SQL proof consumes the original packaged graph before Nest d
       assert.match(run, /for mode in positive revoked/);
       assert.match(
         run,
-        /timeout --signal=TERM --kill-after=5s 90s sudo -n unshare/,
+        /sudo -n timeout --signal=TERM --kill-after=5s 90s unshare/,
       );
       assert.match(run, /verify-native-video-sql-entry\.cjs/);
       assert.match(run, /\"\$manifest_pin\"/);
