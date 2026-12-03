@@ -1,5 +1,5 @@
-import type { VideoProcessingGate } from "../../src/attachments/storage/processing-quiescence-proof";
-import { createNativeGateTrace } from "./native-video-gate-trace.fixture";
+import type { VideoProcessingGate } from "../storage/processing-quiescence-proof";
+import { createNativeGateTrace } from "../../../test/phase30/native-video-gate-trace.fixture";
 it("traces the exact gate while preserving the original pending callback and its unmodified deadline", async () => {
   const trace = createNativeGateTrace(),
     ticket = {} as any,
@@ -40,3 +40,4 @@ it("retains the exact original callback rejection without inventing a successful
   ).rejects.toBe(error);
   expect(trace.entries).toEqual([{ gate, state: "REJECTED" }]);
 });
+

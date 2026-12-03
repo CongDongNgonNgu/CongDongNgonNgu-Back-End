@@ -45,6 +45,9 @@ test("actual native SQL proof consumes the original packaged graph before Nest d
         true,
         "owned PostgreSQL extensions must be prepared",
       );
+      assert.match(run, /compile-native-video-sql-proof\.cjs/);
+      assert.doesNotMatch(run, /jest\/bin|ts-jest/);
+      assert.match(run, /for mode in positive revoked/);
       assert.match(run, /env -i/);
       assert.match(run, /--kill-child=SIGKILL/);
       assert.match(

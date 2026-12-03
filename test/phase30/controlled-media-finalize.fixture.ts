@@ -1,6 +1,5 @@
-import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import sharp from "sharp";
+
 import { ImageProcessor } from "../../src/attachments/processing/image-processor";
 import { createControlledImagePlanRoot } from "./pinned-image-plan-fixture";
 import { createPinnedPlanOptions } from "./pinned-plan-fixture";
@@ -37,14 +36,11 @@ import { RUN_LEDGER_DDL } from "../../src/attachments/test-admission/run-ledger-
 import { ACTIVATION_CONTROL_DDL } from "../../src/attachments/test-admission/activation-control-schema";
 /** Owned PostgreSQL proof only. These declarations do not attest process or provider state. */
 import { createControlledVideoPlanRoot } from "./pinned-video-plan-fixture";
-import {
-  createSqlVideoProcessor,
-  type SqlVideoOptions,
-} from "./controlled-video-job.fixture";
+import type { SqlVideoOptions } from "./controlled-video-job.fixture";
 import { syntheticMp4 } from "../../src/attachments/video/synthetic-fixtures";
 import { ControlledVideoFinalizations } from "../../src/attachments/test-admission/controlled-text-finalize";
 import { ControlledVideoProcessor } from "../../src/attachments/video-processing/controlled-video-processor";
-export function createControlledMediaSqlFixture(
+export function createControlledMediaSqlHarness(
   format: "IMAGE" | "VIDEO" = "IMAGE",
 ) {
   const db = new SqlHarness();
@@ -54,14 +50,14 @@ export function createControlledMediaSqlFixture(
     | ((client: PoolClient, sql: string, values?: unknown[]) => Promise<any>)
     | undefined;
   const sqlTrace: string[] = [];
-  beforeEach(() => {
+  const reset = () => {
     sqlTrace.length = 0;
     sqlHook = undefined;
     sqlFailures.length = 0;
-  });
+  };
   let proofPool: ConstructorParameters<typeof RunLedger>[0];
   const table = (name: string) => '"' + db.schema + '".' + name;
-  beforeAll(async () => {
+  const openDatabase = async () => {
     await db.open();
     await db.migration("0027_phase22_study_groups.down.sql");
     const files = (
@@ -130,10 +126,12 @@ export function createControlledMediaSqlFixture(
     };
     proofPool = pool as ConstructorParameters<typeof RunLedger>[0];
     ledger = new RunLedger(proofPool);
-  }, 180000);
+  };
   let compiled: string;
-  beforeAll(async () => {
+  const compileImage = async () => {
     if (format === "VIDEO") return;
+    const { transpileModule, ModuleKind, ScriptTarget } =
+      await import("typescript");
     compiled = await mkdtemp(path.join(process.cwd(), ".image-sql-worker-"));
     for (const directory of ["processing", "validation"]) {
       await mkdir(path.join(compiled, directory));
@@ -157,8 +155,8 @@ export function createControlledMediaSqlFixture(
         );
       }
     }
-  });
-  afterAll(async () => {
+  };
+  const close = async () => {
     await db.close();
     if (compiled) {
       if (
@@ -171,7 +169,7 @@ export function createControlledMediaSqlFixture(
         throw Error("unsafe compiled scratch");
       await rm(compiled, { recursive: true, force: true });
     }
-  });
+  };
   async function pipeline(
     options: {
       moderation?: { review: () => Promise<"ALLOW" | "REJECT" | "QUARANTINE"> };
@@ -193,14 +191,17 @@ export function createControlledMediaSqlFixture(
         ? options.videoInput
           ? Buffer.from(options.videoInput)
           : Buffer.from(syntheticMp4.videoOnly.base64, "base64")
-        : await sharp({
-            create: {
-              width: 1200,
-              height: 800,
-              channels: 3,
-              background: "red",
-            },
-          })
+        : await (
+            await import("sharp")
+          )
+            .default({
+              create: {
+                width: 1200,
+                height: 800,
+                channels: 3,
+                background: "red",
+              },
+            })
             .png()
             .toBuffer();
     const actor = randomUUID();
@@ -420,7 +421,9 @@ export function createControlledMediaSqlFixture(
       format === "VIDEO" ? await options.videoProcessor?.(input) : undefined;
     const video =
       format === "VIDEO" && !nativeVideo
-        ? await createSqlVideoProcessor(input, options.video)
+        ? await (
+            await import("./controlled-video-job.fixture")
+          ).createSqlVideoProcessor(input, options.video)
         : undefined;
     const processor =
       nativeVideo?.processor ??
@@ -579,5 +582,28 @@ export function createControlledMediaSqlFixture(
     }
   }
 
-  return { db, table, pipeline, sqlTrace, sqlFailures };
+  return {
+    db,
+    table,
+    pipeline,
+    sqlTrace,
+    sqlFailures,
+    reset,
+    open: async () => {
+      await openDatabase();
+      await compileImage();
+    },
+    close,
+  };
+}
+
+/** Existing Jest entry preserves case registration; lifecycle itself has no framework dependency. */
+export function createControlledMediaSqlFixture(
+  format: "IMAGE" | "VIDEO" = "IMAGE",
+) {
+  const fixture = createControlledMediaSqlHarness(format);
+  beforeEach(fixture.reset);
+  beforeAll(fixture.open, 180000);
+  afterAll(fixture.close);
+  return fixture;
 }
