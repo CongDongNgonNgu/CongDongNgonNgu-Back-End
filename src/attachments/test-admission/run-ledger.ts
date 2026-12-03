@@ -351,6 +351,30 @@ export class RunLedger {
    );
    return context;
  }
+  /** Original unused context identity only. Existing continuation remains sole consumer. */
+  inspectDiagnosticInitiationContext(
+    context: unknown,
+    active: ControlledActiveRun,
+  ) {
+    const f = this.initiationContexts.get(
+      context as ControlledInitiationContext,
+    );
+    if (
+      !f ||
+      this.matchedBindings.get(f.handle)?.active !== active ||
+      f.signal.aborted
+    )
+      return fail();
+    return Object.freeze({
+      attachmentId: f.handle.attachmentId,
+      policyKey: f.handle.policyKey,
+      policyAttemptKey: f.handle.policyAttemptKey,
+      mode: f.mode,
+      actorId: f.actorId,
+      sessionId: f.sessionId,
+      initiationFingerprint: f.fingerprint,
+    });
+  }
  /** Trusted repository callbacks only, never request callbacks or external I/O.
   * Each independent transaction locks the original ledger rows before product writes. */
  continueInitiation<T, R>(
@@ -362,6 +386,7 @@ export class RunLedger {
      access: ControlledInitiationAccess,
    ) => Promise<T>,
    projection: ControlledInitiationProjection<R>,
+   restrictiveSignal?: AbortSignal,
  ): Promise<R>;
  continueInitiation<T>(
    context: ControlledInitiationContext,
@@ -381,9 +406,11 @@ export class RunLedger {
      access: ControlledInitiationAccess,
    ) => Promise<T>,
    projectionInput?: ControlledInitiationProjection<R>,
+   restrictiveSignal?: AbortSignal,
  ): Promise<T | R> {
-   const facts = this.initiationContexts.get(context);
+   const originalFacts = this.initiationContexts.get(context);
    this.initiationContexts.delete(context);
+   const facts=originalFacts && (restrictiveSignal?{...originalFacts,signal:AbortSignal.any([originalFacts.signal,restrictiveSignal])}:originalFacts);
    if (!facts || facts.signal.aborted) return fail();
    const f = closed(input, ["actorId", "fingerprint"]);
    if (

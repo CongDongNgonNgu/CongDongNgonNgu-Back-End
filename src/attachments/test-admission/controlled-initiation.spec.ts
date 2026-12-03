@@ -101,7 +101,7 @@ async function fixture(replay = false) {
   sql.length = 0;
   query.mockClear();
   pool.connect.mockClear();
-  return { ledger, handle, sql, query, pool, client };
+  return { ledger, handle, sql, query, pool, client, active };
 }
 describe("private controlled INITIATE continuation", () => {
   it("issues once without taking ID, consumes before rate await, owns rate then locked domain TX and closes helpers", async () => {
@@ -605,4 +605,64 @@ describe("post-initiation projection lifetime", () => {
     expect(projection.select).not.toHaveBeenCalled();
     expect(f.sql.filter((q) => q === "COMMIT")).toHaveLength(2);
   });
+});
+it("diagnostic INITIATE inspection matches original ledger active and cannot reconstruct a context", async () => {
+  const f = await fixture(),
+    ctx = f.ledger.issueMatchedInitiationContext(
+      f.handle,
+      facts,
+      new AbortController().signal,
+    ),
+    inspect = (f.ledger as any).inspectDiagnosticInitiationContext.bind(
+      f.ledger,
+    );
+  expect(inspect(ctx, f.active)).toMatchObject({
+    attachmentId: f.handle.attachmentId,
+    policyKey: f.handle.policyKey,
+    policyAttemptKey: f.handle.policyAttemptKey,
+    mode: "CREATE_ALLOWED",
+  });
+  expect(() => inspect(ctx, { ...f.active })).toThrow();
+  expect(() => inspect({ ...ctx }, f.active)).toThrow();
+  await expect(
+    f.ledger.continueInitiation(
+      ctx,
+      { ...continuationFacts, actorId: id(999) },
+      async () => {},
+      async () => 0,
+    ),
+  ).rejects.toThrow();
+  expect(() => inspect(ctx, f.active)).toThrow();
+  expect(f.pool.connect).not.toHaveBeenCalled();
+});
+it("restrictive boot signal closes original projected initiation before rate/domain/projection SQL", async () => {
+  const f = await fixture(),
+    ctx = f.ledger.issueMatchedInitiationContext(
+      f.handle,
+      facts,
+      new AbortController().signal,
+    ),
+    boot = new AbortController(),
+    rate = jest.fn(async () => {}),
+    domain = jest.fn(async () => 1),
+    projection = {
+      refresh: jest.fn(async () => {}),
+      rate: jest.fn(async () => {}),
+      select: jest.fn(async () => 1),
+    };
+  boot.abort();
+  await expect(
+    (f.ledger.continueInitiation as any)(
+      ctx,
+      continuationFacts,
+      rate,
+      domain,
+      projection,
+      boot.signal,
+    ),
+  ).rejects.toThrow();
+  expect(rate).not.toHaveBeenCalled();
+  expect(domain).not.toHaveBeenCalled();
+  expect(projection.refresh).not.toHaveBeenCalled();
+  expect(f.pool.connect).not.toHaveBeenCalled();
 });

@@ -688,3 +688,21 @@ it.each(["PENDING","READY","REJECTED"])("VIDEO STATUS projects %s with zero prod
 it.each(["IMAGE","TEXT",null])("VIDEO STATUS rejects foreign SQL marker %s before product rate",async format=>{
  const f=fixture("VIDEO"),context=f.issue();f.setFormat(format);await expect(f.executor.run(context,f.requestIdentity,f.refresh)).rejects.toThrow();expect(f.quota).not.toHaveBeenCalled();expect(f.read).not.toHaveBeenCalled();
 });
+it("diagnostic STATUS inspection requires original active object and unused context while historical owns stays distinct", async () => {
+  const f = fixture(true),
+    ctx = f.issue(),
+    inspect = (f.executor as any).inspectDiagnosticContext.bind(f.executor);
+  expect(inspect(ctx, f.active)).toMatchObject({
+    attachmentId: f.h.attachmentId,
+    mode: "STATUS_ONLY",
+    format: "IMAGE",
+  });
+  expect(() => inspect(ctx, { ...f.active })).toThrow();
+  expect(() => inspect({ ...ctx }, f.active)).toThrow();
+  await expect(
+    f.executor.run(ctx, { ...f.requestIdentity, actorId: id(999) }, f.refresh),
+  ).rejects.toThrow();
+  expect(f.executor.owns(ctx)).toBe(true);
+  expect(() => inspect(ctx, f.active)).toThrow();
+  expect(f.connect).not.toHaveBeenCalled();
+});

@@ -25,7 +25,7 @@ import {
   type ReadTransferTicket,
 } from "../storage/read-transfer-observation";
 import type { AttachmentReadResponse } from "../service/attachment-read-service";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 declare const brand: unique symbol;
 export type ControlledReadContext = Readonly<{ [brand]: true }>;
 declare const metadataBrand: unique symbol;
