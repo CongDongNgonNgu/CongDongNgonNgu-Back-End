@@ -7,7 +7,7 @@ import {
   AttachmentQuotaError,
 } from "../attachment-quota-ledger";
 import { AttachmentFinalizationError } from "../finalization/attachment-finalization-ledger";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import {
   lockAuthorizedDraft,
   readDraftStatus,
@@ -42,6 +42,7 @@ interface Entry {
   readonly candidate: Readonly<RequestCandidate>;
 }
 interface Facts {
+  readonly originalActive: ControlledActiveRun;
   readonly entry: Entry;
   readonly active: ControlledActiveRun;
   readonly attemptKey: string;
@@ -368,6 +369,7 @@ export class ControlledFinalizeStatuses {
         ctx,
         Object.freeze({
           entry,
+          originalActive: active,
           active: Object.freeze({ ...tuple, mode: "CONTROLLED" as const }),
           attemptKey: h.attemptKey,
           signal,
@@ -378,6 +380,20 @@ export class ControlledFinalizeStatuses {
     } catch {
       return fail();
     }
+  }
+  /** Unused local context metadata only; historical owns is deliberately separate. */
+  inspectDiagnosticContext(context: unknown, active: ControlledActiveRun) {
+    const f = this.contexts.get(context as ControlledFinalizeStatusContext);
+    if (!f || f.originalActive !== active || f.signal.aborted) return fail();
+    return Object.freeze({
+      attachmentId: f.entry.attachmentId,
+      policyKey: f.entry.policyKey,
+      policyAttemptKey: f.entry.policyAttemptKey,
+      mode: "STATUS_ONLY" as const,
+      actorId: f.entry.actorId,
+      sessionId: f.entry.sessionId,
+      format: f.entry.format,
+    });
   }
   async run(
     context: ControlledFinalizeStatusContext,

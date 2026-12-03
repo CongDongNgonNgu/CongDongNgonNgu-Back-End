@@ -2,7 +2,7 @@ import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import { SessionFailure } from "../../auth/session/session.service";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import { AttachmentAuthorizationError } from "../authorization/attachment-authorization";
 import { AttachmentQuotaError } from "../attachment-quota-ledger";
 import { AttachmentDraftConflict } from "../initiation/attachment-draft-repository";
@@ -72,6 +72,7 @@ interface Entry {
   creatorAttemptKey: string;
 }
 interface Facts {
+  originalActive: ControlledActiveRun;
   entry: Entry;
   active: ControlledActiveRun;
   attemptKey: string;
@@ -300,6 +301,7 @@ export class ControlledCompletedUploadReplays {
         ctx,
         Object.freeze({
           entry,
+          originalActive: active,
           active: Object.freeze({ ...tuple, mode: "CONTROLLED" as const }),
           attemptKey: h.attemptKey,
           history,
@@ -310,6 +312,22 @@ export class ControlledCompletedUploadReplays {
     } catch {
       return fail();
     }
+  }
+  /** Original object identity, not the detached tuple used by SQL. No grant. */
+  inspectDiagnosticContext(context: unknown, active: ControlledActiveRun) {
+    const f = this.contexts.get(
+      context as ControlledCompletedUploadReplayContext,
+    );
+    if (!f || f.originalActive !== active || f.signal.aborted) return fail();
+    return Object.freeze({
+      attachmentId: f.entry.attachmentId,
+      policyKey: f.entry.policyKey,
+      policyAttemptKey: f.entry.policyAttemptKey,
+      mode: "COMPLETED_REPLAY" as const,
+      actorId: f.entry.actorId,
+      sessionId: f.entry.sessionId,
+      initiationFingerprint: f.entry.fingerprint,
+    });
   }
   async retryRetirements(): Promise<{ remaining: number }> {
     for (const r of [...this.retirements]) {

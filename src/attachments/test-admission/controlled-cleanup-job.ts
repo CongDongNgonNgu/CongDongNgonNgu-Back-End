@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
+import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 export type RetirementPurpose =
   | "UPLOAD_FAILURE"
   | "SOURCE_UNFINALIZED_RETIREMENT"
