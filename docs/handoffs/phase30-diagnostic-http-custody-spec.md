@@ -114,6 +114,69 @@ the ownership constructor; it is not ordinary AppModule or arbitrary plugin
 assembly. Resource binding details remain dependent on the reviewed PG/R2 owners.
 The HTTP receipt must not claim their separate task/transport/global joins.
 
+## Fixed native hook and DI refinement
+
+The concrete hook leaf may export only a TYPE-only DiagnosticHttpHooks interface
+and a constant DI token. It imports guard/controller/ExecutionContext/Express
+classes as types only; it never imports the assembly factory or registers an
+owner. There is no exported register, run(callback), observe(promise), task list,
+completion writer or publisher. Only the private assembly creates the closed hook
+object and provides it under that token. Ordinary no-token construction follows
+the original behavior, without pulling the factory/import graph.
+
+Required original class delegates are:
+
+- AccessTokenGuard.originalCanActivate(context) and
+  OptionalAccessTokenGuard.originalCanActivate(context), preserving each actual
+  native authentication body. Existing canActivate remains the native decorated
+  class entry and synchronously returns either the fixed hook dispatch or its
+  original delegate task.
+- AttachmentController.originalInitiate(req,input,query,response),
+  originalMetadata(req,id,query,response?), originalMetadataPatch(req,id,input,query),
+  originalRemove(req,id,query), originalUpload(req,response,id,query),
+  originalFinalize(req,response,id,query), originalHeadContent(req,res,id,query),
+  originalGetContent(req,res,id,query), originalHeadPreview(req,res,id,query) and
+  originalGetPreview(req,res,id,query). Move bodies only; keep every existing
+  method/parameter/route/guard decorator on the existing entry method. READ
+  delegates retain the current private bytes helper and its awaited pipeline.
+  Unsupported PATCH/DELETE stay fail-closed at the outer diagnostic selection;
+  extracting a native delegate does not enable them.
+
+Hooks have closed per-method tuples or an equivalent finite discriminated map;
+never a callback, caller-selected method name, executable or generic any[] route.
+The private factory captures the original prototype delegates before exposing any
+instance. Hooks require exact privately registered instance and accepted original
+request. For guards, the actual ExecutionContext's HTTP request must match that
+request; controller response arguments must match its exact original response.
+Enroll an invocation placeholder before invoking the captured delegate, bind the
+exact returned original Promise and retire only on its settlement. Synchronous
+throws retire only that invocation. A rejected foreground race never substitutes
+for the registered original task. Returning the existing Promise directly avoids
+an untracked outer async adoption continuation.
+
+Derive hook return types from the original delegates, not from hooked entry
+methods; otherwise inference can recurse through DiagnosticHttpHooks. Add explicit
+compatible return annotations when needed. Named delegates are internal source
+methods, not alternate routes/authority APIs; the private app/instances/hooks never
+escape the ownership constructor. Captured delegates prevent instance method
+replacement from becoming an execution override.
+
+The fixed DynamicModule provides actual classes and exact leaf dependencies with
+internally owned provider registration. The optional hook token is the sole new
+DI seam on both guard constructors and AttachmentController. No test useValue
+adapter/factory becomes a production input. Accounting/parser remain fixed private
+constructor closures around genuine original implementations, preserving charge
+and callback behavior. Their original tasks are enrolled just as early.
+
+Constructor input must be one genuine original StartupBootBinding and original
+composition ticket, redeemed once by a private fixed function into the same
+owned pg.sql and approved processor/provider bindings. It accepts neither caller
+resources nor arbitrary factories. SQL consumer ports now permit that same facade
+without full Pool casts. Resource binding/redeem API must be finalized before
+product edits; actual Render launch/delivery is not required to implement and
+prove this local constructor. No public listener, main entry, deployment or
+aggregate drain claim is implied by that source implementation.
+
 ## Exact original observation rules
 
 Only the closure can register original accepted Server/Socket/IncomingMessage/
