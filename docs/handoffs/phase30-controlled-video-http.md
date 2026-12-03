@@ -28,8 +28,8 @@ the new assertions require the existing owned-PostgreSQL CI workflow. No databas
 environment, external provider, deployed schema, runtime flag or product file was
 changed.
 
-Integration dependency: the separate direct-SQL CI run reported a mocked WholeJob
-failure-retirement that did not drain after gate-zero revocation. That fixture is
-being investigated separately; this increment preserves the strict retirement
-assertions and does not modify its lifecycle. The new VIDEO SQL file must be
-added to the exact SQL runner allowlist by the integrating coordinator before CI.
+Integration dependency: the separate direct-SQL gate-zero retirement failure was
+traced to the product rejection cap allowing three deferred objects only for
+IMAGE. The reviewed base now allows the same three exact objects for VIDEO;
+TEXT retains two. The mocked job fixture and strict closure assertions were not
+weakened. The integrating coordinator owns exact SQL runner allowlist registration.

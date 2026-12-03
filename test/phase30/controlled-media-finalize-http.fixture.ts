@@ -1,6 +1,7 @@
 import { AttachmentReadService } from "../../src/attachments/service/attachment-read-service";
 import { ReadPolicyBinding } from "../../src/attachments/test-admission/read-policy-binding";
 import { ATTACHMENT_REQUEST_POLICY } from "../../src/attachments/http/attachment-request-policy.port";
+import { createMixedMediaPlanRoot } from "./pinned-mixed-media-plan-fixture";
 import sharp from "sharp";
 import { transpileModule, ModuleKind, ScriptTarget } from "typescript";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
@@ -93,13 +94,15 @@ import { syntheticMp4 } from "../../src/attachments/video/synthetic-fixtures";
 
 /** Real Nest HTTP/auth/owned SQL. VIDEO job default is mocked, not native/resource/provider/TEST evidence. */
 export function createControlledMediaHttpSqlFixture(
-  format: "IMAGE" | "VIDEO" = "IMAGE",
+  requestedFormat: "IMAGE" | "VIDEO" | "MIXED" = "IMAGE",
 ) {
+  const mixed = requestedFormat === "MIXED",
+    format = mixed ? "VIDEO" : requestedFormat;
   const db = new SqlHarness();
   const capabilities = {
     enabled: true,
     text: true,
-    image: format === "IMAGE",
+    image: mixed || format === "IMAGE",
     video: format === "VIDEO",
   };
   const table = (name: string) => '"' + db.schema + '".' + name;
@@ -135,7 +138,7 @@ export function createControlledMediaHttpSqlFixture(
   }, 180000);
   let compiled: string;
   beforeAll(async () => {
-    if (format === "VIDEO") return;
+    if (format === "VIDEO" && !mixed) return;
     compiled = await mkdtemp(path.join(process.cwd(), ".image-sql-worker-"));
     for (const directory of ["processing", "validation"]) {
       await mkdir(path.join(compiled, directory));
@@ -196,6 +199,7 @@ export function createControlledMediaHttpSqlFixture(
         range?: string;
         attempts?: number;
       };
+      mixedStatus?: "TEXT" | "IMAGE" | "VIDEO";
       video?: SqlVideoOptions;
       processorFactory?: (
         input: Buffer,
@@ -347,6 +351,12 @@ export function createControlledMediaHttpSqlFixture(
             proofOptions.video ?? {},
           )
         : undefined;
+    const mixedImage = mixed
+      ? new ImageProcessor({
+          temporaryRoot,
+          workerFile: path.join(compiled, "processing/image-worker.js"),
+        })
+      : undefined;
     const processor =
       video?.processor ??
       new ImageProcessor({
@@ -451,6 +461,7 @@ export function createControlledMediaHttpSqlFixture(
       try {
         await app.close();
         if (processor instanceof ImageProcessor) await processor.shutdown();
+        await mixedImage?.shutdown();
         video?.releaseOriginal();
         storage.close();
       } finally {
@@ -479,9 +490,11 @@ export function createControlledMediaHttpSqlFixture(
         } as unknown as Response);
       const remap = new Map<string, string>();
       let raw = JSON.stringify(
-        format === "VIDEO"
-          ? createControlledVideoPlanRoot()
-          : createControlledImagePlanRoot(),
+        mixed
+          ? createMixedMediaPlanRoot(proofOptions.mixedStatus)
+          : format === "VIDEO"
+            ? createControlledVideoPlanRoot()
+            : createControlledImagePlanRoot(),
       ).replace(
         /[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/g,
         (id) => {
@@ -492,29 +505,81 @@ export function createControlledMediaHttpSqlFixture(
       let root = JSON.parse(raw) as ReturnType<
         typeof createControlledImagePlanRoot
       >;
-      const body = {
-        clientUploadId: randomUUID(),
-        scope: {
-          kind: "COMMUNITY",
-          postType: "DISCUSSION",
-          languageId: language,
-          visibility: "PUBLIC",
-        },
-        filename: format === "VIDEO" ? "source.mp4" : "source.png",
-        mime: format === "VIDEO" ? "video/mp4" : "image/png",
-        bytes: sourceBytes,
-      };
-      const draft = await new AttachmentInitiationRepository(
-        pool,
-        capabilities,
-      ).initiate(user.id, body);
-      if (!("id" in draft)) throw Error("unexpected bound fixture");
-      raw = raw.split(root.inventory.attachments[0].id).join(draft.id);
-      root = JSON.parse(raw) as typeof root;
-      const sha256 = createHash("sha256").update(payload).digest("hex");
-      Object.assign(root.inventory.attachments[0].initiation, body);
-      root.inventory.attachments[0].ownerId = user.id;
-      root.inventory.attachments[0].sourceSha256 = sha256;
+      const families: Array<{
+        format: "TEXT" | "IMAGE" | "VIDEO";
+        attachmentId: string;
+        payload: Buffer;
+        body: any;
+      }> = [];
+      for (let index = 0; index < root.inventory.attachments.length; index++) {
+        const declared = root.inventory.attachments[index].initiation;
+        const familyFormat =
+          declared.mime === "text/plain"
+            ? "TEXT"
+            : declared.mime === "video/mp4"
+              ? "VIDEO"
+              : "IMAGE";
+        const bytes = mixed
+          ? familyFormat === "TEXT"
+            ? Buffer.from("abc")
+            : familyFormat === "VIDEO"
+              ? payload
+              : await sharp({
+                  create: {
+                    width: 2,
+                    height: 2,
+                    channels: 3,
+                    background: "red",
+                  },
+                })
+                  .png()
+                  .toBuffer()
+          : payload;
+        const body = {
+          clientUploadId: randomUUID(),
+          scope: {
+            kind: "COMMUNITY",
+            postType: "DISCUSSION",
+            languageId: language,
+            visibility: "PUBLIC",
+          },
+          filename:
+            familyFormat === "TEXT"
+              ? "source.txt"
+              : familyFormat === "VIDEO"
+                ? "source.mp4"
+                : "source.png",
+          mime:
+            familyFormat === "TEXT"
+              ? "text/plain"
+              : familyFormat === "VIDEO"
+                ? "video/mp4"
+                : "image/png",
+          bytes: bytes.length,
+        };
+        const draft = await new AttachmentInitiationRepository(
+          pool,
+          capabilities,
+        ).initiate(user.id, body);
+        if (!("id" in draft)) throw Error("unexpected bound fixture");
+        raw = JSON.stringify(root)
+          .split(root.inventory.attachments[index].id)
+          .join(draft.id);
+        root = JSON.parse(raw) as typeof root;
+        Object.assign(root.inventory.attachments[index].initiation, body);
+        root.inventory.attachments[index].ownerId = user.id;
+        root.inventory.attachments[index].sourceSha256 = createHash("sha256")
+          .update(bytes)
+          .digest("hex");
+        families.push({
+          format: familyFormat,
+          attachmentId: draft.id,
+          payload: bytes,
+          body,
+        });
+      }
+      const primary = families.find((f) => f.format === format)!,
+        draft = { id: primary.attachmentId };
       root.inventory.actors[0] = {
         id: user.id,
         sessionIds: [credentials.sessionId],
@@ -576,35 +641,57 @@ export function createControlledMediaHttpSqlFixture(
           root.allocationSlots.some((s) => s.key === k),
         );
         if (operation.kind === "INITIATE")
-          operation.body = root.inventory.attachments[0].initiation;
+          operation.body = families.find(
+            (f) => f.attachmentId === operation.attachmentId,
+          )!.body;
         if (operation.kind === "UPLOAD")
           Object.assign(operation, {
-            contentType: format === "VIDEO" ? "video/mp4" : "image/png",
-            contentLength: sourceBytes,
-            inputSha256: sha256,
-            transmittedBytes: sourceBytes,
+            contentType: families.find(
+              (f) => f.attachmentId === operation.attachmentId,
+            )!.body.mime,
+            contentLength: families.find(
+              (f) => f.attachmentId === operation.attachmentId,
+            )!.payload.length,
+            inputSha256: root.inventory.attachments.find(
+              (a) => a.id === operation.attachmentId,
+            )!.sourceSha256,
+            transmittedBytes: families.find(
+              (f) => f.attachmentId === operation.attachmentId,
+            )!.payload.length,
             charges: {
               ...(operation.charges as object),
-              ingressBytes: sourceBytes,
+              ingressBytes: families.find(
+                (f) => f.attachmentId === operation.attachmentId,
+              )!.payload.length,
             },
           });
       }
-      const source = root.objectIdentities.find((o) => o.variant === "source")!,
+      const source = root.objectIdentities.find(
+          (o) => o.variant === "source" && o.attachmentId === draft.id,
+        )!,
         normalized = root.objectIdentities.find(
-          (o) => o.variant === "normalized",
+          (o) => o.variant === "normalized" && o.attachmentId === draft.id,
         )!,
         thumbnail = root.objectIdentities.find(
-          (o) => o.variant === "thumbnail",
+          (o) => o.variant === "thumbnail" && o.attachmentId === draft.id,
         )!;
       const owner = root.allocationSlots.find(
-          (s) => s.key === "upload-owner",
+          (s) => s.role === "UPLOAD_OWNER" && s.attachmentId === draft.id,
         )!.id,
-        job = root.allocationSlots.find((s) => s.key === "source-job")!.id,
+        job = root.allocationSlots.find(
+          (s) =>
+            s.key ===
+            root.internalCleanup.find((e) => e.attachmentId === draft.id)!
+              .jobSlotKey,
+        )!.id,
         processingOwner = root.allocationSlots.find(
-          (s) => s.key === "processing-owner",
+          (s) => s.role === "PROCESSING_OWNER" && s.attachmentId === draft.id,
         )!.id,
         normalizedJob = root.allocationSlots.find(
-          (s) => s.key === "normal-job",
+          (s) =>
+            s.key ===
+            root.normalizedCleanup.find((e) => e.attachmentId === draft.id)!
+              .jobSlotKey,
         )!.id;
       const replayOwners = Array.from(
         { length: proofOptions.replayAttempts ?? 0 },
@@ -635,7 +722,7 @@ export function createControlledMediaHttpSqlFixture(
           (operation.slotKeys as string[]).push(key);
         });
       }
-      if (proofOptions.statusAttempts) {
+      if (proofOptions.statusAttempts && !mixed) {
         Object.assign(
           root.operations.find((o) => o.kind === "FINALIZE")!,
           {
@@ -691,21 +778,34 @@ export function createControlledMediaHttpSqlFixture(
             lowered,
             processor as ImageProcessor,
           );
-      const statuses = proofOptions.statusAttempts
-        ? ledger.controlledFinalizeStatuses(declarations, lowered)
-        : undefined;
+      const statuses =
+        mixed || proofOptions.statusAttempts
+          ? ledger.controlledFinalizeStatuses(declarations, lowered)
+          : undefined;
       finalizeService = new AttachmentFinalizeService(
         pool,
         storage,
         capabilities,
         {
-          ...(video
+          ...(mixed
             ? {
+                controlled: ledger.controlledTextFinalizations(),
+                controlledImages: ledger.controlledImageFinalizations(
+                  declarations,
+                  lowered,
+                  mixedImage!,
+                ),
                 controlledVideos: finalizations as ControlledVideoFinalizations,
               }
-            : {
-                controlledImages: finalizations as ControlledImageFinalizations,
-              }),
+            : video
+              ? {
+                  controlledVideos:
+                    finalizations as ControlledVideoFinalizations,
+                }
+              : {
+                  controlledImages:
+                    finalizations as ControlledImageFinalizations,
+                }),
           controlledStatuses: statuses,
           ...(proofOptions.moderation
             ? { moderation: proofOptions.moderation }
@@ -770,16 +870,25 @@ export function createControlledMediaHttpSqlFixture(
         executor,
         replays,
       );
+      const selector = mixed
+        ? ledger.controlledFinalizationSelector(declarations, lowered, {
+            imageProcessor: mixedImage!,
+            videoProcessor: video!.processor,
+          })
+        : undefined;
       finalizeBinder = new FinalizePolicyBinding(
         declarations,
         lowered,
         accounting,
         ledger,
-        finalizations,
+        selector ?? finalizations,
         statuses,
       );
       const issue = jest.spyOn(finalizations, "issue"),
         authenticate = jest.spyOn(sessions, "authenticate");
+      const primaryUpload = root.operations.find(
+        (o) => o.kind === "UPLOAD" && o.attachmentId === draft.id,
+      )!.key;
       const state = async () => ({
         counters: (
           await db.pool.query(
@@ -792,7 +901,7 @@ export function createControlledMediaHttpSqlFixture(
             "SELECT state FROM " +
               table("bound_operations") +
               " WHERE run_id=$1 AND policy_key=$2",
-            [p.runId, "upload"],
+            [p.runId, primaryUpload],
           )
         ).rows,
         slots: (
@@ -802,7 +911,7 @@ export function createControlledMediaHttpSqlFixture(
               " WHERE run_id=$1 AND operation_key=$2 ORDER BY role",
             [
               p.runId,
-              lowered.policies.find((p) => p.policyKey === "upload")!
+              lowered.policies.find((p) => p.policyKey === primaryUpload)!
                 .instances[0].instanceKey,
             ],
           )
@@ -827,6 +936,8 @@ export function createControlledMediaHttpSqlFixture(
             [draft.id, user.id, language, readPost],
           );
         },
+        families,
+        selector,
         declarations,
         lowered,
         db,
