@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { SqlHarness } from "../phase22/sql-harness";
+import { RunLedger } from "../../src/attachments/test-admission/run-ledger";
 import { RUN_LEDGER_DDL } from "../../src/attachments/test-admission/run-ledger-schema";
 import { ACTIVATION_CONTROL_DDL } from "../../src/attachments/test-admission/activation-control-schema";
 import {
@@ -243,25 +244,68 @@ describe("diagnostic process activation in owned SQL", () => {
     let activation = false,
       stopped = false;
     let original: DiagnosticProcessBoot;
-    const f = await fixture(async (c, sql, v) => {
-      if (sql.includes("SET state='CONSUMED'")) activation = true;
-      const result = await c.query(sql, v);
-      if (sql === "COMMIT" && activation && !stopped) {
-        stopped = true;
-        original.stop();
-      }
-      return result;
+    let releaseACK!: () => void, committed!: () => void;
+    const heldACK = new Promise<void>((resolve) => {
+      releaseACK = resolve;
     });
-    original = f.boot;
-    await original.start();
-    const t = await store(f);
-    await expect(original.activate()).rejects.toThrow();
-    expect(stopped).toBe(true);
-    expect(original.state).toBe("STOPPED");
-    expect(await states(t.runId)).toMatchObject({
-      run_state: "ACTIVE",
-      control_state: "CONSUMED",
+    const actualCOMMIT = new Promise<void>((resolve) => {
+      committed = resolve;
     });
-    expect(() => original.claimComposition({} as never)).toThrow();
+    const activateOriginal = RunLedger.prototype.activateControlled;
+    let originalTask: ReturnType<RunLedger["activateControlled"]> | undefined;
+    // Observe the exact original Promise. No fabricated handle/ACK/settlement.
+    const observation = jest
+      .spyOn(RunLedger.prototype, "activateControlled")
+      .mockImplementation(function (this: RunLedger, input: unknown) {
+        originalTask = activateOriginal.call(this, input);
+        return originalTask;
+      });
+    try {
+      const f = await fixture(async (c, sql, v) => {
+        if (sql.includes("SET state='CONSUMED'")) activation = true;
+        const result = await c.query(sql, v);
+        if (sql === "COMMIT" && activation && !stopped) {
+          stopped = true;
+          original.stop();
+          committed();
+          await heldACK;
+        }
+        return result;
+      });
+      original = f.boot;
+      await original.start();
+      const t = await store(f);
+      const foreground = original.activate();
+      // If activation fails before the real COMMIT barrier, surface that error.
+      await Promise.race([
+        actualCOMMIT,
+        foreground.then(
+          () => {
+            throw Error("ACTIVATION_BARRIER_NOT_REACHED");
+          },
+          (error) => {
+            if (!stopped) throw error;
+            return actualCOMMIT;
+          },
+        ),
+      ]);
+      await expect(foreground).rejects.toThrow("TEST_DIAGNOSTIC_BOOT");
+      expect(stopped).toBe(true);
+      expect(original.state).toBe("STOPPING");
+      expect(await states(t.runId)).toMatchObject({
+        run_state: "ACTIVE",
+        control_state: "CONSUMED",
+      });
+      expect(() => original.claimComposition({} as never)).toThrow();
+      expect(originalTask).toBeDefined();
+      releaseACK();
+      await originalTask;
+      expect(original.state).toBe("STOPPED");
+      expect(() => original.claimComposition({} as never)).toThrow();
+    } finally {
+      releaseACK();
+      await originalTask?.catch(() => undefined);
+      observation.mockRestore();
+    }
   }, 90000);
 });
