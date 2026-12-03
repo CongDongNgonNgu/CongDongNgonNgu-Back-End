@@ -1,3 +1,4 @@
+import {isCanonicalAttachmentR2Target} from './storage/canonical-r2-target';
 import type {ControlledCompletedUploadReplayContext} from './test-admission/controlled-completed-upload-replay';
 import type {ControlledFinalizeStatusContext} from './test-admission/controlled-finalize-status';
 import type {ControlledTextFinalizationContext,ControlledImageFinalizationContext,ControlledVideoFinalizationContext} from './test-admission/controlled-text-finalize';
@@ -36,7 +37,7 @@ export class AttachmentRuntime implements AttachmentHttpApplication,OnModuleInit
   if(config.get('providers.storage')!=='r2')throw new AttachmentInitiationUnavailable();
   const endpoint=config.get<string>('providers.storageApiUrl'),bucket=config.get<string>('providers.storageBucket'),accessKeyId=config.get<string>('providers.storageAccessKeyId'),secretAccessKey=config.get<string>('providers.storageSecretAccessKey'),url=config.get<string>('database.url');
   let storageEndpoint:URL;try{storageEndpoint=new URL(endpoint??'');}catch{throw new AttachmentInitiationUnavailable();}
-  if(storageEndpoint.origin!=='https://4f351f7ca844a641384440a09b1b2ba0.r2.cloudflarestorage.com'||storageEndpoint.pathname!=='/'||storageEndpoint.search||storageEndpoint.hash||storageEndpoint.username||storageEndpoint.password||bucket!=='congdongngonngu'||!accessKeyId||!secretAccessKey||!url)throw new AttachmentInitiationUnavailable();
+  if(!isCanonicalAttachmentR2Target(storageEndpoint,bucket)||!accessKeyId||!secretAccessKey||!url)throw new AttachmentInitiationUnavailable();
   // The exact approved TEST database guard is shared with the isolated proof
   // runner. This composition cannot silently activate a production database.
   const {validatedTestTarget}=require('../../scripts/phase30-sql-target.cjs');validatedTestTarget(url);
