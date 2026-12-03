@@ -49,7 +49,10 @@ platform policy resolved it without deleting environment evidence. Runner tests
 prove empty/nonempty loader values and arbitrary arguments produce zero spawns;
 the same child validator denies unknown keys without mutating them.
 
-Local Nest build and TypeScript PASS. Four node:test cases, including the actual
-compiled child, PASS; final timings are in the handoff message. CI has one fixed
+Integrated origin/dev after PR151 (b3af1ca). Local Nest build and TypeScript PASS.
+All six node:test cases PASS708.015ms, including actual compiled child605.214ms,
+TERM/KILL escalation and error-before-close original custody. Standalone fixed
+runner also exits normally with the exact COLD/null/STOPPED JSON and zero hits.
+CI has one fixed
 after-Nest-build step; actual Linux execution remains pending CI. No database,
 network/provider request, deployment, public flags or ordinary bootstrap changed.
