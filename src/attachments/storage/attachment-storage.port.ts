@@ -50,3 +50,9 @@ export interface ObservedAttachmentStorage extends AttachmentStorage {
  headObserved(locator:AttachmentObjectLocator,ticket:ProcessingReadTicket,signal?:AbortSignal):Promise<AttachmentStoredObject|null>;
  openReadObserved(expected:AttachmentStoredObject,tickets:{headTicket:ProcessingReadTicket;getTicket:ProcessingReadTicket},signal?:AbortSignal):Promise<AttachmentStoredObject&{body:Readable;responseBytes:number}>;
 }
+
+/** Controlled client-transfer observations are distinct from processing tickets. */
+export interface TransferObservedAttachmentStorage extends AttachmentStorage {
+ headTransfer(locator:AttachmentObjectLocator,ticket:import('./read-transfer-observation').ReadTransferTicket,signal:AbortSignal):Promise<AttachmentStoredObject|null>;
+ openReadTransfer(expected:AttachmentStoredObject,range:AttachmentByteRange|undefined,tickets:{head:import('./read-transfer-observation').ReadTransferTicket;get:import('./read-transfer-observation').ReadTransferTicket},signal:AbortSignal):ReturnType<AttachmentStorage['openRead']>;
+}

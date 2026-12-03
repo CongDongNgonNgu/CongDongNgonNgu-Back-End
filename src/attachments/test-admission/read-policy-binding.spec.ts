@@ -53,11 +53,15 @@ function fixture(declarations = createPinnedPlanFixture(now).declarations) {
       return handle;
     }),
   };
+  // Unit issuer verifies forwarding only; this opaque stub is not real READ authority.
+  const context = Object.freeze({}),
+    reads = { issue: jest.fn(() => context) };
   const binder = new ReadPolicyBinding(
     declarations,
     lowered,
     accounting,
     ledger,
+    reads as never,
   );
   const action = {
     kind: "READ" as const,
@@ -69,6 +73,8 @@ function fixture(declarations = createPinnedPlanFixture(now).declarations) {
   return {
     declarations,
     lowered,
+    context,
+    reads,
     req,
     policy,
     handle,
@@ -83,6 +89,7 @@ describe("native-principal READ policy to original controlled reservation bindin
     const f = fixture();
     await expect(f.binder.bind(f.req, f.action)).resolves.toEqual({
       constraint: "CURRENT_PARENT",
+      context: f.context,
     });
     expect(f.ledger.bindMatchedPolicy).toHaveBeenCalledWith(
       expect.objectContaining({ candidateKey: f.policy.candidateKey }),
@@ -197,13 +204,20 @@ describe("native-principal READ policy to original controlled reservation bindin
       bindMatchedPolicy: jest.fn(async () => h),
       requireMatchedBoundOperation: jest.fn(() => h),
     };
-    const binder = new ReadPolicyBinding(d, lowered, base.accounting, ledger);
+    const binder = new ReadPolicyBinding(
+      d,
+      lowered,
+      base.accounting,
+      ledger,
+      base.reads as never,
+    );
     base.accounting.take.mockReturnValue({
       ...base.accounting.take(),
       candidateKey: c.key,
     } as never);
     await expect(binder.bind(base.req, base.action)).resolves.toEqual({
       constraint: "AUTHENTICATED_PUBLIC_COMMUNITY",
+      context: base.context,
     });
   });
   it("preserves normal negative anonymous policy matching without granting ACL access", async () => {
@@ -236,6 +250,7 @@ describe("native-principal READ policy to original controlled reservation bindin
     f.req.rawHeaders = [];
     await expect(f.binder.bind(f.req, f.action)).resolves.toEqual({
       constraint: "CURRENT_PARENT",
+      context: f.context,
     });
     expect(f.binder.take(f.req)).toBe(f.handle);
   });
@@ -270,7 +285,7 @@ describe("native-principal READ policy to original controlled reservation bindin
     await expect(f.binder.bind(f.req, f.action)).rejects.toThrow();
     expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
   });
-  it("binds authenticated metadata without requiring a READ route", async () => {
+  it("fails controlled metadata closed until its original projection is wired", async () => {
     const raw = createPinnedPlanRoot();
     raw.operations.push({
       key: "read",
@@ -293,8 +308,9 @@ describe("native-principal READ policy to original controlled reservation bindin
         kind: "METADATA",
         attachmentId: f.action.attachmentId,
       }),
-    ).resolves.toEqual({ constraint: "CURRENT_PARENT" });
-    expect(f.binder.take(f.req)).toBe(f.handle);
+    ).rejects.toThrow();
+    expect(f.binder.take(f.req)).toBeUndefined();
+    expect(f.ledger.bindMatchedPolicy).not.toHaveBeenCalled();
   });
   it("rejects a lost ledger commit without publishing a local handle", async () => {
     const f = fixture();
@@ -302,4 +318,48 @@ describe("native-principal READ policy to original controlled reservation bindin
     await expect(f.binder.bind(f.req, f.action)).rejects.toThrow();
     expect(f.binder.take(f.req)).toBeUndefined();
   });
+});
+
+it("rejects a missing read manager after original reservation instead of returning a constraint-only grant", async () => {
+  const f = fixture(),
+    binder = new ReadPolicyBinding(
+      f.declarations,
+      f.lowered,
+      f.accounting,
+      f.ledger,
+    );
+  await expect(binder.bind(f.req, f.action)).rejects.toMatchObject({
+    code: "ATTACHMENTS_UNAVAILABLE",
+    status: 503,
+  });
+  expect(f.ledger.bindMatchedPolicy).toHaveBeenCalledTimes(1);
+  expect(binder.take(f.req)).toBeUndefined();
+});
+
+it("forwards exact original READ binding, principal, action and cancellation to the explicit unit issuer", async () => {
+  const f = fixture();
+  const result = await f.binder.bind(f.req, f.action);
+  expect(result.context).toBe(f.context);
+  expect(f.reads.issue).toHaveBeenCalledTimes(1);
+  expect(f.reads.issue).toHaveBeenCalledWith(
+    f.handle,
+    { actorId: f.req.user!.user.id, sessionId: f.req.user!.claims.sid },
+    {
+      method: f.action.method,
+      variant: f.action.variant,
+      range: f.action.range,
+    },
+    expect.any(AbortSignal),
+  );
+});
+it("does not publish a local binding when the read issuer rejects", async () => {
+  const f = fixture();
+  f.reads.issue.mockImplementation(() => {
+    throw Error("ISSUER_REJECTED");
+  });
+  await expect(f.binder.bind(f.req, f.action)).rejects.toMatchObject({
+    code: "ATTACHMENTS_UNAVAILABLE",
+  });
+  expect(f.ledger.bindMatchedPolicy).toHaveBeenCalledTimes(1);
+  expect(f.binder.take(f.req)).toBeUndefined();
 });
