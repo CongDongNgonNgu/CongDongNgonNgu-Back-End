@@ -1,3 +1,8 @@
+import {
+  metadataProjectionEnvelope,
+  METADATA_PROJECTION_BYTES,
+} from "./controlled-metadata-projection";
+import type { AttachmentDraftStatus } from "../initiation/attachment-draft-repository";
 import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import type { Readable } from "node:stream";
@@ -23,27 +28,32 @@ import type { AttachmentReadResponse } from "../service/attachment-read-service"
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-repository";
 declare const brand: unique symbol;
 export type ControlledReadContext = Readonly<{ [brand]: true }>;
+declare const metadataBrand: unique symbol;
+export type ControlledMetadataContext = Readonly<{ [metadataBrand]: true }>;
+type AnyReadContext = ControlledReadContext | ControlledMetadataContext;
 type Selection = {
   format: "TEXT" | "IMAGE" | "VIDEO";
   object: AttachmentStoredObject;
 };
 interface Entry {
+  kind: "READ" | "METADATA";
+  schemaOutputLimit?: number;
   operationKey: string;
   policyKey: string;
   policyAttemptKey: string;
   attachmentId: string;
   method: "GET" | "HEAD";
-  variant: "normalized" | "thumbnail";
+  variant: "normalized" | "thumbnail" | undefined;
   range: string | null;
   format: Selection["format"];
   cap: number;
   operationEgress: number;
   candidate: MatchedBoundOperation["candidate"];
   principal: PinnedDeclarations["operations"][number]["principal"];
-  locator: AttachmentStoredObject["locator"];
+  locator: AttachmentStoredObject["locator"] | undefined;
 }
 interface Facts {
-  context: ControlledReadContext;
+  context: AnyReadContext;
   handle: MatchedBoundOperation;
   active: ControlledActiveRun;
   entry: Entry;
@@ -105,6 +115,26 @@ function foreground<T>(f: Facts, actual: Promise<T>): Promise<T> {
     if (f.signal.aborted) aborted();
   });
 }
+const metadataResponses = new WeakMap<
+  object,
+  {
+    context: ControlledMetadataContext;
+    consume: (
+      send: (serialized: string, signal: AbortSignal) => Promise<void>,
+    ) => Promise<void>;
+  }
+>();
+export function handoffControlledMetadata(
+  data: AttachmentDraftStatus,
+  context: ControlledMetadataContext,
+  send: (serialized: string, signal: AbortSignal) => Promise<void>,
+): Promise<void> {
+  const f = metadataResponses.get(data);
+  if (!f || f.context !== context)
+    return Promise.reject(new AttachmentInitiationUnavailable());
+  metadataResponses.delete(data);
+  return f.consume(send);
+}
 const responses = new WeakMap<
   object,
   {
@@ -164,6 +194,64 @@ export class ControlledAttachmentReads {
       expiresAt: d.envelope.expiresAt,
     });
     for (const operation of d.operations) {
+      if (operation.kind === "METADATA") {
+        const fixture = d.inventory.attachments.find(
+            (a) => a.id === operation.attachmentId,
+          ),
+          format = fixture?.initiation.format,
+          policy = p.policies.find((v) => v.policyKey === operation.key);
+        if (
+          !policy ||
+          (format !== "TEXT" && format !== "IMAGE" && format !== "VIDEO")
+        )
+          return fail();
+        const candidate = p.prepared.requests!.candidates.find(
+          (c) => c.key === policy.candidateKey,
+        );
+        if (
+          !candidate ||
+          candidate.method !== "GET" ||
+          candidate.path !== "/api/v1/attachments/" + operation.attachmentId ||
+          candidate.authClass !== "AUTH" ||
+          candidate.ingressBytes !== 0 ||
+          candidate.egressBytes !== 0
+        )
+          return fail();
+        for (const instance of policy.instances) {
+          const op = p.prepared.bindings!.operations.find(
+            (o) => o.key === instance.instanceKey,
+          );
+          if (
+            !op ||
+            op.slotKeys.length ||
+            op.processingAttempts ||
+            op.ingressBytes ||
+            op.egressBytes
+          )
+            return fail();
+          this.entries.set(
+            op.key,
+            Object.freeze({
+              kind: "METADATA",
+              schemaOutputLimit: METADATA_PROJECTION_BYTES,
+              operationKey: op.key,
+              policyKey: operation.key,
+              policyAttemptKey: instance.policyAttemptKey,
+              attachmentId: operation.attachmentId,
+              method: "GET",
+              variant: undefined,
+              range: null,
+              format,
+              cap: 0,
+              operationEgress: 0,
+              candidate: Object.freeze({ ...candidate }),
+              principal: operation.principal,
+              locator: undefined,
+            }),
+          );
+        }
+        continue;
+      }
       if (operation.kind !== "READ") continue;
       const fixture = d.inventory.attachments.find(
           (a) => a.id === operation.attachmentId,
@@ -198,6 +286,7 @@ export class ControlledAttachmentReads {
         this.entries.set(
           op.key,
           Object.freeze({
+            kind: "READ",
             operationKey: op.key,
             policyKey: operation.key,
             policyAttemptKey: instance.policyAttemptKey,
@@ -231,6 +320,36 @@ export class ControlledAttachmentReads {
     },
     signal: AbortSignal,
   ): ControlledReadContext {
+    return this.issueOriginal(
+      input,
+      principal,
+      { ...action, kind: "READ" },
+      signal,
+    ) as ControlledReadContext;
+  }
+  issueMetadata(
+    input: BoundOperation,
+    principal: { actorId: string | null; sessionId?: string },
+    signal: AbortSignal,
+  ): ControlledMetadataContext {
+    return this.issueOriginal(
+      input,
+      principal,
+      { kind: "METADATA", method: "GET", variant: undefined, range: undefined },
+      signal,
+    ) as ControlledMetadataContext;
+  }
+  private issueOriginal(
+    input: BoundOperation,
+    principal: { actorId: string | null; sessionId?: string },
+    action: {
+      kind: "READ" | "METADATA";
+      method: "GET" | "HEAD";
+      variant: "normalized" | "thumbnail" | undefined;
+      range: string | undefined;
+    },
+    signal: AbortSignal,
+  ): AnyReadContext {
     const { handle, active } = this.original(input);
     if (
       active.mode !== "CONTROLLED" ||
@@ -246,6 +365,8 @@ export class ControlledAttachmentReads {
       handle !== input ||
       this.issued.has(handle) ||
       !entry ||
+      entry.kind !== action.kind ||
+      handle.slots.length !== 0 ||
       handle.runId !== this.runId ||
       handle.attachmentId !== entry.attachmentId ||
       handle.policyKey !== entry.policyKey ||
@@ -270,7 +391,7 @@ export class ControlledAttachmentReads {
       return fail();
     this.issued.add(handle);
     const abort = new AbortController(),
-      context = Object.freeze({}) as ControlledReadContext;
+      context = Object.freeze({}) as AnyReadContext;
     const f: Facts = {
       context,
       handle,
@@ -297,7 +418,16 @@ export class ControlledAttachmentReads {
   }
   owns(context: unknown): context is ControlledReadContext {
     return (
-      !!context && typeof context === "object" && this.contexts.has(context)
+      !!context &&
+      typeof context === "object" &&
+      this.contexts.get(context)?.entry.kind === "READ"
+    );
+  }
+  ownsMetadata(context: unknown): context is ControlledMetadataContext {
+    return (
+      !!context &&
+      typeof context === "object" &&
+      this.contexts.get(context)?.entry.kind === "METADATA"
     );
   }
   get pendingTransfers() {
@@ -336,7 +466,7 @@ export class ControlledAttachmentReads {
   }
   private async stage<T>(
     f: Facts,
-    domain: Domain,
+    domain: Pick<Domain, "refresh">,
     work: (c: PoolClient) => Promise<T>,
   ): Promise<T> {
     this.check(f);
@@ -408,7 +538,7 @@ export class ControlledAttachmentReads {
       const result = await work(c);
       await fresh();
       await c.query("COMMIT");
-      if(await domain.refresh()!==f.actor)return fail();
+      if ((await domain.refresh()) !== f.actor) return fail();
       this.check(f);
       return result;
     } catch (error) {
@@ -442,7 +572,12 @@ export class ControlledAttachmentReads {
     externalSignal?: AbortSignal,
   ): Promise<AttachmentReadResponse> {
     const f = this.contexts.get(context);
-    if (!f || f.used || this.live.size >= this.entries.size)
+    if (
+      !f ||
+      f.entry.kind !== "READ" ||
+      f.used ||
+      this.live.size >= this.entries.size
+    )
       return Promise.reject(new AttachmentInitiationUnavailable());
     const request = domain.request,
       e = f.entry;
@@ -502,7 +637,7 @@ export class ControlledAttachmentReads {
         selected: f.selected,
         ticket: (phase) => {
           this.check(f);
-          if(phase!=="HEAD"&&phase!=="GET")return fail();
+          if (phase !== "HEAD" && phase !== "GET") return fail();
           if (phase === "HEAD") {
             if (f.headIssued) return fail();
             f.headIssued = true;
@@ -545,7 +680,7 @@ export class ControlledAttachmentReads {
       Object.freeze(result.headers);
       Object.freeze(result);
       responses.set(result, {
-        context: f.context,
+        context: f.context as ControlledReadContext,
         consume: (send) => {
           if (f.handoffStarted) return fail();
           f.handoffStarted = true;
@@ -573,6 +708,105 @@ export class ControlledAttachmentReads {
         },
       });
       return result;
+    } catch (error) {
+      f.failure = error;
+      f.handoffSettled = true;
+      this.stop(f);
+      throw error;
+    }
+  }
+  runMetadata(
+    context: ControlledMetadataContext,
+    attachmentId: string,
+    domain: {
+      refresh: () => Promise<string | null>;
+      rate: (c: PoolClient, actor: string) => Promise<void>;
+      select: (c: PoolClient, actor: string) => Promise<AttachmentDraftStatus>;
+    },
+    externalSignal?: AbortSignal,
+  ): Promise<AttachmentDraftStatus> {
+    const f = this.contexts.get(context);
+    if (
+      !f ||
+      f.entry.kind !== "METADATA" ||
+      f.entry.attachmentId !== attachmentId ||
+      f.actor === null ||
+      f.used ||
+      this.live.size >= this.entries.size
+    )
+      return Promise.reject(new AttachmentInitiationUnavailable());
+    f.used = true;
+    if (externalSignal) f.signal = AbortSignal.any([f.signal, externalSignal]);
+    this.live.add(f);
+    f.signal.addEventListener("abort", () => this.stop(f), { once: true });
+    const actual = this.executeMetadata(f, domain);
+    void actual.then(
+      () => {
+        f.workSettled = true;
+        this.release(f);
+      },
+      () => {
+        f.workSettled = true;
+        this.release(f);
+      },
+    );
+    return foreground(f, actual);
+  }
+  private async executeMetadata(
+    f: Facts,
+    domain: {
+      refresh: () => Promise<string | null>;
+      rate: (c: PoolClient, actor: string) => Promise<void>;
+      select: (c: PoolClient, actor: string) => Promise<AttachmentDraftStatus>;
+    },
+  ): Promise<AttachmentDraftStatus> {
+    const select = () =>
+      this.stage(f, domain, async (c) =>
+        metadataProjectionEnvelope(
+          await domain.select(c, f.actor!),
+          f.entry.attachmentId,
+          f.entry.format,
+        ),
+      );
+    try {
+      await this.stage(f, domain, (c) => domain.rate(c, f.actor!));
+      const projection = await select();
+      if (projection.bytes > f.entry.schemaOutputLimit!) return fail();
+      const data = projection.data as AttachmentDraftStatus;
+      metadataResponses.set(data, {
+        context: f.context as ControlledMetadataContext,
+        consume: (send) => {
+          if (f.handoffStarted) return fail();
+          f.handoffStarted = true;
+          const actual = (async () => {
+            try {
+              const current = await select();
+              if (
+                current.serialized !== projection.serialized ||
+                current.bytes > f.entry.schemaOutputLimit!
+              )
+                return fail();
+              this.check(f);
+              const original = send(projection.serialized, f.signal);
+              this.retain(f, original);
+              await original;
+              this.check(f);
+            } catch (error) {
+              f.failure = error;
+              this.stop(f);
+              throw error;
+            } finally {
+              f.handoffSettled = true;
+              clearTimeout(f.timer);
+              f.retired = true;
+              this.release(f);
+            }
+          })();
+          this.retain(f, actual);
+          return foreground(f, actual);
+        },
+      });
+      return data;
     } catch (error) {
       f.failure = error;
       f.handoffSettled = true;

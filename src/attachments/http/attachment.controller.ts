@@ -1,4 +1,4 @@
-import {handoffControlledRead} from "../test-admission/controlled-attachment-reads";
+import {handoffControlledMetadata,handoffControlledRead} from "../test-admission/controlled-attachment-reads";
 import type {ControlledCompletedUploadReplayContext} from '../test-admission/controlled-completed-upload-replay';
 import type {ControlledFinalizeStatusContext} from '../test-admission/controlled-finalize-status';
 import type {ControlledTextFinalizationContext,ControlledImageFinalizationContext,ControlledVideoFinalizationContext} from '../test-admission/controlled-text-finalize';
@@ -81,7 +81,24 @@ export class AttachmentController {
   @ApiParam({ name: "id", required: true, schema: { type: 'string', format: 'uuid' } })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @Get(':id') @UseGuards(AccessTokenGuard) @Header('Cache-Control','private, no-store')
- async metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>){try{this.query(query);if(this.requestPolicy)throw new AttachmentInitiationUnavailable();return success(await this.application.metadata(this.identity(req),id,req.user?undefined:this.ip(req)));}catch(e){throw attachmentHttpError(e);}}
+ async metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>,@Res()response?:Response){
+  try{this.query(query);
+   if(this.requestPolicy){
+    if(!response)throw new AttachmentInitiationUnavailable();const transfer=this.transfer(req,response);
+    try{const admission=await this.requestPolicy.bind(req,{kind:'METADATA',attachmentId:id});if(!admission.metadataContext)throw new AttachmentInitiationUnavailable();
+     const value=await this.application.metadata(this.identity(req),id,undefined,admission.metadataContext,transfer.signal);
+     await handoffControlledMetadata(value,admission.metadataContext,(serialized,signal)=>new Promise<void>((resolve,reject)=>{
+      const cleanup=()=>{response.removeListener('finish',finished);response.removeListener('close',closed);response.removeListener('error',failed);signal.removeEventListener('abort',abort);};
+      const finished=()=>{cleanup();resolve();},closed=()=>{cleanup();if(response.writableFinished)resolve();else reject(new AttachmentInitiationUnavailable());},failed=(error:Error)=>{cleanup();reject(error);},abort=()=>response.destroy();
+      response.once('finish',finished);response.once('close',closed);response.once('error',failed);signal.addEventListener('abort',abort,{once:true});
+      try{if(signal.aborted||response.destroyed||response.headersSent)throw new AttachmentInitiationUnavailable();response.status(200);response.setHeader('Content-Type','application/json; charset=utf-8');response.setHeader('Content-Length',Buffer.byteLength(serialized,'utf8'));response.setHeader('Cache-Control','private, no-store');response.vary('Authorization');response.vary('Cookie');response.end(serialized);}catch(error){cleanup();reject(error);}
+     }));return;
+    }finally{transfer.release();}
+   }
+   const value=success(await this.application.metadata(this.identity(req),id,req.user?undefined:this.ip(req)));if(response){response.json(value);return;}return value;
+  }catch(error){if(response?.headersSent){response.destroy();return;}throw attachmentHttpError(error);}
+ }
+
  @ApiOperation({ summary: "Metadata Patch - Attachments" })
   @ApiBearerAuth('bearer')
   @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
