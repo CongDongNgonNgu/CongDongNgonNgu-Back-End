@@ -32,7 +32,11 @@ A genuine `new DiagnosticProcessBoot(undefined)` must have state COLD and null
 identity, remain COLD after original start, return null from original activate,
 and become STOPPED after original stop, with zero tripwire hits. Success requires
 normal actual child close with exit0, no signal/stderr and one exact bounded JSON
-record. The 30-second watchdog/kill is containment failure, never successful
+record. The 30-second watchdog requests TERM, then requests KILL after a fixed
+further five seconds if the same original child has not closed. Both timer
+handles clear on original error/close; all watchdog outcomes remain failed even
+if late output appears. The parent model proves an ignored TERM escalates to
+KILL and stays pending until original close. Watchdog/kill is containment failure, never successful
 quiet. It proves this finite absent-activation path, not full transport drain.
 
 ## Verification

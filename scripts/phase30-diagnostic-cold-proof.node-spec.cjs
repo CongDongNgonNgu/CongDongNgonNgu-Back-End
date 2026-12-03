@@ -33,3 +33,17 @@ test('actual compiled graph remains COLD and exits normally in a clean Node main
  const result=await runColdProof();
  assert.deepEqual(result,{proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,stopped:'STOPPED',tripwires:0});
 });
+
+test('watchdog escalates TERM to KILL and rejects only after original close',async()=>{
+ const cp=require('node:child_process'),{EventEmitter}=require('node:events');
+ const originalSpawn=cp.spawn,originalTimeout=global.setTimeout,originalClear=global.clearTimeout;
+ const timers=[],cleared=[],kills=[],child=new EventEmitter();child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.kill=signal=>{kills.push(signal);return true;};
+ cp.spawn=()=>child;global.setTimeout=(callback,delay)=>{const handle={callback,delay};timers.push(handle);return handle;};global.clearTimeout=handle=>cleared.push(handle);
+ delete require.cache[require.resolve(runnerPath)];
+ try{
+  const {runColdProof}=require(runnerPath);let settled=false;const result=runColdProof().then(()=>{settled=true;return 'accepted';},()=>{settled=true;return 'rejected';});
+  assert.equal(timers[0].delay,30000);timers[0].callback();assert.deepEqual(kills,['SIGTERM']);
+  assert.equal(timers[1].delay,5000);timers[1].callback();assert.deepEqual(kills,['SIGTERM','SIGKILL']);await Promise.resolve();assert.equal(settled,false);
+  child.emit('close',null,'SIGKILL');assert.equal(await result,'rejected');assert.ok(cleared.includes(timers[0]));assert.ok(cleared.includes(timers[1]));
+ }finally{cp.spawn=originalSpawn;global.setTimeout=originalTimeout;global.clearTimeout=originalClear;delete require.cache[require.resolve(runnerPath)];}
+});

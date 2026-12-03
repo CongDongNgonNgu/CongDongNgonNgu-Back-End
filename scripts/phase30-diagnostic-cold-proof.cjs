@@ -18,14 +18,18 @@ function runColdProof(){
  for(const key of ['PATH','SystemRoot']){const value=process.env[key];if(value!==undefined)env[key]=value;}
  return new Promise((resolve,reject)=>{
   const child=spawn(process.execPath,[CHILD],{cwd:ROOT,env,stdio:['ignore','pipe','pipe'],windowsHide:true});
-  let out='',err='',failed=false;
-  const fail=()=>{failed=true;child.kill();};
+  let out='',err='',failed=false,closed=false,killTimer;
+  const clearWatchdogs=()=>{clearTimeout(timer);if(killTimer!==undefined)clearTimeout(killTimer);};
+  const fail=()=>{
+   if(failed||closed)return;failed=true;child.kill('SIGTERM');
+   if(!closed)killTimer=setTimeout(()=>{if(!closed)child.kill('SIGKILL');},5000);
+  };
   const timer=setTimeout(fail,30000);
   child.stdout.on('data',chunk=>{out+=chunk;if(Buffer.byteLength(out)>2048)fail();});
   child.stderr.on('data',chunk=>{err+=chunk;if(Buffer.byteLength(err)>2048)fail();});
-  child.once('error',()=>{clearTimeout(timer);reject(Error('COLD_PROOF_CHILD_START'));});
+  child.once('error',()=>{closed=true;clearWatchdogs();reject(Error('COLD_PROOF_CHILD_START'));});
   child.once('close',(code,signal)=>{
-   clearTimeout(timer);
+   closed=true;clearWatchdogs();
    if(failed||code!==0||signal||err.length)return reject(Error('COLD_PROOF_CHILD_FAILED'));
    let result;try{result=JSON.parse(out);}catch{return reject(Error('COLD_PROOF_OUTPUT'));}
    const expected={proof:'DIAGNOSTIC_COLD_IMPORT',execArgv:[],initial:'COLD',identity:null,afterStart:'COLD',activation:null,stopped:'STOPPED',tripwires:0};
