@@ -84,16 +84,17 @@ export class AttachmentController {
  async metadata(@Req()req:AuthenticatedRequest,@Param('id',uuid())id:string,@Query()query:Record<string,unknown>,@Res()response?:Response){
   try{this.query(query);
    if(this.requestPolicy){
-    if(!response)throw new AttachmentInitiationUnavailable();const transfer=this.transfer(req,response);
+    if(!response)throw new AttachmentInitiationUnavailable();const transfer=this.transfer(req,response),retirement=new AbortController();
     try{const admission=await this.requestPolicy.bind(req,{kind:'METADATA',attachmentId:id});if(!admission.metadataContext)throw new AttachmentInitiationUnavailable();
-     const value=await this.application.metadata(this.identity(req),id,undefined,admission.metadataContext,transfer.signal);
+     const value=await this.application.metadata(this.identity(req),id,undefined,admission.metadataContext,AbortSignal.any([transfer.signal,retirement.signal]));
      await handoffControlledMetadata(value,admission.metadataContext,(serialized,signal)=>new Promise<void>((resolve,reject)=>{
+      let responseError:unknown,endStarted=false;
       const cleanup=()=>{response.removeListener('finish',finished);response.removeListener('close',closed);response.removeListener('error',failed);signal.removeEventListener('abort',abort);};
-      const finished=()=>{cleanup();resolve();},closed=()=>{cleanup();if(response.writableFinished)resolve();else reject(new AttachmentInitiationUnavailable());},failed=(error:Error)=>{cleanup();reject(error);},abort=()=>response.destroy();
-      response.once('finish',finished);response.once('close',closed);response.once('error',failed);signal.addEventListener('abort',abort,{once:true});
-      try{if(signal.aborted||response.destroyed||response.headersSent)throw new AttachmentInitiationUnavailable();response.status(200);response.setHeader('Content-Type','application/json; charset=utf-8');response.setHeader('Content-Length',Buffer.byteLength(serialized,'utf8'));response.setHeader('Cache-Control','private, no-store');response.vary('Authorization');response.vary('Cookie');response.end(serialized);}catch(error){cleanup();reject(error);}
+      const finished=()=>{cleanup();if(responseError)reject(responseError);else resolve();},closed=()=>{cleanup();if(responseError)reject(responseError);else if(response.writableFinished)resolve();else reject(new AttachmentInitiationUnavailable());},failed=(error:unknown)=>{responseError=error;retirement.abort();response.destroy();},abort=()=>response.destroy();
+      response.once('finish',finished);response.once('close',closed);response.on('error',failed);signal.addEventListener('abort',abort,{once:true});
+      try{if(signal.aborted||response.destroyed||response.headersSent)throw new AttachmentInitiationUnavailable();response.status(200);response.setHeader('Content-Type','application/json; charset=utf-8');response.setHeader('Content-Length',Buffer.byteLength(serialized,'utf8'));response.setHeader('Cache-Control','private, no-store');response.vary('Authorization');response.vary('Cookie');endStarted=true;response.end(serialized);}catch(error){if(endStarted)failed(error);else{cleanup();reject(error);}}
      }));return;
-    }finally{transfer.release();}
+    }finally{retirement.abort();transfer.release();}
    }
    const value=success(await this.application.metadata(this.identity(req),id,req.user?undefined:this.ip(req)));if(response){response.json(value);return;}return value;
   }catch(error){if(response?.headersSent){response.destroy();return;}throw attachmentHttpError(error);}

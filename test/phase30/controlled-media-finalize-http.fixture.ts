@@ -190,6 +190,7 @@ export function createControlledMediaHttpSqlFixture(
       replayAttempts?: number;
       moderation?: { review: () => Promise<"ALLOW" | "REJECT" | "QUARANTINE"> };
       beforeSend?: (command: unknown) => Promise<void>;
+      controlledMetadata?: { attempts?: number };
       controlledRead?: {
         method: "GET" | "HEAD";
         variant: "normalized" | "thumbnail";
@@ -364,6 +365,11 @@ export function createControlledMediaHttpSqlFixture(
       binder: SourceUploadPolicyBinding | undefined,
       finalizeBinder: FinalizePolicyBinding | undefined;
     const adapter = {
+      metadata: (...args: Parameters<AttachmentReadService["metadata"]>) => {
+        if (ordinary) return ordinaryRuntime.metadata(...args);
+        if (!readService) throw Error("proof not ready");
+        return readService.metadata(...args);
+      },
       read: (...args: Parameters<AttachmentReadService["read"]>) => {
         if (!readService) throw Error("proof not ready");
         return readService.read(...args);
@@ -393,7 +399,7 @@ export function createControlledMediaHttpSqlFixture(
         AccessTokenService,
         OptionalAccessTokenGuard,
         { provide: ATTACHMENT_HTTP_APPLICATION, useValue: adapter },
-        ...(proofOptions.controlledRead
+        ...(proofOptions.controlledRead || proofOptions.controlledMetadata
           ? [
               {
                 provide: ATTACHMENT_REQUEST_POLICY,
@@ -564,6 +570,44 @@ export function createControlledMediaHttpSqlFixture(
           method: read.method,
           variant: read.variant,
           range: read.range ?? null,
+        });
+      }
+      if (proofOptions.controlledMetadata) {
+        if (!readPost) {
+          readPost = (
+            await db.pool.query(
+              "INSERT INTO community_posts(author_user_id,target_language_id,post_type,content,visibility) VALUES($1,$2,'DISCUSSION','Synthetic controlled metadata context','PUBLIC') RETURNING id",
+              [user.id, language],
+            )
+          ).rows[0].id;
+          root.inventory.attachments[0].parent = {
+            kind: "COMMUNITY",
+            postId: readPost!,
+          };
+        }
+        root.operations.push({
+          kind: "METADATA",
+          key: "controlled-metadata",
+          attachmentId: draft.id,
+          principal: {
+            kind: "ACTOR",
+            actorId: user.id,
+            sessionId: credentials.sessionId,
+          },
+          assertion: "NORMAL_AUTHORIZATION",
+          attemptKeys: Array.from(
+            { length: proofOptions.controlledMetadata.attempts ?? 2 },
+            (_, i) => "controlled-metadata-" + i,
+          ),
+          charges: {
+            authenticatedRequests: 1,
+            anonymousRequests: 0,
+            ingressBytes: 0,
+            authenticatedEgressBytes: 0,
+            anonymousEgressBytes: 0,
+            processingAttempts: 0,
+          },
+          slotKeys: [],
         });
       }
       for (const operation of root.operations) {
@@ -745,7 +789,7 @@ export function createControlledMediaHttpSqlFixture(
         await ledger.activateControlled(tuple),
         lowered.coarse,
       );
-      if (proofOptions.controlledRead) {
+      if (proofOptions.controlledRead || proofOptions.controlledMetadata) {
         readManager = ledger.controlledAttachmentReads(declarations, lowered);
         readService = new AttachmentReadService(
           pool,
