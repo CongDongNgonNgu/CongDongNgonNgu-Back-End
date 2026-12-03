@@ -1,4 +1,4 @@
-import {ControlledAttachmentReads,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
+import {ControlledAttachmentReads,type ControlledMetadataContext,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
 import type {TransferObservedAttachmentStorage} from "../storage/attachment-storage.port";
 import type { ControlledInitiationContext } from "../initiation/controlled-initiation.port";
 ﻿import type { Pool } from "pg";
@@ -89,7 +89,10 @@ export class AttachmentReadService {
     refresh: RefreshAttachmentIdentity,
     id: string,
     trustedIpHash?: string,
+    context?:ControlledMetadataContext,
+    signal?:AbortSignal,
   ): Promise<AttachmentDraftStatus> {
+    if(arguments.length>=4){if(!this.controlled?.ownsMetadata(context))throw new AttachmentStorageError("UNAVAILABLE");return this.controlled.runMetadata(context,id,{refresh:()=>this.actor(refresh,true),rate:(c,actor)=>this.quotas.consumeRead(c,actor,trustedIpHash),select:(c,actor)=>selectAttachmentMetadata(c,actor,id)},signal);}
     const actor = await this.actor(refresh, true);
     await this.readRate(actor, trustedIpHash);
     return transaction(this.pool, (c) =>
