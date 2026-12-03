@@ -11,6 +11,8 @@ import type { RunLedger, RequestCandidate } from "./run-ledger";
 import type {
   ControlledTextFinalizations,
   ControlledImageFinalizations,
+  ControlledVideoFinalizations,
+  ControlledVideoFinalizationContext,
   ControlledImageFinalizationContext,
   ControlledTextFinalizationContext,
 } from "./controlled-text-finalize";
@@ -31,7 +33,7 @@ export class FinalizePolicyBinding {
       RunLedger,
       "bindMatchedPolicy" | "requireMatchedBoundOperation"
     >,
-    private readonly finalizations: ControlledTextFinalizations | ControlledImageFinalizations,
+    private readonly finalizations: ControlledTextFinalizations | ControlledImageFinalizations | ControlledVideoFinalizations,
     private readonly statuses?: Pick<ControlledFinalizeStatuses, "issue">,
   ) {
     this.policies = Object.freeze(
@@ -55,7 +57,7 @@ export class FinalizePolicyBinding {
     attachmentId: string,
     res: Response,
   ): Promise<
-    ControlledTextFinalizationContext | ControlledImageFinalizationContext | ControlledFinalizeStatusContext
+    ControlledTextFinalizationContext | ControlledImageFinalizationContext | ControlledVideoFinalizationContext | ControlledFinalizeStatusContext
   > {
     if (
       res.destroyed ||

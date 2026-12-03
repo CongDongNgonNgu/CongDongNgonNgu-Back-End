@@ -1,3 +1,4 @@
+import { createControlledVideoPlanRoot } from "../../../test/phase30/pinned-video-plan-fixture";
 import { createControlledImagePlanRoot } from "../../../test/phase30/pinned-image-plan-fixture";
 import { RunLedger } from "./run-ledger";
 import type { Pool, PoolClient } from "pg";
@@ -19,8 +20,9 @@ import { AttachmentFinalizationError } from "../finalization/attachment-finaliza
 import * as drafts from "../initiation/attachment-draft-repository";
 const id = (n: number) =>
   n.toString(16).padStart(8, "0") + "-1111-4111-8111-111111111111";
-function fixture(image = false) {
-  const raw = image
+function fixture(image: boolean | "VIDEO" = false) {
+  const mediaFormat = image === "VIDEO" ? "VIDEO" : image ? "IMAGE" : "TEXT";
+  const raw = image === "VIDEO" ? createControlledVideoPlanRoot(true) : image
       ? createControlledImagePlanRoot(true)
       : createPinnedPlanRoot(),
     a = raw.inventory.attachments[0];
@@ -105,13 +107,13 @@ function fixture(image = false) {
     commits = 0,
     operationProcessing = 0,
     actualMode: string | null = "STATUS_ONLY",
-    actualFormat: string | null = image ? "IMAGE" : null,
+    actualFormat: string | null = image ? mediaFormat : null,
     closed = false;
   const events: string[] = [],
     row = () => ({
       id: a.id,
       state,
-      format: image ? "IMAGE" : "TEXT",
+      format: mediaFormat,
       expectedBytes: 100,
       filename: "a.txt",
       caption: "",
@@ -676,4 +678,13 @@ it("format lookup retains original aborted ownership without reissuing a continu
     f.executor.run(ctx, f.requestIdentity, f.refresh),
   ).rejects.toThrow(AttachmentInitiationUnavailable);
   expect(f.connect).not.toHaveBeenCalled();
+});
+
+it.each(["PENDING","READY","REJECTED"])("VIDEO STATUS projects %s with zero producer resources and no child or allocation",async state=>{
+ const f=fixture("VIDEO");f.setState(state);const context=f.issue();expect(f.executor.format(context)).toBe("VIDEO");
+ expect(f.h.slots).toHaveLength(0);const result=await f.executor.run(context,f.requestIdentity,f.refresh);expect(result).toMatchObject({state,format:"VIDEO"});
+ expect(f.events.some(event=>/^\s*(INSERT|UPDATE|DELETE)\b/.test(event))).toBe(false);expect(f.quota).toHaveBeenCalledTimes(1);expect(f.read).toHaveBeenCalledTimes(1);expect(f.refresh).toHaveBeenCalledTimes(2);
+});
+it.each(["IMAGE","TEXT",null])("VIDEO STATUS rejects foreign SQL marker %s before product rate",async format=>{
+ const f=fixture("VIDEO"),context=f.issue();f.setFormat(format);await expect(f.executor.run(context,f.requestIdentity,f.refresh)).rejects.toThrow();expect(f.quota).not.toHaveBeenCalled();expect(f.read).not.toHaveBeenCalled();
 });
