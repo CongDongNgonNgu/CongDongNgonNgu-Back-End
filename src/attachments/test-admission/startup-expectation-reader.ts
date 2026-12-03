@@ -203,7 +203,14 @@ export function createDiagnosticStartupExpectation(
     );
     timer.unref();
   };
+  function latchResourceDebt() {
+    if (pg.snapshot().state === "DEBT") {
+      debt = true;
+      stop();
+    }
+  }
   function live() {
+    latchResourceDebt();
     if (
       stopped ||
       abort.signal.aborted ||
@@ -363,7 +370,10 @@ export function createDiagnosticStartupExpectation(
           }
         }
       })();
-      void operation.then(resolveActual, rejectActual);
+      void operation.then(resolveActual, (error) => {
+        latchResourceDebt();
+        rejectActual(error);
+      });
       return foreground(actual, abort.signal).then(
         (value) => {
           live();

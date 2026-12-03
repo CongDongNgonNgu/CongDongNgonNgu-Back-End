@@ -524,3 +524,41 @@ it.each(["COMMIT", "claim"])(
     clock.mockRestore();
   },
 );
+it.each(["BEGIN", "SELECT"])(
+  "cannot reuse same original PG owner after %s driver failure",
+  async (stage) => {
+    const o = owner(),
+      pending = o.read(),
+      raw = deliver();
+    void pending.catch(() => {});
+    if (stage === "BEGIN") {
+      await until(() => raw.queries?.length === 1);
+      raw.queries[0].cb(Error("CONNECTION_OR_TIMEOUT"));
+    } else {
+      await query(raw, 0);
+      await query(raw, 1);
+      await query(raw, 2);
+      await until(() => raw.queries.length === 4);
+      raw.queries[3].cb(Error("42P01"));
+      await query(raw, 4);
+    }
+    await expect(pending).rejects.toThrow();
+    expect(o.snapshot().pg.state).toBe("DEBT");
+    const count = driver.pools[0].pending.length,
+      retry = o.read();
+    void retry.catch(() => {});
+    expect(driver.pools[0].pending).toHaveLength(count);
+    await expect(retry).rejects.toThrow();
+    expect(o.snapshot().state).toBe("DEBT");
+  },
+);
+it("cannot claim an acknowledged delivery after its original PG resource reports error", async () => {
+  const o = owner(),
+    a = await tx(o, [selected(o)]),
+    token = await a.task;
+  a.raw.emit("error", Error("ORIGINAL_RESOURCE_ERROR"));
+  expect(o.snapshot().pg.state).toBe("DEBT");
+  expect(() => o.claimDelivery(token)).toThrow("TEST_STARTUP_EXPECTATION");
+  expect(o.snapshot().state).toBe("DEBT");
+  expect(driver.pools).toHaveLength(1);
+});
