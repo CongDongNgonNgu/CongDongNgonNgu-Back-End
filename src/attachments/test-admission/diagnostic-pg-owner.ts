@@ -75,6 +75,7 @@ function foreground<T>(actual: Promise<T>, signal?: AbortSignal): Promise<T> {
 /** Dedicated trusted diagnostic-startup resource owner. Construction performs no connection. */
 export function createDiagnosticPgOwner(options: { connectionString: string }) {
   if (
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
     !options ||
     typeof options !== "object" ||
     types.isProxy(options) ||

@@ -385,3 +385,15 @@ it('runs the original shared transaction through this same owner and retains its
  const ended=owner.finishResourcePhase();pool.endCallback();raw.emit('end');
  expect(owner.inspectClosure(await ended)).toBe('OWNED_PG_CLOSED');
 });
+
+it("rejects process-wide disabled TLS verification before any pool construction", () => {
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    expect(() => createDiagnosticPgOwner({ connectionString: target })).toThrow("DIAGNOSTIC_PG_UNAVAILABLE");
+    expect(driver.pools).toHaveLength(0);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  }
+});
