@@ -1,5 +1,5 @@
 import { DIAGNOSTIC_JSON_INGRESS_CAP } from "./diagnostic-ingress-policy";
-import type { PinnedDeclarations } from "./pinned-declarations";
+import type { StructuralPinnedDeclarations } from "./pinned-declarations";
 import type {
   PreparedRun,
   BindingOperation,
@@ -41,7 +41,7 @@ const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * completion, provider ownership, matcher, activation or executable-manifest grant.
  * Original object creator policy keys remain unchanged in pinned declarations. */
 export function lowerPinnedRequestPlan(
-  declarations: PinnedDeclarations,
+  declarations: StructuralPinnedDeclarations,
 ): LoweredRequestPlan {
   try {
     const coarse = compileCoarseRequestPlan(
