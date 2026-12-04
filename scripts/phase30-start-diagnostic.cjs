@@ -21,7 +21,9 @@ async function main(args=process.argv.slice(2)) {
  const owner=await startDiagnosticRuntime({activation:{expectedSourceSha:args[1],expectedManifestSha256:args[3]},manifest,config:{environment:'test',attachments:{enabled:false,image:false,video:false,text:false}}});
  if(!owner)throw Error('DIAGNOSTIC_LAUNCH_ABSENT');
  const receipt=await owner.observeOriginalClosure();
- owner.inspectClosure(receipt);
+ const scope=owner.inspectClosure(receipt);
+ const identity=owner.identity();
+ console.log(JSON.stringify({kind:'DIAGNOSTIC_RUNTIME_CLOSED',scope,runId:identity.runId,waitingNonce:identity.waitingNonce,sourceSha:identity.sourceSha,manifestSha256:identity.manifestSha256}));
 }
 module.exports={main};
 if(require.main===module)main().catch(()=>{console.error('DIAGNOSTIC_LAUNCH_FAILED');process.exitCode=1;});
