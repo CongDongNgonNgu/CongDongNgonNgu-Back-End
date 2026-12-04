@@ -4,7 +4,7 @@ import { createControlledMediaHttpSqlFixture } from "./controlled-media-finalize
  * Process/operator identity and SDK transport are explicit fixture models. No clean
  * deployment, live private R2, native processing/headroom or history acceptance. */
 describe("original early shutdown run close and unfinalized source retirement", () => {
-  const { db, table, fixture, upload } =
+  const { db, table, fixture, upload, finalizeCall } =
     createControlledMediaHttpSqlFixture("IMAGE");
   it("durably closes the same original run before expiry and retires PENDING source using its planned job", async () => {
     const f = await fixture(false, {
@@ -103,6 +103,86 @@ describe("original early shutdown run close and unfinalized source retirement", 
       expect(job.lease_owner).toBeNull();
       expect(f.objects.size).toBe(0);
       expect((await run()).counters).toEqual(before.counters);
+      expect(f.capabilities).toEqual({
+        enabled: false,
+        image: false,
+        video: false,
+        text: false,
+      });
+    } finally {
+      await f.close();
+    }
+  }, 180000);
+
+  it("valid original run with no dispatched upload retires no sources after exact close", async () => {
+    const f = await fixture(false, {
+      diagnosticAuthority: { mode: "ORIGINAL" },
+      statusAttempts: 1,
+    });
+    try {
+      expect(
+        (
+          await db.pool.query("SELECT id FROM attachments WHERE id=$1", [
+            f.attachmentId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      f.boot!.stop();
+      await f.boot!.closeRunForShutdown();
+      expect(await f.retireUnfinalized()).toEqual({ remaining: 0 });
+      expect((await f.state()).jobs).toEqual([]);
+      expect(f.send).not.toHaveBeenCalled();
+      expect(f.issue).not.toHaveBeenCalled();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state FROM " + table("runs") + " WHERE run_id=$1",
+            [f.runId],
+          )
+        ).rows,
+      ).toEqual([{ state: "CLOSED" }]);
+    } finally {
+      await f.close();
+    }
+  }, 180000);
+  it("retains READY replay history and reports transferred source separately from unfinalized custody", async () => {
+    const f = await fixture(false, {
+      diagnosticAuthority: { mode: "ORIGINAL" },
+      statusAttempts: 1,
+      replayAttempts: 1,
+    });
+    try {
+      await f.initiate().expect(201);
+      await upload(f);
+      expect((await finalizeCall(f).expect(200)).body.data.state).toBe("READY");
+      await f.cleanupSource();
+      const calls = f.send.mock.calls.length;
+      expect((await upload(f)).body.data.state).toBe("READY");
+      expect(f.send.mock.calls).toHaveLength(calls);
+      expect(f.issue).toHaveBeenCalledTimes(1);
+      f.boot!.stop();
+      await f.boot!.closeRunForShutdown();
+      expect(await f.retireUnfinalized()).toEqual({ remaining: 0 });
+      expect(
+        (
+          await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
+            f.attachmentId,
+          ])
+        ).rows,
+      ).toEqual([{ state: "READY" }]);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT status FROM attachment_objects WHERE id=$1",
+            [f.source.objectId],
+          )
+        ).rows,
+      ).toEqual([{ status: "DELETED" }]);
+      // The fixed finalization owner is joined independently; scoped source0 is not quiet.
+      expect(
+        (await f.finalizeService.retryControlledRetirements()).remaining,
+      ).toBe(0);
+      expect(f.objects.size).toBe(2);
       expect(f.capabilities).toEqual({
         enabled: false,
         image: false,
