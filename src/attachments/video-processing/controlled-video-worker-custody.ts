@@ -261,31 +261,43 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     }
   }
   async function execute(f: Facts, rejectForeground: () => void) {
-    const failure = () => { f.retired = true; f.resourceReady?.reject(unavailable()); f.session?.fail(); rejectForeground(); };
+    const began = performance.now();
+    let stage = "PLATFORM", reported = false;
+    const failure = () => {
+      if (!reported && process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+        reported = true;
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_WORKER_FAILURE", stage, spawnAttempted: f.spawnAttempted, uncertain: f.unknown, elapsedMs: Math.floor(performance.now() - began) })); } catch { /* Observation cannot alter retirement. */ }
+      }
+      f.retired = true; f.resourceReady?.reject(unavailable()); f.session?.fail(); rejectForeground();
+    };
     f.ioPending = true;
     let safe = false;
     let resultValue: ControlledSourceValidation | undefined;
     try {
       if (process.platform !== "linux") throw unavailable();
       check(f);
+      stage = "NODE_FILE";
       const node = await originalFile(
         f,
         process.execPath,
         config.nodeSha256,
         128 * 1024 * 1024,
       );
+      stage = "WORKER_FILE";
       const script = await originalFile(
         f,
         join(config.workerRoot, whole ? "video-processing/whole-video-worker.js" : "video-processing/controlled-video-worker.js"),
         config.workerSha256,
         65536,
       );
+      stage = "BROKER_FILE";
       const broker = await originalFile(
         f,
         join(config.brokerDirectory, "phase30-worker-custodian"),
         config.brokerSha256,
         1048576,
       );
+      stage = "WORKER_GRAPH";
       for (const name of graphMembers) {
         const h = await originalFile(
           f,
@@ -295,6 +307,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         );
         await close(f, h);
       }
+      stage = "SCRATCH_SETUP";
       const root = await open(
         config.workerRoot,
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
@@ -345,9 +358,11 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       const reopened = await input.stat({ bigint: true }); check(f);
       if (!reopened.isFile() || reopened.dev !== written.dev || reopened.ino !== written.ino || reopened.nlink !== 1n || reopened.size !== written.size || (reopened.mode & 0o222n) !== 0n) throw unavailable();
       f.scratch = Object.freeze({ sourceBytes: Number(reopened.size), uniqueFiles: 1 });
+      stage = "BROKER_ADMISSION";
       const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
       f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
       check(f, deadline);
+      stage = "BROKER_DISPATCH";
       f.spawnAttempted = true;
       const child: ChildProcess = spawn("/proc/self/fd/9", [], {
         env: {
@@ -474,6 +489,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             if (observation.selfPeakBytes + observation.rootPeakBytes > 201326592) { stop(); failure(); }
             else if (observation.selfPeakBytes > 0 && observation.rootPeakBytes > 0) f.resourceReady?.resolve();
           } else if (record.status === "CHALLENGE") {
+            stage = "WORKER_ADMISSION";
             data(record, [
               "kind",
               "sequence",
@@ -514,6 +530,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
                 );
                 if (!Number.isSafeInteger(mapped) || mapped <= record.clockUs)
                   throw unavailable();
+                stage = "WORKER_EXECUTION";
                 child.stdin!.write(
                   "PERMIT 0 " + record.nonce + " " + mapped + "\n",
                 );

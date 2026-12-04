@@ -97,3 +97,15 @@ it("rejects original source plus native scratch reservation above64MiB before di
   await expect(f.manager.run(h)).rejects.toThrow("PROCESSING_DISK_LIMIT"); await f.manager.observeOriginal(h);
   expect(f.native.offerNextCommand).toHaveBeenCalledTimes(1); expect(f.native.seal).toHaveBeenCalled(); expect(f.worker.retire).toHaveBeenCalled();
 });
+
+it.each([true,false])('reports bounded TEST-only failure stage without serializing errors (enabled=%s)',async enabled=>{
+ const previous={NODE_ENV:process.env.NODE_ENV,RENDER_SERVICE_ID:process.env.RENDER_SERVICE_ID,RENDER_GIT_BRANCH:process.env.RENDER_GIT_BRANCH};
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{});
+ try{
+  process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=enabled?'srv-dahnerh594qs73fp3420':'other';process.env.RENDER_GIT_BRANCH='dev';
+  const f=fixture();f.worker.sourceValidated.mockRejectedValueOnce(Error('credential-secret-and-private-file-content'));
+  const h=f.manager.prepare(f.source,f.options);await expect(f.manager.run(h)).rejects.toThrow('CONTROLLED_VIDEO_JOB_UNAVAILABLE');await f.manager.observeOriginal(h);
+  if(enabled){expect(output).toHaveBeenCalledTimes(1);const record=JSON.parse(output.mock.calls[0][0]);expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_JOB_FAILURE',stage:'SOURCE_VALIDATION',sequence:null,elapsedMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('credential');}else expect(output).not.toHaveBeenCalled();
+  expect(f.manager.hasUnsettled(h)).toBe(false);expect(f.native.offerNextCommand).not.toHaveBeenCalled();
+ }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;output.mockRestore();}
+});

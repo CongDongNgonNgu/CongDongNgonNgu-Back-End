@@ -105,6 +105,8 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
   }
   async function execute(f: Facts) {
     let candidate: Readonly<WholeVideoJobResult> | undefined;
+    const began = performance.now();
+    let stage = "WORKER_PREPARATION", sequence: number | null = null;
     try {
       check(f);
       const gate = (callback: () => Promise<number>) => async () => {
@@ -115,7 +117,9 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
       f.worker = worker.prepare(f.input, { owner: f.options.owner, signal: f.abort.signal, deadline: f.deadline,
         admitBroker: gate(f.options.admitWorkerBroker), admitWorker: gate(f.options.admitWorker) });
       const workerResult = worker.run(f.worker); void workerResult.catch(() => retire(f));
+      stage = "SOURCE_VALIDATION";
       const source = await worker.sourceValidated(f.worker); check(f);
+      stage = "SOURCE_RESOURCES";
       observeMemory(f);
       observeScratch(f, true);
       const sourceHash = sha(f.input);
@@ -124,7 +128,8 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
       f.native = createVideoNativeChecksAdmission({ owner: f.options.owner, channel, signal: f.abort.signal, deadline: f.workerDeadline,
         configuration: { ...native, source: f.input, sourceSha256: sourceHash }, admitBroker: f.options.admitNativeBroker, admitCommand: f.options.admitNativeCommand });
       let normalization: Readonly<NativeNormalizeResult> | undefined, thumbnail: Readonly<NativeThumbnailResult> | undefined;
-      for (let sequence = 0; sequence < 10; sequence++) {
+      for (let index = 0; index < 10; index++) {
+        sequence = index; stage = "NATIVE_COMMAND";
         check(f);
         observeMemory(f);
         observeScratch(f);
@@ -142,6 +147,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
           normalization = result as NativeNormalizeResult;
           const bytes = Buffer.from(normalization.normalized);
           if (bytes.length !== normalization.normalizedBytes || sha(bytes) !== normalization.normalizedSha256) throw unavailable();
+          stage = "NORMALIZED_VALIDATION";
           const record = await worker.validateNormalized(f.worker, bytes); check(f);
           if (record.sha256 !== normalization.normalizedSha256 || JSON.stringify(record.metadata) !== JSON.stringify(normalization.structure)) throw unavailable();
         }
@@ -149,16 +155,19 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
           thumbnail = result as NativeThumbnailResult;
           const bytes = Buffer.from(thumbnail.thumbnail);
           if (bytes.length !== thumbnail.thumbnailBytes || sha(bytes) !== thumbnail.thumbnailSha256) throw unavailable();
+          stage = "THUMBNAIL_VALIDATION";
           const observed = await worker.validateThumbnail(f.worker, bytes); check(f);
           if (observed.record.sha256 !== thumbnail.thumbnailSha256 || observed.record.metadata.width !== thumbnail.width || observed.record.metadata.height !== thumbnail.height) throw unavailable();
         }
         if (sequence === 9 && (!thumbnail || !("sourceSha256" in result) || result.sourceSha256 !== thumbnail.thumbnailSha256)) throw unavailable();
       }
       if (!f.native.nativeChecksComplete || !normalization || !thumbnail) throw unavailable();
+      stage = "WORKER_FINISH";
       await worker.finish(f.worker);
       // Every native original is already authenticated above. Only now may the
       // worker release the shared job scratch and publish its original receipt.
       worker.releaseCleanup(f.worker); await workerResult; check(f);
+      stage = "ORIGINAL_CLOSURE";
       const workerReceipt = await worker.observeOriginal(f.worker);
       worker.inspectClosure(f.worker, workerReceipt); observeMemory(f, workerReceipt);
       observeScratch(f);
@@ -166,7 +175,13 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         normalizedSha256: normalization.normalizedSha256, thumbnailSha256: thumbnail.thumbnailSha256, width: normalization.structure.width,
         height: normalization.structure.height, durationSeconds: normalization.structure.durationSeconds, thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height,
         resourceAcceptance: "OBSERVED_LIMITS_VERIFIED", observedPeakRssBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak });
-    } catch (error) { retire(f, error instanceof Error && ["PROCESSING_MEMORY_LIMIT", "PROCESSING_DISK_LIMIT"].includes(error.message) ? error : unavailable()); }
+    } catch (error) {
+      // Metadata only on the exact existing TEST deployment; never error/input/config.
+      if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_JOB_FAILURE", stage, sequence, elapsedMs: Math.floor(performance.now() - began) })); } catch { /* Observation cannot alter retirement. */ }
+      }
+      retire(f, error instanceof Error && ["PROCESSING_MEMORY_LIMIT", "PROCESSING_DISK_LIMIT"].includes(error.message) ? error : unavailable());
+    }
     if (await originalJoin(f)) {
       f.closureReady = true;
     }
