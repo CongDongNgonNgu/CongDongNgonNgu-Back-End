@@ -393,11 +393,8 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
           queryError = error instanceof Error ? error : unavailable();
           throw error;
         } finally {
-          try {
-            release(lease, queryError);
-          } catch (releaseError) {
-            if (!queryFailed) throw releaseError;
-          }
+          try { release(lease, queryError); }
+          catch (releaseError) { if (!queryFailed) throw releaseError; }
         }
       })();
       task.original = actual;
