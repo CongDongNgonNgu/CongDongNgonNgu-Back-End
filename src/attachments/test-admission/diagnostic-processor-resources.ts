@@ -143,7 +143,8 @@ export function createDiagnosticProcessorResources(
         throw fail();
       if (nativeBinary && before.mode & 0o222n) throw fail();
       const hash = createHash("sha256"),
-        buffer = Buffer.alloc(65536),
+        // Each chunk revalidates the full manifest; bound that cost for large binaries.
+        buffer = Buffer.alloc(Math.min(Number(before.size), 1024 * 1024)),
         chunks: Buffer[] = [];
       let at = 0;
       while (at < Number(before.size)) {
