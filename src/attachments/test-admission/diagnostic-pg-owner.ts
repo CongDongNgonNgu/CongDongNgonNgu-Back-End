@@ -114,7 +114,26 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
   void original.catch(() => {});
   const pending = () =>
     [...operations].some((task) => task.state === "PENDING");
+  const userWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }>();
+  let usersCheckQueued = false;
+  function notifyOriginalUsers() {
+    if (usersCheckQueued || !userWaiters.size) return;
+    usersCheckQueued = true;
+    queueMicrotask(() => {
+      usersCheckQueued = false;
+      // Observe after the driver callback/release bookkeeping, without sealing SQL.
+      if (pending() || [...leases].some((lease) => !lease.released)) return;
+      const joined = [...userWaiters];
+      userWaiters.clear();
+      for (const waiter of joined)
+        debt ? waiter.reject(unavailable()) : waiter.resolve();
+    });
+  }
   function complete() {
+    notifyOriginalUsers();
     if (
       terminal ||
       !endSettled ||
@@ -432,6 +451,17 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
       }
       complete();
       return original;
+    },
+    /** Non-sealing original users join only. No receipt or promise of future quiescence.
+     * Fixed shutdown first prevents new app users, joins app/cleanup, then awaits this
+     * and immediately enters the final resource phase. Pool/client end remain separate. */
+    joinOriginalUsers: (): Promise<void> => {
+      const joined = new Promise<void>((resolve, reject) => {
+        userWaiters.add({ resolve, reject });
+      });
+      void joined.catch(() => {});
+      notifyOriginalUsers();
+      return joined;
     },
     observeOriginal: () => original,
     inspectClosure: (value: DiagnosticPgClosure) => {

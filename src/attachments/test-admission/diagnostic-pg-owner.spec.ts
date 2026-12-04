@@ -397,3 +397,42 @@ it("rejects process-wide disabled TLS verification before any pool construction"
     else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
   }
 });
+
+/** Read-only users join is not a resource closure or a seal; caller must first stop new app users. */
+it('joins an idle original owner without ending or sealing it and returns no receipt',async()=>{
+ const {owner,pool}=fixture();
+ expect(await (owner as any).joinOriginalUsers()).toBeUndefined();
+ expect(pool.endCalls).toBe(0);expect(owner.snapshot().state).toBe('OPEN');
+ const checkout=owner.sql.connect(),raw=deliver(pool),client=await checkout;client.release();
+ await (owner as any).joinOriginalUsers();expect(raw.release).toHaveBeenCalledTimes(1);expect(pool.endCalls).toBe(0);
+});
+it('waits original checkout and borrowed lease release without pool.end',async()=>{
+ const {owner,pool}=fixture(),checkout=owner.sql.connect();let done=false;
+ const joined=(owner as any).joinOriginalUsers().then(()=>{done=true;});
+ await Promise.resolve();expect(done).toBe(false);
+ deliver(pool);const client=await checkout;await Promise.resolve();expect(done).toBe(false);
+ client.release();await joined;expect(done).toBe(true);expect(pool.endCalls).toBe(0);
+});
+it('foreground abort never joins the direct-query original before actual query ACK and release',async()=>{
+ const {owner,pool}=fixture(),abort=new AbortController(),foreground=owner.sql.query('SELECT 1',[],abort.signal),raw=deliver(pool);
+ await Promise.resolve();abort.abort();await expect(foreground).rejects.toThrow();let done=false;
+ const joined=(owner as any).joinOriginalUsers().then(()=>{done=true;});
+ await Promise.resolve();expect(done).toBe(false);expect(raw.release).not.toHaveBeenCalled();
+ raw.queries[0].callback(null,{rows:[],rowCount:0});await joined;
+ expect(raw.release).toHaveBeenCalledTimes(1);expect(pool.endCalls).toBe(0);expect(owner.snapshot().state).toBe('OPEN');
+});
+it('joins a rejected Promise.all sibling only after both original queries release, then retains debt',async()=>{
+ const {owner,pool}=fixture(),first=owner.sql.query('SELECT 1'),second=owner.sql.query('SELECT 2'),a=deliver(pool,0),b=deliver(pool,1);
+ const aggregate=Promise.all([first,second]);void aggregate.catch(()=>undefined);await Promise.resolve();
+ a.queries[0].callback(Error('ORIGINAL_REJECTED'));await expect(aggregate).rejects.toThrow();
+ let terminal=false;const joined=(owner as any).joinOriginalUsers();void joined.then(()=>{terminal=true;},()=>{terminal=true;});
+ await Promise.resolve();expect(terminal).toBe(false);expect(b.release).not.toHaveBeenCalled();
+ b.queries[0].callback(null,{rows:[],rowCount:0});await expect(joined).rejects.toThrow();
+ expect(a.release).toHaveBeenCalledTimes(1);expect(b.release).toHaveBeenCalledTimes(1);expect(pool.endCalls).toBe(0);expect(owner.snapshot().state).toBe('DEBT');
+});
+it('an earlier idle join cannot grant later resource closure while new original work is pending',async()=>{
+ const {owner,pool}=fixture();await (owner as any).joinOriginalUsers();
+ const checkout=owner.sql.connect(),raw=deliver(pool),client=await checkout;
+ const ending=owner.finishResourcePhase();void ending.catch(()=>undefined);expect(owner.snapshot().state).toBe('DEBT');
+ client.release();pool.endCallback();raw.emit('end');await expect(ending).rejects.toThrow();
+});
