@@ -1,4 +1,8 @@
 import {
+  createOriginalDiagnosticHttpRuntime,
+  type OriginalStartupRuntimeCapsule,
+} from "./diagnostic-http-runtime";
+import {
   DiagnosticProcessBoot,
   restrictDiagnosticBootDeadline,
 } from "./diagnostic-process-boot";
@@ -37,6 +41,21 @@ const bootBindings = new WeakMap<
     processorResourcesSha256: string;
   }
 >();
+type StartupReader = NonNullable<
+  ReturnType<typeof createDiagnosticStartupExpectation>
+>;
+interface ReaderOriginal {
+  reader: StartupReader;
+  sql: ReturnType<typeof createDiagnosticPgOwner>["sql"];
+  identity: Readonly<StartupWaitingIdentity>;
+  signal: AbortSignal;
+  live: () => void;
+}
+// Only the genuine factory below writes these maps; no public registration/redeemer.
+const privateReaderOriginals = new WeakMap<object, ReaderOriginal>();
+const startupCapsules = new WeakMap<object, ReaderOriginal>();
+const createWaitingOwner = createOriginalDiagnosticHttpRuntime;
+const waitingOwners = new Set<object>();
 const unavailable = (): Error => Error("TEST_STARTUP_EXPECTATION");
 const fail = (): never => {
   throw unavailable();
@@ -306,7 +325,7 @@ export function createDiagnosticStartupExpectation(
     return Object.freeze(r) as unknown as Readonly<StartupExpectation>;
   }
   arm();
-  return Object.freeze({
+  const reader = Object.freeze({
     identity: () => identity,
     snapshot: () =>
       Object.freeze({
@@ -493,4 +512,147 @@ export function createDiagnosticStartupExpectation(
       return final;
     },
   });
+  privateReaderOriginals.set(reader, {
+    reader,
+    sql: pg.sql,
+    identity,
+    signal: abort.signal,
+    live,
+  });
+  return reader;
+}
+
+/** Read-only exact original capsule assertion. No SQL/capability data is returned. */
+export function assertOriginalStartupRuntimeCapsule(candidate: unknown): void {
+  if (!candidate || typeof candidate !== "object") return fail();
+  const f = startupCapsules.get(candidate);
+  if (!f || privateReaderOriginals.get(f.reader) !== f) return fail();
+  f.live();
+}
+declare const waitingClosureBrand: unique symbol;
+export interface DiagnosticWaitingClosure {
+  readonly [waitingClosureBrand]: true;
+}
+/** Connected WAITING source cut only: no polling, schema preflight, Nest, Boot or providers. */
+export async function startDiagnosticRuntime(
+  options?: StartupExpectationOptions,
+) {
+  const candidate = createDiagnosticStartupExpectation(options);
+  if (!candidate) return null;
+  const reader = candidate;
+  const f = privateReaderOriginals.get(reader)!;
+  const capsule: OriginalStartupRuntimeCapsule = Object.freeze({
+    reader,
+    sql: f.sql,
+    identity: f.identity,
+    signal: f.signal,
+  });
+  startupCapsules.set(capsule, f);
+  let http: ReturnType<typeof createOriginalDiagnosticHttpRuntime> | undefined;
+  let receipt: DiagnosticWaitingClosure | undefined,
+    debt = false,
+    stopStarted = false;
+  let resolveClosure!: (value: DiagnosticWaitingClosure) => void,
+    rejectClosure!: (error: unknown) => void;
+  const originalClosure = new Promise<DiagnosticWaitingClosure>(
+    (resolve, reject) => {
+      resolveClosure = resolve;
+      rejectClosure = reject;
+    },
+  );
+  void originalClosure.catch(() => {});
+  let finishConstruction: (() => void) | undefined;
+  let construction: Promise<void> = Promise.resolve();
+  const retained: {
+    reader: StartupReader;
+    http?: ReturnType<typeof createOriginalDiagnosticHttpRuntime>;
+    closure: Promise<DiagnosticWaitingClosure>;
+  } = { reader, closure: originalClosure };
+  function stop(): Promise<DiagnosticWaitingClosure> {
+    if (!stopStarted) {
+      // Register stop before reader.abort can reenter through the original HTTP signal.
+      stopStarted = true;
+      reader.stop();
+      const actual = (async () => {
+        // A synchronous factory can stop before returning its original HTTP owner.
+        await construction;
+        if (http) {
+          const closed = await http.stop();
+          http.inspectClosure(closed);
+        }
+        await reader.finishResourcePhase();
+        receipt = Object.freeze({}) as DiagnosticWaitingClosure;
+        waitingOwners.delete(retained);
+        return receipt;
+      })();
+      void actual.then(resolveClosure, (error) => {
+        debt = true;
+        rejectClosure(error);
+      });
+    }
+    return originalClosure;
+  }
+  f.signal.addEventListener(
+    "abort",
+    () => {
+      void stop();
+    },
+    { once: true },
+  );
+  try {
+    if (waitingOwners.size) return fail();
+    waitingOwners.add(retained);
+    assertOriginalStartupRuntimeCapsule(capsule);
+    construction = new Promise<void>((resolve) => {
+      finishConstruction = resolve;
+    });
+    try {
+      http = createWaitingOwner(capsule);
+      retained.http = http;
+    } finally {
+      finishConstruction!();
+    }
+    await http.ready;
+    assertOriginalStartupRuntimeCapsule(capsule);
+    const log = JSON.stringify({
+      kind: "DIAGNOSTIC_WAITING",
+      identity: f.identity,
+    });
+    if (Buffer.byteLength(log) > 2048) return fail();
+    console.info(log);
+    return Object.freeze({
+      identity: () => f.identity,
+      snapshot: () =>
+        Object.freeze({
+          state:
+            debt || http!.snapshot().state === "UNKNOWN"
+              ? "DEBT"
+              : receipt
+                ? "CLOSED"
+                : f.signal.aborted
+                  ? "STOPPING"
+                  : "WAITING",
+          http: http!.snapshot(),
+          reader: reader.snapshot(),
+        }),
+      stop,
+      observeOriginalClosure: () => originalClosure,
+      inspectClosure(value: DiagnosticWaitingClosure) {
+        if (!receipt || value !== receipt || debt) return fail();
+        return "OWNED_DIAGNOSTIC_WAITING_CLOSED" as const;
+      },
+    });
+  } catch (original) {
+    const ending = stop();
+    if (http?.snapshot().state === "UNKNOWN") throw original;
+    try {
+      await ending;
+    } catch (cleanup) {
+      throw new AggregateError(
+        [original, cleanup],
+        "DIAGNOSTIC_WAITING_START_DEBT",
+      );
+    }
+    throw original;
+  }
 }

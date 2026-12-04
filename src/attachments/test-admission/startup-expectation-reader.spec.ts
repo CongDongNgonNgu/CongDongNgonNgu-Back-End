@@ -4,6 +4,7 @@ const driver = {
   pools: [] as any[],
   clients: [] as any[],
   connectHook: undefined as undefined | (() => void),
+  endHook: undefined as undefined | (() => void),
 };
 jest.mock("pg", () => {
   class Client extends require("node:events").EventEmitter {
@@ -33,6 +34,7 @@ jest.mock("pg", () => {
     }
     end(cb: any) {
       this.endCallback = cb;
+      driver.endHook?.();
     }
   }
   return { Pool, Client };
@@ -125,6 +127,7 @@ async function tx(o: any, rows: any[]) {
 }
 beforeEach(() => {
   driver.connectHook = undefined;
+  driver.endHook = undefined;
   driver.pools.length = 0;
   driver.clients.length = 0;
   const f = createPinnedPlanOptions(createControlledImagePlanRoot(true));
@@ -847,3 +850,55 @@ it.each([
     expect(() => o.claimBoot({})).toThrow();
   },
 );
+it("connected runtime stop joins real HTTP close before original modeled PG end ACK", async () => {
+  const http = require("node:http"),
+    s = http.createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const p = s.address().port;
+  await new Promise<void>((r) => s.close(r));
+  const prior = process.env.PORT;
+  process.env.PORT = String(p);
+  const log = jest.spyOn(console, "info").mockImplementation(() => {});
+  let runtime: any;
+  try {
+    runtime = await (
+      require("./startup-expectation-reader") as any
+    ).startDiagnosticRuntime(input());
+    let endReached!: () => void;
+    const actualEnd = new Promise<void>((resolve) => {
+      endReached = resolve;
+    });
+    driver.endHook = endReached;
+    const original = runtime.stop();
+    let ended = false;
+    void original.then(() => (ended = true));
+    await actualEnd;
+    expect(runtime.snapshot().http).toMatchObject({
+      state: "CLOSED",
+      sockets: 0,
+      requests: 0,
+      responses: 0,
+    });
+    expect(runtime.snapshot().reader.pg).toMatchObject({
+      endRequested: true,
+      endAcknowledged: false,
+    });
+    expect(ended).toBe(false);
+    const acknowledge = driver.pools[0].endCallback;
+    driver.pools[0].endCallback = undefined;
+    acknowledge();
+    const receipt = await original;
+    expect(runtime.inspectClosure(receipt)).toBe(
+      "OWNED_DIAGNOSTIC_WAITING_CLOSED",
+    );
+    expect(ended).toBe(true);
+  } finally {
+    log.mockRestore();
+    if (prior === undefined) delete process.env.PORT;
+    else process.env.PORT = prior;
+    if (runtime) {
+      driver.pools[0].endCallback?.();
+      await runtime.stop();
+    }
+  }
+});
