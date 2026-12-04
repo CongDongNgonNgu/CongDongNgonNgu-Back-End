@@ -260,6 +260,8 @@ it.each([
   "active",
   "active-memory",
   "active-default",
+  "authenticated-body-close",
+  "authenticated-response-close",
   "stop-load",
   "flags-load",
   "stop-init",
@@ -395,7 +397,15 @@ it.each([
         expect(() => owner.inspectClosure(failed)).toThrow();
         return;
       }
-      if (!["active", "active-memory", "active-default"].includes(scenario)) {
+      if (
+        ![
+          "active",
+          "active-memory",
+          "active-default",
+          "authenticated-body-close",
+          "authenticated-response-close",
+        ].includes(scenario)
+      ) {
         await until(() =>
           scenario === "stop-init" ? initEntered : model.resourceLoads === 1,
         );
@@ -473,6 +483,89 @@ it.each([
         req.end("{}");
       });
       expect(unauthorized).toBe(401);
+      if (scenario.startsWith("authenticated-")) {
+        // Authentication is explicitly modeled; body/response lifetime uses stock Node HTTP.
+        const server: any = listen.mock.instances[0],
+          emit = server.emit;
+        let incoming: any,
+          incomingResponse: any,
+          bodyClosed = false;
+        jest
+          .spyOn(server, "emit")
+          .mockImplementation((event: any, ...args: any[]) => {
+            if (event === "request") {
+              incoming = args[0];
+              incomingResponse = args[1];
+            }
+            return Reflect.apply(emit, server, [event, ...args]);
+          });
+        const manifest = JSON.parse(Buffer.from(f.manifest!).toString("utf8"));
+        const actor = manifest.inventory.actors[0];
+        const {
+          InitiationPolicyBinding,
+        } = require("./initiation-policy-binding");
+        const binding = jest.spyOn(InitiationPolicyBinding.prototype, "bind");
+        const {
+          SessionService,
+        } = require("../../auth/session/session.service");
+        jest
+          .spyOn(SessionService.prototype, "authenticate")
+          .mockImplementation(async () => {
+            expect(incoming).toBeDefined();
+            if (!incoming.closed)
+              await new Promise<void>((resolve) =>
+                incoming.once("close", resolve),
+              );
+            expect(incoming.aborted).toBe(false);
+            bodyClosed = true;
+            if (scenario === "authenticated-response-close") {
+              incomingResponse.destroy();
+              if (!incomingResponse.closed)
+                await new Promise<void>((resolve) =>
+                  incomingResponse.once("close", resolve),
+                );
+            }
+            return {
+              user: { id: actor.id },
+              claims: { sid: actor.sessionIds[0] },
+            } as any;
+          });
+        const outcome = new Promise<number>((resolve, reject) => {
+          const req = request(
+            {
+              host: "127.0.0.1",
+              port,
+              path: "/api/v1/attachments",
+              method: "POST",
+              agent: false,
+              headers: {
+                Authorization: "Bearer model-only",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+              },
+            },
+            (res) => {
+              res.resume();
+              res.once("end", () => resolve(res.statusCode!));
+            },
+          );
+          req.setTimeout(5000, () => req.destroy(Error("MODEL_HTTP_TIMEOUT")));
+          req.once("error", reject);
+          req.end("{}");
+        });
+        if (scenario === "authenticated-response-close") {
+          await expect(outcome).rejects.toMatchObject({ code: "ECONNRESET" });
+        } else {
+          // The controlled policy deliberately fails closed as503 for unmatched input.
+          expect(await outcome).toBe(503);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(bodyClosed).toBe(true);
+        expect(binding).toHaveBeenCalledTimes(
+          scenario === "authenticated-response-close" ? 0 : 1,
+        );
+      }
+
       expect((await get(port, "/api/v1/%61ttachments")).status).toBe(503);
       expect(
         jest.mocked(console.info).mock.calls.map((c) => JSON.parse(c[0]).kind),
