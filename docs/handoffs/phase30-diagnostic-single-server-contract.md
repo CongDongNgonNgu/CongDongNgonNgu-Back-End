@@ -82,3 +82,11 @@ StartupBootBinding/StartupServerBinding provenance and fixed resource/drain API.
 This removes the circular ownership issue and the unservable-after-ACTIVE port
 conflict; it does not attest actual Render delivery, SQL history, private provider
 approval, processor packaging/headroom or complete runtime drain acceptance.
+
+## Private promotion boundary and close ordering
+
+The Server binding registry, fixed ExpressAdapter subclass and adapter construction stay module-private inside the original HTTP owner. A public getAdapter/getServerBinding/getServer API would expose raw Server through stock getHttpServer; a read-only assertion cannot replace private provenance. Do not add an unused exported adapter registry. Only the fixed internal promotion consumer may construct the adapter and actual leaf Nest module, after the lexical startup wrapper has validated the original Boot binding/ticket and preflight. No app, adapter, handler, server binding or publication capability is returned.
+
+Keep private transport-only closure separate from aggregate application stop. The adapter close implementation joins only original transport shutdown. Otherwise aggregate stop -> app.close -> adapter.close -> aggregate stop awaits itself forever. Outer shutdown seals dispatch/handler publication, joins original app.close, guard/controller/provider/manager/native tasks and transport closure; only the lexical original owner may then request final PG closure. Pending original SQL cleanup must not be preemptively sealed while admitted operations still need COMMIT/ROLLBACK/release.
+
+Future integrated proofs must demonstrate this close ordering with actual Nest app.close and stock adapter lifecycle, not a caller-provided promise. Keep original startup health sockets across publication and assert same actual Server, sole request listener and one listen. This is the next implementation contract, not evidence that promotion or aggregate drainage exists.
