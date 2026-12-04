@@ -1,3 +1,4 @@
+import {types} from 'node:util';
 import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
 import type {Socket} from 'node:net';
 import type {DiagnosticPgSql} from './diagnostic-pg-owner';
@@ -53,7 +54,15 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  });
  server.on('connection',socket=>{sockets.add(socket);socket.on('error',()=>socket.destroy());socket.once('close',()=>{sockets.delete(socket);complete();});if(sealed)socket.destroy();});
  server.on('clientError',(_error,socket)=>{socket.destroy();});
- server.on('error',()=>{unknown=true;listenSettled=true;settleReady(unavailable());stop();});
+ server.on('error',(error:Error)=>{
+  const own=(key:string)=>{const descriptor=Object.getOwnPropertyDescriptor(error,key);return descriptor&&'value'in descriptor?descriptor.value:undefined;};
+  const knownFailedBind=!listenSettled&&!closed&&!types.isProxy(error)&&types.isNativeError(error)&&
+   own('code')==='EADDRINUSE'&&own('syscall')==='listen'&&own('address')==='0.0.0.0'&&own('port')===Number(raw);
+  // Startup rejection and original transport closure are separate outcomes.
+  // Stock Node closes/nulls a failed bind handle before emitting this exact error.
+  if(!knownFailedBind)unknown=true;
+  listenSettled=true;settleReady(unavailable());stop();
+ });
  server.on('close',()=>{
   closed=true;
   // Fixed IPv4 + exclusive stock Node listen: close invalidates its listening generation.

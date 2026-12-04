@@ -89,3 +89,15 @@ late reopen after any issued receipt makes inspection UNKNOWN. Seven component
 cases GREEN5.028s; final combined52tests/foursuites PASS4.683s/detectOpenHandles,
 types/build PASS, actual clean compiled Node sixcases PASS369.344ms. Genuine
 capsule-wrapper and same-server ACTIVE promotion remain unconnected gates.
+
+Actual occupied-port regression: an existing real0.0.0.0 listener made startup
+ready reject EADDRINUSE while the previous unconditional UNKNOWN prevented final
+known transport closure (REDonefailed/sevenpassed6.135s). Installed Node24 closes
+and nulls the failed bind handle before emitting its error. Classify ONLY the
+pre-ACK original native EADDRINUSE/listen/0.0.0.0/exactPORT error via own-DATA
+fields; ready still rejects, and actual component close plus all empty original
+sets remains required for its component receipt. Cross-realm Node errors use
+types.isNativeError rather than instanceof. Unexpected live errors remain
+UNKNOWN even after actual close; no blanket error?known-closed rule exists.
+Nine component cases PASS4.564s with detectOpenHandles; type/build results recorded
+in handoff. No public startup/promotion acceptance or PG closure is claimed.

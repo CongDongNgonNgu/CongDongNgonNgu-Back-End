@@ -43,3 +43,19 @@ it('actually cancels fixed-IP listen before ACK and joins original close without
  try{await expect(owner.ready).rejects.toThrow();await Promise.race([original,new Promise<never>((_r,reject)=>{timer=setTimeout(()=>reject(Error('ORIGINAL_CLOSE_JOIN_TIMEOUT')),1500);})]);expect(owner.snapshot()).toMatchObject({state:'CLOSED',pendingListen:false,sockets:0,requests:0,responses:0});}
  finally{if(timer)clearTimeout(timer);void owner.stop();}
 });
+
+it('known occupied-port startup failure rejects ready but joins actual failed-bind server closure',async()=>{
+ const occupied=createServer();await new Promise<void>(resolve=>occupied.listen(0,'0.0.0.0',resolve));process.env.PORT=String((occupied.address() as AddressInfo).port);
+ const owner=load().createOriginalDiagnosticHttpRuntime(capsule());let timer:ReturnType<typeof setTimeout>|undefined;
+ try{await expect(owner.ready).rejects.toThrow();const receipt=await Promise.race([owner.observeOriginalClosure(),new Promise<never>((_r,reject)=>{timer=setTimeout(()=>reject(Error('KNOWN_FAILED_BIND_JOIN_TIMEOUT')),1500);})]);expect(owner.inspectClosure(receipt)).toBe('OWNED_WAITING_HTTP_CLOSED');expect(owner.snapshot()).toMatchObject({state:'CLOSED',pendingListen:false,sockets:0,requests:0,responses:0});}
+ finally{if(timer)clearTimeout(timer);void owner.stop();await new Promise<void>(resolve=>occupied.close(()=>resolve()));}
+});
+
+it('an unexpected live server error remains UNKNOWN even after its actual close',async()=>{
+ const http=require('node:http'),original=http.createServer;let server:ReturnType<typeof createServer>|undefined;
+ const capture=jest.spyOn(http,'createServer').mockImplementation((...args:any[])=>{server=original(...args);return server;});
+ try{process.env.PORT=String(await freePort());const owner=load().createOriginalDiagnosticHttpRuntime(capsule());await owner.ready;
+ const closed=new Promise<void>(resolve=>server!.once('close',()=>resolve()));server!.emit('error',Error('SYNTHETIC_UNEXPECTED_ERROR'));await closed;await tick();expect(owner.snapshot().state).toBe('UNKNOWN');
+ let joined=false;void owner.observeOriginalClosure().then(()=>{joined=true;});await tick();expect(joined).toBe(false);void owner.stop();
+ }finally{capture.mockRestore();}
+});
