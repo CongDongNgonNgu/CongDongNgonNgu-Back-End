@@ -1241,6 +1241,8 @@ export function createControlledMediaHttpSqlFixture(
         authenticate,
         send,
         objects,
+        // Test-only original owner closure; no production capability or arbitrary active handle.
+        retireUnfinalized: () => executor.retireUnfinalized(active),
         cleanupSource: async () => {
           // Exact proof-owned source/job only; synthetic SDK transport, no global worker.
           const lifecycle = new AttachmentLifecycleLedger();

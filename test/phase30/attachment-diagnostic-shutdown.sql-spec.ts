@@ -1,0 +1,116 @@
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { createControlledMediaHttpSqlFixture } from "./controlled-media-finalize-http.fixture";
+/** Actual owned PostgreSQL + native Nest/session/controller/source upload.
+ * Process/operator identity and SDK transport are explicit fixture models. No clean
+ * deployment, live private R2, native processing/headroom or history acceptance. */
+describe("original early shutdown run close and unfinalized source retirement", () => {
+  const { db, table, fixture, upload } =
+    createControlledMediaHttpSqlFixture("IMAGE");
+  it("durably closes the same original run before expiry and retires PENDING source using its planned job", async () => {
+    const f = await fixture(false, {
+      diagnosticAuthority: { mode: "ORIGINAL" },
+      statusAttempts: 1,
+    });
+    try {
+      await f.initiate().expect(201);
+      await upload(f);
+      const run = async () =>
+        (
+          await db.pool.query(
+            "SELECT r.state,r.boot_id,r.counters,r.recovery_debt,r.expires_at>clock_timestamp() AS before_expiry,c.state AS control_state,c.consumed_at FROM " +
+              table("runs") +
+              " r JOIN " +
+              table("activation_controls") +
+              " c USING(run_id) WHERE r.run_id=$1",
+            [f.runId],
+          )
+        ).rows[0];
+      const before = await run();
+      expect(before).toMatchObject({
+        state: "ACTIVE",
+        before_expiry: true,
+        control_state: "CONSUMED",
+        boot_id: f.boot!.identity()!.bootId,
+      });
+      const copy = Object.create(
+        Object.getPrototypeOf(f.boot),
+        Object.getOwnPropertyDescriptors(f.boot!),
+      );
+      await expect(
+        Promise.resolve().then(() => f.boot!.closeRunForShutdown.call(copy)),
+      ).rejects.toThrow();
+      await expect(f.boot!.closeRunForShutdown()).rejects.toThrow();
+      expect(await f.retireUnfinalized()).toEqual({ remaining: 1 });
+      expect((await f.state()).jobs).toEqual([]);
+      expect((await run()).state).toBe("ACTIVE");
+      f.boot!.stop();
+      const first = f.boot!.closeRunForShutdown();
+      expect(f.boot!.closeRunForShutdown()).toBe(first);
+      await first;
+      const after = await run();
+      expect(after).toEqual({ ...before, state: "CLOSED" });
+      expect(await f.retireUnfinalized()).toEqual({ remaining: 0 });
+      expect((await f.state()).jobs).toEqual([{ id: f.job }]);
+      const attachment = (
+        await db.pool.query(
+          "SELECT state,pending_slot_held,upload_slot_held,lease_owner FROM attachments WHERE id=$1",
+          [f.attachmentId],
+        )
+      ).rows[0];
+      expect(attachment).toEqual({
+        state: "DELETED",
+        pending_slot_held: false,
+        upload_slot_held: false,
+        lease_owner: null,
+      });
+      const entry = (
+        await db.pool.query(
+          "SELECT retirement_purpose,proof_kind,state FROM " +
+            table("internal_cleanup_entries") +
+            " WHERE run_id=$1 AND attachment_id=$2 AND kind='SOURCE'",
+          [f.runId, f.attachmentId],
+        )
+      ).rows[0];
+      expect(entry).toEqual({
+        retirement_purpose: "SOURCE_UNFINALIZED_RETIREMENT",
+        proof_kind: "SETTLED",
+        state: "BOUND",
+      });
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof PutObjectCommand),
+      ).toHaveLength(1);
+      expect(
+        f.send.mock.calls.filter(([c]) => c instanceof GetObjectCommand),
+      ).toHaveLength(0);
+      expect(f.issue).not.toHaveBeenCalled();
+      await f.cleanupSource();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT status FROM attachment_objects WHERE id=$1",
+            [f.source.objectId],
+          )
+        ).rows,
+      ).toEqual([{ status: "DELETED" }]);
+      const job = (
+        await db.pool.query(
+          "SELECT id,completed_at,lease_owner FROM attachment_cleanup_jobs WHERE id=$1",
+          [f.job],
+        )
+      ).rows[0];
+      expect(job.id).toBe(f.job);
+      expect(job.completed_at).toBeInstanceOf(Date);
+      expect(job.lease_owner).toBeNull();
+      expect(f.objects.size).toBe(0);
+      expect((await run()).counters).toEqual(before.counters);
+      expect(f.capabilities).toEqual({
+        enabled: false,
+        image: false,
+        video: false,
+        text: false,
+      });
+    } finally {
+      await f.close();
+    }
+  }, 180000);
+});
