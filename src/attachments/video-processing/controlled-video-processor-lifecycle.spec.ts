@@ -267,3 +267,12 @@ it("never accepts a forged original job closure as adapter retirement", async ()
   expect(f.processor.verifyObserved(h, f.owner, "RETIREMENT")).toBe(false);
   expect(() => f.prepare()).toThrow();
 });
+it('seals future VIDEO preparation permanently without clearing an original busy invocation',async()=>{
+ const f=fixture(),invocation=f.prepare();
+ expect((f.processor as any).sealResourcePhase()).toBe(false);
+ expect(()=>f.prepare()).toThrow();
+ f.processor.retireObserved(invocation);f.close();
+ await f.processor.observeOriginal(invocation);
+ expect((f.processor as any).sealResourcePhase()).toBe(true);
+ expect(()=>f.prepare()).toThrow();
+});

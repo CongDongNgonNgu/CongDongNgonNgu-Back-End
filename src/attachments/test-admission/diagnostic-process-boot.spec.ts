@@ -1251,3 +1251,21 @@ it("larger repeated upper bounds never extend an original shrunk Boot deadline",
   expect(prepare).not.toHaveBeenCalled();
   clock.mockRestore();
 });
+
+it('inspects only the exact original live claimed processor composition before resource IO',async()=>{
+ const cold=create();expect(()=>cold.inspectProcessorResources({})).toThrow();
+ const {b,composition}=await realComposition();
+ let ownCalls=0;Object.defineProperty(composition.ledger,'requireControlled',{get(){ownCalls++;throw Error('OWN_METHOD_GETTER');}});
+ expect(b.inspectProcessorResources(composition)).toMatchObject({sourceSha:b.identity().sourceSha,signal:composition.signal});
+ expect(ownCalls).toBe(0);expect(()=>b.inspectProcessorResources({...composition})).toThrow();
+ const foreign=create();expect(()=>foreign.inspectProcessorResources(composition)).toThrow();
+ b.stop();expect(()=>b.inspectProcessorResources(composition)).toThrow();
+});
+it('ignores a late prototype getter/replacement and still requires original ledger ownership',async()=>{
+ const b=create();await b.start();inspect.mockResolvedValue(ready(b));
+ const composition=b.claimComposition(await b.activate()); // SQL activation deliberately mocked: no genuine ledger brand.
+ const descriptor=Object.getOwnPropertyDescriptor(RunLedger.prototype,'requireControlled')!;let callbacks=0;
+ Object.defineProperty(RunLedger.prototype,'requireControlled',{configurable:true,get(){callbacks++;return ()=>composition.active;}});
+ try{expect(()=>b.inspectProcessorResources(composition)).toThrow('TEST_ADMISSION_LEDGER');expect(callbacks).toBe(0);}
+ finally{Object.defineProperty(RunLedger.prototype,'requireControlled',descriptor);}
+});

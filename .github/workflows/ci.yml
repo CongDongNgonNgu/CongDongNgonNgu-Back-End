@@ -233,6 +233,22 @@ jobs:
             sudo -n timeout --signal=TERM --kill-after=5s 90s unshare --pid --fork --mount-proc --kill-child=SIGKILL -- env -i "${native_env[@]}" "$(command -v node)" "$GITHUB_WORKSPACE/scripts/verify-native-video-sql-entry.cjs" "$entry" "$manifest_pin" "$mode"
           done
 
+      - name: Export diagnostic processor resource descriptor (consistency only)
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/export-phase30-diagnostic-resources.test.cjs
+          node scripts/export-phase30-diagnostic-resources.cjs "$GITHUB_SHA"
+
+      - name: Preserve diagnostic resource descriptor for independent operator review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: diagnostic-processor-resource-descriptor
+          if-no-files-found: error
+          retention-days: 30
+          path: dist/processors/phase30-diagnostic/resources.json
+
       - name: Build
         run: npm run build
 
