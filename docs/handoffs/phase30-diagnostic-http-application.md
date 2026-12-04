@@ -74,3 +74,18 @@ keep the whole branch unmerged until genuine wrapper+promotion is connected.
 
 Combined waiting-owner/fixed-hook/READ/METADATA controller regression:51tests
 in four suites PASS18.950s with detectOpenHandles.
+
+Root stop-matrix review found real Node cancellation could suppress listening
+forever after immediate create?stop. Actual fixed-port/stock-Node RED timed out
+joining closure (onefailed/sixpassed6.453s); no timer granted quiet. Installed
+Node24 net/dns source shows close invalidates listeningId, IP lookup schedules
+only a nextTick (before native getaddrinfo allocation), and emitListeningNT does
+not emit after its handle closes. Use fixed IPv4/exclusive listen to exclude the
+cluster handle-acquisition path. Original close after our original close request
+therefore also retires that cancelled fixed attempt, independently of absent
+listening callback. No internal Node fields are read/modified in production.
+A sealed late listening ACK resets closed state and requests original close again;
+late reopen after any issued receipt makes inspection UNKNOWN. Seven component
+cases GREEN5.028s; final combined52tests/foursuites PASS4.683s/detectOpenHandles,
+types/build PASS, actual clean compiled Node sixcases PASS369.344ms. Genuine
+capsule-wrapper and same-server ACTIVE promotion remain unconnected gates.

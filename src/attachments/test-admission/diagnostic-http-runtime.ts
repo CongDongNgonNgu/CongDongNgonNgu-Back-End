@@ -24,7 +24,7 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  if(typeof raw!=='string'||!/^[1-9][0-9]{0,4}$/.test(raw)||Number(raw)>65535)throw unavailable();
  used.add(capsule);
  const sockets=new Set<Socket>(),requests=new Set<IncomingMessage>(),responses=new Set<ServerResponse>();
- let sealed=false,unknown=false,closed=false,listenSettled=false,readySettled=false;
+ let sealed=false,unknown=false,closed=false,listenSettled=false,readySettled=false,closeRequested=false;
  let receipt:WaitingHttpClosure|undefined;
  let resolveClosure!:(value:WaitingHttpClosure)=>void;
  const closure=new Promise<WaitingHttpClosure>(resolve=>{resolveClosure=resolve;});
@@ -54,18 +54,27 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  server.on('connection',socket=>{sockets.add(socket);socket.on('error',()=>socket.destroy());socket.once('close',()=>{sockets.delete(socket);complete();});if(sealed)socket.destroy();});
  server.on('clientError',(_error,socket)=>{socket.destroy();});
  server.on('error',()=>{unknown=true;listenSettled=true;settleReady(unavailable());stop();});
- server.once('close',()=>{closed=true;settleReady(unavailable());complete();});
+ server.on('close',()=>{
+  closed=true;
+  // Fixed IPv4 + exclusive stock Node listen: close invalidates its listening generation.
+  // dns.lookup(IP) queues no native DNS work; its nextTick precedes this close event.
+  // A cancelled original attempt suppresses listening rather than calling its callback.
+  if(sealed&&closeRequested)listenSettled=true;
+  settleReady(unavailable());complete();
+ });
+ function requestTransportClose(){closeRequested=true;try{server.close(()=>undefined);}catch{unknown=true;}}
  function stop(){
   if(!sealed){sealed=true;try{capsule.reader.stop();}catch{unknown=true;}capsule.signal.removeEventListener('abort',stop);
    for(const res of responses)res.destroy();for(const req of requests)req.destroy();for(const socket of sockets)socket.destroy();
-   // A callback acknowledges a close request only. The original close event remains mandatory.
-   try{server.close(()=>undefined);}catch{unknown=true;}
   }
+  // Retry the original close request if a sealed listener ever reports a late ACK.
+  // The callback itself remains insufficient; actual close is always required.
+  if(!closed)requestTransportClose();
   complete();return closure;
  }
  capsule.signal.addEventListener('abort',stop,{once:true});
  // The original listen lifetime is registered by state before dispatch/reentrancy.
- try{server.listen(Number(raw),'0.0.0.0',()=>{listenSettled=true;try{assertOriginalStartupRuntimeCapsule(capsule);if(sealed||capsule.signal.aborted)throw unavailable();settleReady();}catch{settleReady(unavailable());stop();}complete();});}
+ try{server.listen({port:Number(raw),host:'0.0.0.0',exclusive:true},()=>{closed=false;if(receipt)unknown=true;listenSettled=true;try{assertOriginalStartupRuntimeCapsule(capsule);if(sealed||capsule.signal.aborted)throw unavailable();settleReady();}catch{settleReady(unavailable());stop();}complete();});}
  catch{unknown=true;listenSettled=true;settleReady(unavailable());stop();}
  if(capsule.signal.aborted)stop();
  return Object.freeze({ready,identity:()=>capsule.identity,snapshot:()=>Object.freeze({state:unknown?'UNKNOWN':receipt?'CLOSED':sealed?'STOPPING':'WAITING',pendingListen:!listenSettled,sockets:sockets.size,requests:requests.size,responses:responses.size}),stop,observeOriginalClosure:()=>closure,

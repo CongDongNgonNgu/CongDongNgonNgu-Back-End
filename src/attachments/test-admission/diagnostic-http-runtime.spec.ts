@@ -37,3 +37,9 @@ it('rechecks original capsule liveness at actual listen ACK before reporting rea
  process.env.PORT=String(await freePort());jest.mocked(assertOriginalStartupRuntimeCapsule).mockImplementationOnce(()=>{}).mockImplementation(()=>{throw Error('REVOKED');});
  const owner=load().createOriginalDiagnosticHttpRuntime(capsule());try{await expect(owner.ready).rejects.toThrow();}finally{await owner.stop();}expect(owner.snapshot().state).toBe('CLOSED');
 });
+
+it('actually cancels fixed-IP listen before ACK and joins original close without waiting for a suppressed listening event',async()=>{
+ process.env.PORT=String(await freePort());const owner=load().createOriginalDiagnosticHttpRuntime(capsule());const original=owner.stop();let timer:ReturnType<typeof setTimeout>|undefined;
+ try{await expect(owner.ready).rejects.toThrow();await Promise.race([original,new Promise<never>((_r,reject)=>{timer=setTimeout(()=>reject(Error('ORIGINAL_CLOSE_JOIN_TIMEOUT')),1500);})]);expect(owner.snapshot()).toMatchObject({state:'CLOSED',pendingListen:false,sockets:0,requests:0,responses:0});}
+ finally{if(timer)clearTimeout(timer);void owner.stop();}
+});
