@@ -1269,3 +1269,80 @@ it('ignores a late prototype getter/replacement and still requires original ledg
  try{expect(()=>b.inspectProcessorResources(composition)).toThrow('TEST_ADMISSION_LEDGER');expect(callbacks).toBe(0);}
  finally{Object.defineProperty(RunLedger.prototype,'requireControlled',descriptor);}
 });
+it.each(["ACK", "UNKNOWN"])(
+  "cleanup close after local stop returns its actual original %s task",
+  async (outcome) => {
+    const o = options(),
+      done = deferred(),
+      query = jest.fn(async (sql: string): Promise<any> => {
+        if (sql === "COMMIT") await done.promise;
+        return {
+          rowCount: 1,
+          rows: sql.includes("SELECT state FROM phase30_test_execution.runs")
+            ? [{ state: "ACTIVE" }]
+            : [{}],
+        };
+      });
+    o.pool.connect.mockResolvedValue({ query, release: jest.fn() });
+    activate.mockRestore();
+    const b = create(o);
+    await b.start();
+    inspect.mockResolvedValue(ready(b));
+    /* initial activation uses a separate acknowledged response */ done.resolve();
+    const ticket = await b.activate();
+    expect(ticket).toBeDefined();
+    b.stop();
+    const old = await b.observeStopped();
+    expect(old.state).toBe("STOPPED");
+    const held = deferred();
+    query.mockImplementation(async (sql: string): Promise<any> => {
+      if (sql === "COMMIT") await held.promise;
+      return {
+        rowCount: 1,
+        rows: sql.includes("SELECT state FROM phase30_test_execution.runs")
+          ? [{ state: "ACTIVE" }]
+          : [{}],
+      };
+    });
+    query.mockClear();
+    const task = b.closeRunForShutdown();
+    void task.catch(() => {});
+    await reached(() => query.mock.calls.some((c) => c[0] === "COMMIT"));
+    expect(b.state).toBe("STOPPING");
+    expect(b.closeRunForShutdown()).toBe(task);
+    let settled = false;
+    void task.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    if (outcome === "ACK") held.resolve();
+    else held.reject(Error("ACK_UNKNOWN"));
+    if (outcome === "ACK") {
+      await task;
+      expect(b.state).toBe("STOPPED");
+    } else {
+      await expect(task).rejects.toThrow();
+      expect(b.state).toBe("DEBT");
+    }
+    const count = query.mock.calls.length;
+    void b.closeRunForShutdown().catch(() => {});
+    expect(query.mock.calls).toHaveLength(count);
+  },
+);
+it("cleanup close rejects cold/unactivated/copied Boot without issuing SQL", async () => {
+  const b = create();
+  expect(typeof b.closeRunForShutdown).toBe("function");
+  await expect(b.closeRunForShutdown()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  const method = (DiagnosticProcessBoot.prototype as any).closeRunForShutdown;
+  expect(() => method.call({ ...b })).toThrow();
+});
+it("cleanup close denies an original ACTIVE Boot until its local forward admission is sealed", async () => {
+  const f = await realComposition();
+  f.query.mockClear();
+  await expect(f.b.closeRunForShutdown()).rejects.toThrow();
+  expect(f.query).not.toHaveBeenCalled();
+  expect(f.b.state).toBe("ACTIVE");
+});

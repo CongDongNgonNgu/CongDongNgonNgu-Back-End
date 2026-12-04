@@ -149,6 +149,84 @@ export class RunLedger {
  controlledTextFinalizations():ControlledTextFinalizations{return this.finalizationExecutor??=new ControlledTextFinalizations(this.pool,this.controlledSourceUploads(),handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});}
  private sourceExecutor?:ControlledSourceUploads;
  controlledSourceUploads():ControlledSourceUploads{return this.sourceExecutor??=new ControlledSourceUploads(this.pool,handle=>{const h=this.requireMatchedBoundOperation(handle);return {handle:h,active:this.matchedBindings.get(h)!.active};});}
+  private readonly controlledCloses = new WeakMap<
+    ControlledActiveRun,
+    { state: "PENDING" | "ACK" | "UNKNOWN"; original: Promise<void> }
+  >();
+  /** Cleanup-only original authority. No reopening/refunds, context issuance or global closure grant. */
+  closeControlled(active: ControlledActiveRun): Promise<void> {
+    if (!this.active.has(active) || !this.controlled.has(active))
+      return Promise.reject(Error("TEST_ADMISSION_LEDGER"));
+    const cached = this.controlledCloses.get(active);
+    if (cached) return cached.original;
+    let yes!: () => void, no!: (error: unknown) => void;
+    const original = new Promise<void>((resolve, reject) => {
+      yes = resolve;
+      no = reject;
+    });
+    void original.catch(() => {});
+    const entry: {
+      state: "PENDING" | "ACK" | "UNKNOWN";
+      original: Promise<void>;
+    } = { state: "PENDING", original };
+    this.controlledCloses.set(active, entry);
+    const v = [
+      active.runId,
+      active.activationId,
+      active.sourceSha,
+      active.manifestSha256,
+      active.service,
+      active.branch,
+      active.deploymentId,
+      active.bootId,
+      active.notBefore,
+      active.expiresAt,
+    ];
+    const runExact =
+      "run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND $6::text='dev' AND $7::text ~ '^dep-[a-z0-9-]{1,80}$' AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
+    const controlExact =
+      "run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND branch=$6 AND deployment_id=$7 AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
+    const work = this.transaction(async (c) => {
+      const row = await c.query(
+        "SELECT state FROM phase30_test_execution.runs WHERE " +
+          runExact +
+          " AND activation_control_required AND preparation_sealed AND state IN ('ACTIVE','CLOSED') FOR UPDATE",
+        v,
+      );
+      if (
+        row.rowCount !== 1 ||
+        !["ACTIVE", "CLOSED"].includes(row.rows[0]?.state)
+      )
+        return fail();
+      const control = await c.query(
+        "SELECT run_id FROM phase30_test_execution.activation_controls WHERE " +
+          controlExact +
+          " AND state='CONSUMED' AND consumed_at IS NOT NULL FOR UPDATE",
+        v,
+      );
+      if (control.rowCount !== 1) return fail();
+      if (row.rows[0].state === "ACTIVE") {
+        const closed = await c.query(
+          "UPDATE phase30_test_execution.runs SET state='CLOSED' WHERE " +
+            runExact +
+            " AND activation_control_required AND preparation_sealed AND state='ACTIVE' RETURNING run_id",
+          v,
+        );
+        if (closed.rowCount !== 1) return fail();
+      }
+    });
+    void work.then(
+      () => {
+        entry.state = "ACK";
+        yes();
+      },
+      (error) => {
+        entry.state = "UNKNOWN";
+        no(error);
+      },
+    );
+    return original;
+  }
  constructor(private readonly pool:SqlPool){}
  private async transaction<T>(work:(client:SqlClient)=>Promise<T>):Promise<T>{
   let client:SqlClient|undefined;

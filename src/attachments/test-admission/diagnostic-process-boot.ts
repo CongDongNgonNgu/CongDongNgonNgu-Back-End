@@ -52,6 +52,7 @@ const inspectProducer =
   ControlledTextFinalizations.prototype.inspectDiagnosticContext;
 const inspectInitiation =
   RunLedger.prototype.inspectDiagnosticInitiationContext;
+const closeControlledRun = RunLedger.prototype.closeControlled;
 export type DiagnosticBootState =
   | "COLD"
   | "WAITING_RECEIPT"
@@ -115,6 +116,7 @@ interface Facts {
   stoppedObserver?: Promise<Readonly<DiagnosticBootStopped>>;
   resolveStopped?: (value: Readonly<DiagnosticBootStopped>) => void;
   stoppedReceipt?: Readonly<DiagnosticBootStopped>;
+  cleanupClose?: Promise<void>;
   state: DiagnosticBootState;
   stopped: boolean;
   uncertain: boolean;
@@ -954,6 +956,43 @@ export class DiagnosticProcessBoot {
     });
     compositionAuthorities.set(composition, token);
     return token;
+  }
+  /** Explicit cleanup ACK only. Caller separately joins admitted users before invoking. */
+  closeRunForShutdown(): Promise<void> {
+    const f = facts(this);
+    if (f.cleanupClose) return f.cleanupClose;
+    if (!f.stopped || !f.composition || !f.ledger)
+      return Promise.reject(Error("TEST_DIAGNOSTIC_BOOT"));
+    let yes!: () => void, no!: (error: unknown) => void;
+    const original = new Promise<void>((resolve, reject) => {
+      yes = resolve;
+      no = reject;
+    });
+    void original.catch(() => {});
+    f.cleanupClose = original;
+    // Independent original terminal task: old observeStopped receipts do not cover this new phase.
+    f.pending++;
+    settleStopped(f);
+    let actual: Promise<void>;
+    try {
+      actual = closeControlledRun.call(f.ledger, f.composition.active);
+    } catch (error) {
+      actual = Promise.reject(error);
+    }
+    void actual.then(
+      () => {
+        f.pending--;
+        settleStopped(f);
+        yes();
+      },
+      (error) => {
+        f.pending--;
+        f.uncertain = true;
+        settleStopped(f);
+        no(error);
+      },
+    );
+    return original;
   }
   /** Resolves only on original stopped task settlement. Does not join composition users. */
   observeStopped(): Promise<Readonly<DiagnosticBootStopped>> {
