@@ -44,3 +44,33 @@ baseline reflection: actual Nest compiled Reflect metadata10/10 checked. Final
 58tests/six suites PASS10.073s with detectOpenHandles; typecheck/build PASS. The
 earlier metadata claim was limited by missing returntype checks and is corrected
 by this regression. No native body or decorator was changed.
+
+## Waiting-health owner checkpoint (not mergeable runtime acceptance)
+
+Merged reviewed reader4a03830 as43cdf9c for genuine capsule types. New fixed
+internal createOriginalDiagnosticHttpRuntime accepts only OriginalStartupRuntimeCapsule from the reader private mint; a lazily required exact readonly verifier
+is mandatory, with no fallback. The wrapper/checker is still a separate pending
+dependency. Component tests mock only that readonly provenance boundary and do
+not establish genuine public startup composition. No arbitrary caller server,
+handler, port, host, listen, publisher, factory or promise-list API was added.
+
+The first waiting component owns one actual Server/sole handler on actual PORT
+and fixed0.0.0.0, registers original socket/request/response refs before dispatch,
+serves only GET/HEAD /api/v1/health, and denies all other paths before parser/auth/
+Nest. Health sockets remain owned after response finish. Stop requests teardown,
+keeps actual close distinct from error/finish/close callback, and separately joins
+original listen acknowledgement. UNKNOWN never grants a receipt. The component
+receipt explicitly says OWNED_WAITING_HTTP_CLOSED; it does not finalize PG or
+attest provider/native/global quiet. Fixed capsule/identity reuse is denied.
+
+Meaningful RED: revocation during pending listen still resolved ready (onefailed,
+fivepassed5.168s). Recheck the original capsule at actual listen ACK before
+ready; stop on rejection and retain actual closure. Six component cases GREEN
+4.734s/detectOpenHandles; types/build PASS. Actual clean compiled Node sixcases
+PASS382.698ms (child313.774ms). No public main/deployment/listener settings or
+actual SQL/provider calls changed. The future same-server Nest promotion and
+original guard/controller/task registry are not implemented by this checkpoint;
+keep the whole branch unmerged until genuine wrapper+promotion is connected.
+
+Combined waiting-owner/fixed-hook/READ/METADATA controller regression:51tests
+in four suites PASS18.950s with detectOpenHandles.
