@@ -499,6 +499,10 @@ export class ControlledSourceUploads {
       source.state = "PENDING_CUSTODY";
     else return fail();
   }
+  /** Scoped data only, not quiescence. Caller must validate the original run separately. */
+  hasCapturedSources(active: ControlledActiveRun): boolean {
+    return (this.pendingSources.get(active)?.size ?? 0) > 0;
+  }
   /** Bounded original-run cleanup only. No SQL scan, new identities or forward authorization. */
   async retireUnfinalized(
     active: ControlledActiveRun,
@@ -666,7 +670,7 @@ export class ControlledSourceUploads {
     }
     return {
       remaining: [...sources.values()].filter(
-        (s) => s.retirementOperationKey && s.state !== "TERMINAL_OWNED",
+        (s) => s.retirementOperationKey && !["TERMINAL_OWNED", "FINALIZE_OWNED"].includes(s.state),
       ).length,
     };
   }

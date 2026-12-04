@@ -14,6 +14,8 @@ import {parseControlTuple,type ControlTuple} from './activation-control';
 import type {SqlPool, SqlClient} from "../../common/sql.port";
 import {RUN_LIMITS,SLOT_ROLES} from './run-ledger-schema';
 export {RUN_LIMITS} from './run-ledger-schema';
+const originalHasCapturedSources=ControlledSourceUploads.prototype.hasCapturedSources;
+const originalRetireUnfinalized=ControlledSourceUploads.prototype.retireUnfinalized;
 type Role=typeof SLOT_ROLES[number];
 type Counter=keyof typeof RUN_LIMITS;
 export interface RunSlot {key:string;operationKey:string;role:Role;id:string;attachmentId?:string;}
@@ -226,6 +228,17 @@ export class RunLedger {
       },
     );
     return original;
+  }
+  /** Unfinalized-custody count only. Aggregate shutdown separately joins all original producers. */
+  retireUnfinalizedSources(
+    active: ControlledActiveRun,
+  ): Promise<{ remaining: number }> {
+    if (!this.active.has(active) || !this.controlled.has(active))
+      return Promise.reject(Error("TEST_ADMISSION_LEDGER"));
+    const source = this.sourceExecutor;
+    if (!source || !originalHasCapturedSources.call(source, active))
+      return Promise.resolve({ remaining: 0 });
+    return originalRetireUnfinalized.call(source, active);
   }
  constructor(private readonly pool:SqlPool){}
  private async transaction<T>(work:(client:SqlClient)=>Promise<T>):Promise<T>{

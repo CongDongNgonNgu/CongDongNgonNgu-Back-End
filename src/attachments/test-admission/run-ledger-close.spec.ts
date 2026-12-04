@@ -147,3 +147,11 @@ it("late replaced local ownership method cannot approve a copied close handle", 
   expect(hook).not.toHaveBeenCalled();
   expect(f.connect).not.toHaveBeenCalled();
 });
+it("scoped source retirement returns zero only for its genuine original run with no captured sources", async () => {
+  const f = await fixture(),
+    retire = (f.ledger as any).retireUnfinalizedSources;
+  expect(typeof retire).toBe("function");
+  expect(await retire.call(f.ledger, f.active)).toEqual({ remaining: 0 });
+  await expect(retire.call(f.ledger, { ...f.active })).rejects.toThrow();
+  expect(f.connect).not.toHaveBeenCalled();
+});
