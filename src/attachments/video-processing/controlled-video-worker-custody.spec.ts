@@ -453,3 +453,15 @@ it.each(["validation", "cleanup", "broker-cleanup"] as const)(
     expect((await completedMockWorker(stage)).ok).toBe(false);
   },
 );
+
+it.each([true,false])('limits worker failure diagnostics to exact TEST metadata (enabled=%s)',async enabled=>{
+ const previous={NODE_ENV:process.env.NODE_ENV,RENDER_SERVICE_ID:process.env.RENDER_SERVICE_ID,RENDER_GIT_BRANCH:process.env.RENDER_GIT_BRANCH};
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{});
+ const io=jest.spyOn(require('node:fs/promises'),'open').mockRejectedValue(Error('private-credential-and-file-content'));
+ try{
+  process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=enabled?'srv-dahnerh594qs73fp3420':'other';process.env.RENDER_GIT_BRANCH='dev';
+  const manager=create(config()),h=manager.prepare(bytes(),opts());await expect(manager.run(h)).rejects.toThrow('CONTROLLED_WORKER_UNAVAILABLE');await manager.observeOriginal(h);
+  if(enabled){expect(output).toHaveBeenCalledTimes(1);const record=JSON.parse(output.mock.calls[0][0]);expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_WORKER_FAILURE',stage:process.platform==='linux'?'NODE_FILE':'PLATFORM',spawnAttempted:false,uncertain:false,elapsedMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('private');}else expect(output).not.toHaveBeenCalled();
+  expect(manager.hasUnsettled(h)).toBe(false);
+ }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;io.mockRestore();output.mockRestore();}
+});
