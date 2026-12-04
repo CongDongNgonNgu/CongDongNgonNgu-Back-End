@@ -193,4 +193,64 @@ describe("original early shutdown run close and unfinalized source retirement", 
       await f.close();
     }
   }, 180000);
+
+  it("closing one original run cannot close or retire another active original run", async () => {
+    const a = await fixture(false, {
+      diagnosticAuthority: { mode: "ORIGINAL" },
+      statusAttempts: 1,
+    });
+    let b: Awaited<ReturnType<typeof fixture>> | undefined;
+    try {
+      await a.initiate().expect(201);
+      await upload(a);
+      b = await fixture(false, {
+        diagnosticAuthority: { mode: "ORIGINAL" },
+        statusAttempts: 1,
+      });
+      const readRun = async (id: string) =>
+        (
+          await db.pool.query(
+            "SELECT r.state,r.boot_id,r.counters,r.recovery_debt,c.state AS control_state,c.consumed_at FROM " +
+              table("runs") +
+              " r JOIN " +
+              table("activation_controls") +
+              " c USING(run_id) WHERE r.run_id=$1",
+            [id],
+          )
+        ).rows[0];
+      const originalB = await readRun(b.runId);
+      expect(originalB.state).toBe("ACTIVE");
+      expect(a.runId).not.toBe(b.runId);
+      a.boot!.stop();
+      await a.boot!.closeRunForShutdown();
+      expect(await a.retireUnfinalized()).toEqual({ remaining: 0 });
+      expect((await readRun(a.runId)).state).toBe("CLOSED");
+      expect(await readRun(b.runId)).toEqual(originalB);
+      expect(
+        (
+          await db.pool.query("SELECT id FROM attachments WHERE id=$1", [
+            b.attachmentId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      expect(b.send).not.toHaveBeenCalled();
+      await a.cleanupSource();
+      expect((await a.state()).jobs).toEqual([{ id: a.job }]);
+      expect(await readRun(b.runId)).toEqual(originalB);
+      b.boot!.stop();
+      await b.boot!.closeRunForShutdown();
+      expect(await b.retireUnfinalized()).toEqual({ remaining: 0 });
+      expect((await b.state()).jobs).toEqual([]);
+      expect((await readRun(a.runId)).state).toBe("CLOSED");
+      expect(a.issue).not.toHaveBeenCalled();
+      expect(b.issue).not.toHaveBeenCalled();
+    } finally {
+      // Synthetic process descriptors are nested snapshots: restore the newer one first.
+      try {
+        if (b) await b.close();
+      } finally {
+        await a.close();
+      }
+    }
+  }, 180000);
 });
