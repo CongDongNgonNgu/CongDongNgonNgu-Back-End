@@ -1130,6 +1130,128 @@ it.each(['actorId','sessionId','fingerprint'])('same-policy initiation with wron
   expect(()=>authorityAPI.beginDiagnosticInitiation(authority,f.composition.ledger,ctx)).toThrow();
  }finally{await processor.shutdown();}
 });
+
+it.each(["prepare", "activate"])(
+  "original stop observer waits for actual %s settlement, not foreground abort",
+  async (phase) => {
+    const b = create(),
+      d = deferred();
+    if (phase === "activate") {
+      await b.start();
+      inspect.mockResolvedValue(ready(b));
+      activate.mockReturnValue(d.promise);
+    } else prepare.mockReturnValue(d.promise);
+    const pending = phase === "prepare" ? b.start() : b.activate();
+    void pending.catch(() => {});
+    await reached(() =>
+      phase === "prepare"
+        ? prepare.mock.calls.length === 1
+        : activate.mock.calls.length === 1,
+    );
+    const original = b.observeStopped();
+    let settled = false;
+    void original.then(() => (settled = true));
+    b.stop();
+    await expect(pending).rejects.toThrow();
+    expect(settled).toBe(false);
+    d.resolve(
+      phase === "activate"
+        ? { ...b.identity(), mode: "CONTROLLED" }
+        : undefined,
+    );
+    expect(await original).toEqual({
+      state: "STOPPED",
+      compositionExported: false,
+      uncertain: false,
+    });
+    expect(Object.isFrozen(await original)).toBe(true);
+    expect(b.observeStopped()).toBe(original);
+  },
+);
+it("original stop observer reports debt without claiming exported users closed", async () => {
+  const b = create();
+  await b.start();
+  inspect.mockResolvedValue(ready(b));
+  const cap = await b.activate();
+  b.claimComposition(cap);
+  const original = b.observeStopped();
+  b.stop();
+  expect(await original).toEqual({
+    state: "DEBT",
+    compositionExported: true,
+    uncertain: false,
+  });
+});
+it("original stop observer preserves lost activation ACK uncertainty", async () => {
+  const b = create();
+  await b.start();
+  inspect.mockResolvedValue(ready(b));
+  activate.mockRejectedValue(Error("ACK_UNKNOWN"));
+  await expect(b.activate()).rejects.toThrow();
+  expect(await b.observeStopped()).toEqual({
+    state: "DEBT",
+    compositionExported: false,
+    uncertain: true,
+  });
+});
+it.each([
+  "copy",
+  "cold",
+  "nonfinite",
+  "string",
+  "negative",
+  "expired",
+  "stopped",
+])("shrink-only original deadline rejects %s", (kind) => {
+  const restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline,
+    b = kind === "cold" ? new API(undefined) : create();
+  if (kind === "stopped") b.stop();
+  const value =
+    kind === "nonfinite"
+      ? Infinity
+      : kind === "string"
+        ? "150"
+        : kind === "negative"
+          ? -1
+          : kind === "expired"
+            ? performance.now() - 1
+            : performance.now() + 1000;
+  expect(() => restrict(kind === "copy" ? { ...b } : b, value)).toThrow();
+});
+
+it("shrink-only deadline binds original forward checks even before its timer runs", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    b = create(),
+    restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline;
+  expect(() => restrict(b, 150)).not.toThrow();
+  mono = 151;
+  expect(b.state).toBe("STOPPED");
+  await expect(b.start()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  clock.mockRestore();
+});
+
+it("larger repeated upper bounds never extend an original shrunk Boot deadline", async () => {
+  let mono = 100;
+  const clock = jest.spyOn(performance, "now").mockImplementation(() => mono),
+    b = create(),
+    restrict = (require("./diagnostic-process-boot") as any)
+      .restrictDiagnosticBootDeadline;
+  restrict(b, 150);
+  mono = 120;
+  now -= 1;
+  expect(() => restrict(b, 500)).not.toThrow();
+  expect(() => restrict(b, 600)).not.toThrow();
+  mono = 151;
+  expect(b.state).toBe("STOPPED");
+  await expect(b.start()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  clock.mockRestore();
+});
+
 it('inspects only the exact original live claimed processor composition before resource IO',async()=>{
  const cold=create();expect(()=>cold.inspectProcessorResources({})).toThrow();
  const {b,composition}=await realComposition();
@@ -1146,4 +1268,83 @@ it('ignores a late prototype getter/replacement and still requires original ledg
  Object.defineProperty(RunLedger.prototype,'requireControlled',{configurable:true,get(){callbacks++;return ()=>composition.active;}});
  try{expect(()=>b.inspectProcessorResources(composition)).toThrow('TEST_ADMISSION_LEDGER');expect(callbacks).toBe(0);}
  finally{Object.defineProperty(RunLedger.prototype,'requireControlled',descriptor);}
+});
+it.each(["ACK", "UNKNOWN"])(
+  "cleanup close after local stop returns its actual original %s task",
+  async (outcome) => {
+    const o = options(),
+      done = deferred(),
+      query = jest.fn(async (sql: string): Promise<any> => {
+        if (sql === "COMMIT") await done.promise;
+        return {
+          rowCount: 1,
+          rows: sql.includes("SELECT state FROM phase30_test_execution.runs")
+            ? [{ state: "ACTIVE" }]
+            : [{}],
+        };
+      });
+    o.pool.connect.mockResolvedValue({ query, release: jest.fn() });
+    activate.mockRestore();
+    const b = create(o);
+    await b.start();
+    inspect.mockResolvedValue(ready(b));
+    /* initial activation uses a separate acknowledged response */ done.resolve();
+    const ticket = await b.activate();
+    expect(ticket).toBeDefined();
+    b.stop();
+    const old = await b.observeStopped();
+    expect(old.state).toBe("STOPPED");
+    const held = deferred();
+    query.mockImplementation(async (sql: string): Promise<any> => {
+      if (sql === "COMMIT") await held.promise;
+      return {
+        rowCount: 1,
+        rows: sql.includes("SELECT state FROM phase30_test_execution.runs")
+          ? [{ state: "ACTIVE" }]
+          : [{}],
+      };
+    });
+    query.mockClear();
+    const task = b.closeRunForShutdown();
+    void task.catch(() => {});
+    await reached(() => query.mock.calls.some((c) => c[0] === "COMMIT"));
+    expect(b.state).toBe("STOPPING");
+    expect(b.closeRunForShutdown()).toBe(task);
+    expect(typeof (b as any).observeRunShutdownClose).toBe("function");
+    expect((b as any).observeRunShutdownClose()).toBe(task);
+    let settled = false;
+    void task.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    if (outcome === "ACK") held.resolve();
+    else held.reject(Error("ACK_UNKNOWN"));
+    if (outcome === "ACK") {
+      await task;
+      expect(b.state).toBe("STOPPED");
+    } else {
+      await expect(task).rejects.toThrow();
+      expect(b.state).toBe("DEBT");
+    }
+    const count = query.mock.calls.length;
+    void b.closeRunForShutdown().catch(() => {});
+    expect(query.mock.calls).toHaveLength(count);
+  },
+);
+it("cleanup close rejects cold/unactivated/copied Boot without issuing SQL", async () => {
+  const b = create();
+  expect(typeof b.closeRunForShutdown).toBe("function");
+  await expect(b.closeRunForShutdown()).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  const method = (DiagnosticProcessBoot.prototype as any).closeRunForShutdown;
+  expect(() => method.call({ ...b })).toThrow();
+});
+it("cleanup close denies an original ACTIVE Boot until its local forward admission is sealed", async () => {
+  const f = await realComposition();
+  f.query.mockClear();
+  await expect(f.b.closeRunForShutdown()).rejects.toThrow();
+  expect(f.query).not.toHaveBeenCalled();
+  expect(f.b.state).toBe("ACTIVE");
 });

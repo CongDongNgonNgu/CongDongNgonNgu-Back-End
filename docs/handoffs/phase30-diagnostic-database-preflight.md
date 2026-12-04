@@ -1,0 +1,11 @@
+# Fixed diagnostic database preflight
+
+Internal preparation recipe; returns only its original Promise<void>, never admission, activation, cleanup or deployment authority. The lexical startup owner must enroll that original promise before dispatch, await it before Boot.start, and recheck its original signal, monotonic deadline and live process facts afterward. It must retain any failure as debt; a rejected file close is not quiet even when the original PG owner later closes.
+
+Reads the fixed module-relative database/migrations directory and exact 39 source filenames through 0039. Each original file handle has bounded reads, EOF/size and before/after identity checks, original close ownership and migrate.cjs UTF8 CRLF then lone-CR normalization. Failed close handles remain retained. The compiled module path was exercised against real files, maximum source file 25,449 bytes within the unchanged 64KiB bound.
+
+The existing original SqlPool is the only SQL input; no new pool, credential loading, caller SQL/path, migration execution, advisory lock or DDL. One original read-only transaction checks neondb/public/PostgreSQL18, transaction_read_only=on and exactly 39 unique filename/checksum records in public.schema_migrations. Original BEGIN, COMMIT, ROLLBACK and release remain joined across stop. This helper does not verify canonical diagnostic tables or operator deployment truth.
+
+Verification: initial 12 focused tests passed 2.849s; three additional regression/boundary cases passed immediately (not a fabricated RED), final15 passed4.548s with detectOpenHandles. Cases include held BEGIN and COMMIT ACK across stop, delayed original file close, combined stat/close failure, read-write rejection, identity mismatch, missing/extra/duplicate/drift and exact newline normalization. Typecheck and Nest build passed.
+
+Actual compiled helper ran on the existing approved remote TEST target at 2026-12-04T02:05:16.703Z: PASS, neondb/public/PostgreSQL18, all39 normalized checksums MATCH, 1717ms. Fixed approved connection guard applied before pool creation; credentials remained in memory and were not logged. Read-only transaction only; pool.end awaited. No DDL/product/history writes. This narrow observation does not prove full diagnostic startup, deployed runtime, private R2, resource/headroom, seven-day history or physical cleanup acceptance.

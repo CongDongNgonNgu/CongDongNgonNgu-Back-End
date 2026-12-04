@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import {
   json,
   urlencoded,
@@ -63,8 +64,28 @@ function reject(
  * accounting first, this parser second. Never install alongside an earlier body
  * parser. Finite declared application input is bounded; this is not a wire-byte,
  * authentication, provider-write or runtime-activation grant. */
+type Accounting = Pick<
+  RequestAccounting,
+  "peekCandidate" | "peekBodyRemaining"
+>;
+interface ParserObservation {
+  invoke(
+    parser: RequestHandler,
+    req: Request,
+    res: Response,
+    next: (error?: unknown) => void,
+  ): void;
+  timer(req: Request, pending: boolean): void;
+  timeout(req: Request, callback: () => void): void;
+}
 export function createDiagnosticBodyParser(
-  accounting: Pick<RequestAccounting, "peekCandidate" | "peekBodyRemaining">,
+  accounting: Accounting,
+): RequestHandler {
+  return createParser(accounting);
+}
+function createParser(
+  accounting: Accounting,
+  observation?: ParserObservation,
 ): RequestHandler {
   const normalJson = json(),
     normalForm = urlencoded({ extended: true });
@@ -73,12 +94,21 @@ export function createDiagnosticBodyParser(
     inflate: false,
     type: () => true,
   });
+  const invoke = (
+    parser: RequestHandler,
+    req: Request,
+    res: Response,
+    next: (error?: unknown) => void,
+  ) => {
+    if (observation) observation.invoke(parser, req, res, next);
+    else parser(req, res, next);
+  };
   return (req, res, next) => {
     const path = (req.originalUrl || req.url).split("?", 1)[0];
     if (!namespace(path)) {
-      normalJson(req, res, (error) => {
+      invoke(normalJson, req, res, (error) => {
         if (error) next(error);
-        else normalForm(req, res, next);
+        else invoke(normalForm, req, res, next);
       });
       return;
     }
@@ -201,6 +231,7 @@ export function createDiagnosticBodyParser(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      observation?.timer(req, false);
       for (const event of ["end", "error", "aborted", "close"])
         req.removeListener(event, cleanup);
       for (const event of ["finish", "close"])
@@ -211,8 +242,9 @@ export function createDiagnosticBodyParser(
       cleanup();
       reject(req, res, 408, true);
     };
+    observation?.timer(req, true);
     const timer = setTimeout(
-      timeout,
+      observation ? () => observation.timeout(req, timeout) : timeout,
       Math.max(0, deadline - performance.now()),
     );
     for (const event of isRaw
@@ -224,7 +256,7 @@ export function createDiagnosticBodyParser(
       next();
       return;
     }
-    diagnosticJson(req, res, (error) => {
+    invoke(diagnosticJson, req, res, (error) => {
       if (settled) return;
       if (performance.now() >= deadline) {
         timeout();
@@ -239,4 +271,172 @@ export function createDiagnosticBodyParser(
       next();
     });
   };
+}
+
+declare const parserClosureBrand: unique symbol;
+export interface DiagnosticParserClosure {
+  readonly [parserClosureBrand]: true;
+}
+interface ParserPhase {
+  req: Request;
+  callbacks: number;
+  timer: boolean;
+  returned: boolean;
+  closed: boolean;
+}
+const originalClosed = Object.getOwnPropertyDescriptor(
+  Readable.prototype,
+  "closed",
+)!.get!;
+/** Fixed original parser owner. No caller task/completion writer or resource-global grant. */
+export interface OwnedDiagnosticBodyParser {
+  readonly middleware: RequestHandler;
+  sealAndAbort(): void;
+  observeOriginalSettlement(): Promise<DiagnosticParserClosure>;
+  snapshot(): Readonly<{
+    state: "UNKNOWN" | "CLOSED" | "SEALED" | "OPEN";
+    pendingOriginalTasks: number;
+  }>;
+  inspectReceipt(
+    value: DiagnosticParserClosure,
+  ): "OWNED_DIAGNOSTIC_PARSER_CLOSED";
+}
+export function createOwnedDiagnosticBodyParser(
+  accounting: Accounting,
+): OwnedDiagnosticBodyParser {
+  const phases = new Set<ParserPhase>(),
+    byRequest = new WeakMap<Request, ParserPhase>();
+  let sealed = false,
+    unknown = false,
+    checkScheduled = false,
+    receipt: DiagnosticParserClosure | undefined;
+  let resolveOriginal!: (value: DiagnosticParserClosure) => void;
+  const original = new Promise<DiagnosticParserClosure>((resolve) => {
+    resolveOriginal = resolve;
+  });
+  function complete(phase?: ParserPhase) {
+    if (
+      phase &&
+      phase.returned &&
+      phase.closed &&
+      !phase.callbacks &&
+      !phase.timer
+    )
+      phases.delete(phase);
+    if (!checkScheduled) {
+      checkScheduled = true;
+      queueMicrotask(() => {
+        checkScheduled = false;
+        if (sealed && !unknown && !phases.size && !receipt) {
+          receipt = Object.freeze({}) as DiagnosticParserClosure;
+          resolveOriginal(receipt);
+        }
+      });
+    }
+  }
+  function callback(phase: ParserPhase, work: () => void) {
+    phase.callbacks++;
+    try {
+      work();
+    } finally {
+      phase.callbacks--;
+      complete(phase);
+    }
+  }
+  const observation: ParserObservation = {
+    invoke(parser, req, res, next) {
+      const phase = byRequest.get(req)!;
+      phase.callbacks++;
+      let settled = false;
+      try {
+        parser(req, res, (error) => {
+          if (settled) {
+            unknown = true;
+            return;
+          }
+          settled = true;
+          try {
+            if (sealed) req.destroy();
+            else next(error);
+          } finally {
+            phase.callbacks--;
+            complete(phase);
+          }
+        });
+      } catch (error) {
+        unknown = true;
+        throw error;
+      }
+    },
+    timer(req, pending) {
+      const phase = byRequest.get(req)!;
+      phase.timer = pending;
+      complete(phase);
+    },
+    timeout(req, work) {
+      callback(byRequest.get(req)!, work);
+    },
+  };
+  const parser = createParser(accounting, observation);
+  const middleware: RequestHandler = (req, res, next) => {
+    if (sealed) {
+      req.destroy();
+      return;
+    }
+    if (byRequest.has(req)) {
+      unknown = true;
+      req.destroy();
+      return;
+    }
+    const phase: ParserPhase = {
+      req,
+      callbacks: 0,
+      timer: false,
+      returned: false,
+      closed: originalClosed.call(req),
+    };
+    byRequest.set(req, phase);
+    phases.add(phase);
+    req.once("close", () => {
+      phase.closed = true;
+      complete(phase);
+    });
+    try {
+      parser(req, res, (error) => {
+        if (sealed) req.destroy();
+        else next(error);
+      });
+    } catch {
+      unknown = true;
+      req.destroy();
+    } finally {
+      phase.returned = true;
+      complete(phase);
+    }
+  };
+  return Object.freeze({
+    middleware,
+    sealAndAbort() {
+      sealed = true;
+      for (const phase of phases) phase.req.destroy();
+      complete();
+    },
+    observeOriginalSettlement: () => original,
+    snapshot: () =>
+      Object.freeze({
+        state: unknown
+          ? "UNKNOWN"
+          : receipt
+            ? "CLOSED"
+            : sealed
+              ? "SEALED"
+              : "OPEN",
+        pendingOriginalTasks: phases.size,
+      }),
+    inspectReceipt(value: DiagnosticParserClosure) {
+      if (!sealed || unknown || !receipt || value !== receipt)
+        throw Error("DIAGNOSTIC_PARSER_UNCLOSED");
+      return "OWNED_DIAGNOSTIC_PARSER_CLOSED" as const;
+    },
+  });
 }

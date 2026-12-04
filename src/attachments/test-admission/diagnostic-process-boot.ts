@@ -1,3 +1,4 @@
+import { currentDiagnosticColdInputs as current } from "./diagnostic-process-inputs";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import {
   ImageProcessor,
@@ -51,6 +52,7 @@ const inspectProducer =
   ControlledTextFinalizations.prototype.inspectDiagnosticContext;
 const inspectInitiation =
   RunLedger.prototype.inspectDiagnosticInitiationContext;
+const closeControlledRun = RunLedger.prototype.closeControlled;
 export type DiagnosticBootState =
   | "COLD"
   | "WAITING_RECEIPT"
@@ -104,7 +106,17 @@ interface AuthorityFacts {
   readonly managers: Readonly<DiagnosticServiceManagers>;
   readonly admitted: WeakSet<object>;
 }
+/** Original boot task bookkeeping only, never a resource/global closure grant. */
+export interface DiagnosticBootStopped {
+  readonly state: "STOPPED" | "DEBT";
+  readonly compositionExported: boolean;
+  readonly uncertain: boolean;
+}
 interface Facts {
+  stoppedObserver?: Promise<Readonly<DiagnosticBootStopped>>;
+  resolveStopped?: (value: Readonly<DiagnosticBootStopped>) => void;
+  stoppedReceipt?: Readonly<DiagnosticBootStopped>;
+  cleanupClose?: Promise<void>;
   state: DiagnosticBootState;
   stopped: boolean;
   uncertain: boolean;
@@ -423,20 +435,6 @@ export function diagnosticServiceManagers(
   return requireAuthority(authority).managers;
 }
 
-const envKeys = [
-  "NODE_ENV",
-  "RENDER_SERVICE_ID",
-  "RENDER_GIT_BRANCH",
-  "RENDER_GIT_COMMIT",
-  "NODE_OPTIONS",
-  "NODE_PATH",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "ATTACHMENTS_ENABLED",
-  "ATTACHMENTS_IMAGE_ENABLED",
-  "ATTACHMENTS_VIDEO_ENABLED",
-  "ATTACHMENTS_TEXT_ENABLED",
-] as const;
 const fail = (): never => {
   throw Error("TEST_DIAGNOSTIC_BOOT");
 };
@@ -464,18 +462,6 @@ function closed(v: unknown, keys: readonly string[]): Record<string, unknown> {
   }
   return out;
 }
-function current(input: ColdActivationInputs): ColdActivationInputs {
-  const env: Record<string, string | undefined> = {};
-  for (const k of envKeys) env[k] = process.env[k];
-  return {
-    ...input,
-    env,
-    platform: process.platform,
-    arch: process.arch,
-    execArgv: [...process.execArgv],
-    nowMs: Date.now(),
-  };
-}
 function facts(owner: object): Facts {
   const f = originals.get(owner);
   if (!f) return fail();
@@ -488,6 +474,14 @@ function settleStopped(f: Facts) {
     : f.uncertain || f.exported
       ? "DEBT"
       : "STOPPED";
+  if (!f.pending && !f.stoppedReceipt) {
+    f.stoppedReceipt = Object.freeze({
+      state: f.state as "STOPPED" | "DEBT",
+      compositionExported: f.exported,
+      uncertain: f.uncertain,
+    });
+    f.resolveStopped?.(f.stoppedReceipt);
+  }
 }
 function stop(f: Facts) {
   f.stopped = true;
@@ -592,6 +586,29 @@ function boundDeclarations(f: Facts, s: ControlSnapshot): PinnedDeclarations {
   });
   if (!declarations) return fail();
   return declarations;
+}
+/** Shrink-only internal composition boundary; never a new grant or clock override. */
+export function restrictDiagnosticBootDeadline(
+  owner: DiagnosticProcessBoot,
+  deadline: number,
+): void {
+  const f = facts(owner);
+  live(f);
+  if (
+    !f.tuple ||
+    f.deadline === undefined ||
+    typeof deadline !== "number" ||
+    !Number.isFinite(deadline) ||
+    deadline <= performance.now()
+  )
+    return fail();
+  f.deadline = Math.min(f.deadline, deadline);
+  clearTimeout(f.timer);
+  f.timer = setTimeout(
+    () => stop(f),
+    Math.max(0, f.deadline! - performance.now()),
+  );
+  f.timer.unref();
 }
 /** Explicit TEST-only startup composition; never constructs ordinary Runtime, schema or providers.
  * Trusted pool must already be independently approved for the exact TEST target. Stored receipt
@@ -939,6 +956,59 @@ export class DiagnosticProcessBoot {
     });
     compositionAuthorities.set(composition, token);
     return token;
+  }
+  /** Explicit cleanup ACK only. Caller separately joins admitted users before invoking. */
+  closeRunForShutdown(): Promise<void> {
+    const f = facts(this);
+    if (f.cleanupClose) return f.cleanupClose;
+    if (!f.stopped || !f.composition || !f.ledger)
+      return Promise.reject(Error("TEST_DIAGNOSTIC_BOOT"));
+    let yes!: () => void, no!: (error: unknown) => void;
+    const original = new Promise<void>((resolve, reject) => {
+      yes = resolve;
+      no = reject;
+    });
+    void original.catch(() => {});
+    f.cleanupClose = original;
+    // Independent original terminal task: old observeStopped receipts do not cover this new phase.
+    f.pending++;
+    settleStopped(f);
+    let actual: Promise<void>;
+    try {
+      actual = closeControlledRun.call(f.ledger, f.composition.active);
+    } catch (error) {
+      actual = Promise.reject(error);
+    }
+    void actual.then(
+      () => {
+        f.pending--;
+        settleStopped(f);
+        yes();
+      },
+      (error) => {
+        f.pending--;
+        f.uncertain = true;
+        settleStopped(f);
+        no(error);
+      },
+    );
+    return original;
+  }
+  /** Read-only exact original cleanup lifetime, independent of an earlier stopped receipt. */
+  observeRunShutdownClose(): Promise<void> | undefined {
+    return facts(this).cleanupClose;
+  }
+  /** Resolves only on original stopped task settlement. Does not join composition users. */
+  observeStopped(): Promise<Readonly<DiagnosticBootStopped>> {
+    const f = facts(this);
+    if (!f.stoppedObserver) {
+      f.stoppedObserver = new Promise((resolve) => {
+        f.resolveStopped = resolve;
+      });
+      settleStopped(f);
+      if (f.stoppedReceipt) f.resolveStopped!(f.stoppedReceipt);
+    }
+    return f.stoppedObserver;
   }
   /** Immediate local sealing only; no DB close, pool end, global worker or fabricated drainage. */
   stop(): void {

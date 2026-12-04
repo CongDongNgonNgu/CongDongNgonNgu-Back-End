@@ -1,0 +1,476 @@
+/** Driver/process/resource model; stock HTTP + actual Nest/Boot/RunLedger/managers.
+ * No SQL/provider/native/clean-process acceptance is claimed by these tests. */
+const model = {
+  queries: [] as string[],
+  active: false,
+  now: 0,
+  loadGate: undefined as Promise<void> | undefined,
+  closing: false,
+  closeEntered: false,
+  closeGate: undefined as Promise<void> | undefined,
+  resourceLoads: 0,
+  resourceEnds: 0,
+  source: undefined as any,
+  candidates: new Map<string, any>(),
+  attempts: new Map<string, string>(),
+};
+jest.mock("./diagnostic-database-preflight", () => ({
+  preflightDiagnosticDatabase: jest.fn(async () => {}),
+}));
+jest.mock("./diagnostic-processor-resources", () => ({
+  createDiagnosticProcessorResources: () => {
+    const receipt = Object.freeze({});
+    return {
+      async load() {
+        model.resourceLoads++;
+        if (model.loadGate) await model.loadGate;
+        const { ImageProcessor } = require("../processing/image-processor");
+        return {
+          imageProcessor: new ImageProcessor(),
+          videoProcessor: undefined,
+        };
+      },
+      async finishResourcePhase() {
+        model.resourceEnds++;
+        return receipt;
+      },
+      inspectClosure(value: any) {
+        if (value !== receipt) throw Error("FOREIGN_RESOURCE");
+      },
+    };
+  },
+}));
+jest.mock("pg", () => {
+  class Client extends require("node:events").EventEmitter {
+    release = () => {};
+    connect(cb: any) {
+      queueMicrotask(() => cb());
+    }
+    query(text: string, values: any[], cb: any) {
+      model.queries.push(text);
+      let rows: any[] = [{}];
+      if (
+        text.startsWith("INSERT INTO phase30_test_execution.request_candidates")
+      ) {
+        model.candidates.set(values[1], {
+          candidate_key: values[1],
+          method: values[2],
+          path: values[3],
+          auth_class: values[4],
+          ingress_bytes: values[5],
+          egress_bytes: values[6],
+        });
+      } else if (
+        text.startsWith("INSERT INTO phase30_test_execution.request_attempts")
+      ) {
+        model.attempts.set(values[1], values[2]);
+      } else if (text.startsWith("SELECT attempt_key,candidate_key")) {
+        const entry = [...model.attempts].find(
+          ([, candidate]) => candidate === values[1],
+        );
+        rows = entry
+          ? [{ attempt_key: entry[0], candidate_key: entry[1] }]
+          : [];
+      } else if (text.startsWith("SELECT c.candidate_key")) {
+        rows = [model.candidates.get(model.attempts.get(values[1])!)];
+      } else if (text.startsWith("SELECT expires_at,clock_timestamp")) {
+        rows = [
+          {
+            expires_at: new Date("2026-11-25T00:10:00.000Z"),
+            observed_at: new Date(model.now),
+          },
+        ];
+      } else if (text.includes("startup_expectations")) {
+        const keys = [
+            "waitingNonce",
+            "runId",
+            "activationId",
+            "sourceSha",
+            "manifestSha256",
+            "service",
+            "branch",
+            "notBefore",
+            "expiresAt",
+          ],
+          entry: any = {
+            schema: 1,
+            expectedDeploymentId: "dep-model",
+            processorResourcesSha256: "b".repeat(64),
+            observedAt: new Date(model.now).toISOString(),
+          };
+        keys.forEach((k, i) => (entry[k] = values[i]));
+        rows = [{ entry, observed_at: new Date(model.now) }];
+      } else if (text.startsWith("SELECT c.state,c.armed_at")) {
+        const [
+          runId,
+          activationId,
+          sourceSha,
+          manifestSha256,
+          service,
+          branch,
+          deploymentId,
+          bootId,
+          notBefore,
+          expiresAt,
+        ] = values;
+        const receipt = {
+          service,
+          branch,
+          sha: sourceSha,
+          manifestSha256,
+          deploymentId,
+          bootId,
+          observedAt: new Date(model.now).toISOString(),
+          liveObserved: true,
+          originalDisabledCommandObserved: true,
+          allFourFlagsFalseObserved: true,
+        };
+        rows = [
+          {
+            state: "RECEIPT_STORED",
+            run_state: "PREPARED",
+            armed_at: new Date(model.now),
+            receipt,
+            receipt_stored_at: new Date(model.now),
+            consumed_at: null,
+          },
+        ];
+      } else if (text.startsWith("SELECT state FROM"))
+        rows = [{ state: "ACTIVE" }];
+      if (text === "COMMIT" && model.closing) {
+        model.closeEntered = true;
+        void model.closeGate!.then(() => cb(undefined, { rowCount: 1, rows }));
+      } else queueMicrotask(() => cb(undefined, { rowCount: 1, rows }));
+    }
+    end(cb?: any) {
+      queueMicrotask(() => {
+        this.emit("end");
+        cb?.();
+      });
+      return Promise.resolve();
+    }
+  }
+  class Pool extends require("node:events").EventEmitter {
+    clients: any[] = [];
+    constructor(readonly config: any) {
+      super();
+    }
+    connect(cb: any) {
+      const c = new this.config.Client();
+      this.clients.push(c);
+      c.connect(() => cb(undefined, c, () => {}));
+    }
+    end(cb: any) {
+      for (const c of this.clients) c.end();
+      queueMicrotask(() => cb());
+    }
+  }
+  return { Pool, Client };
+});
+import * as httpRuntime from "./diagnostic-http-runtime";
+import * as startup from "./startup-expectation-reader";
+import { Server } from "node:http";
+it("fixed promotion rejects foreign application capsules before Server or native work", () => {
+  const promote = (httpRuntime as any).promoteOriginalDiagnosticHttpRuntime,
+    check = (startup as any).assertOriginalStartupApplicationCapsule;
+  expect(typeof promote).toBe("function");
+  expect(typeof check).toBe("function");
+  const hook = jest.fn(),
+    listen = jest.spyOn(Server.prototype, "listen");
+  try {
+    for (const value of [
+      {},
+      Object.defineProperty({}, "waiting", { get: hook }),
+      new Proxy({}, { get: hook }),
+    ]) {
+      expect(() => check(value)).toThrow();
+      expect(() => promote(value)).toThrow();
+    }
+    expect(hook).not.toHaveBeenCalled();
+    expect(listen).not.toHaveBeenCalled();
+  } finally {
+    listen.mockRestore();
+  }
+});
+
+import { createServer, request } from "node:http";
+import { createControlledImagePlanRoot } from "../../../test/phase30/pinned-image-plan-fixture";
+import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixture";
+import type { AddressInfo } from "node:net";
+const envKeys = [
+  "NODE_ENV",
+  "RENDER_SERVICE_ID",
+  "RENDER_GIT_BRANCH",
+  "RENDER_GIT_COMMIT",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "ATTACHMENTS_ENABLED",
+  "ATTACHMENTS_IMAGE_ENABLED",
+  "ATTACHMENTS_VIDEO_ENABLED",
+  "ATTACHMENTS_TEXT_ENABLED",
+  "DATABASE_URL",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "PORT",
+  "AUTH_PERSISTENCE",
+  "JWT_ACCESS_SECRET",
+  "JWT_REFRESH_SECRET",
+  "STORAGE_PROVIDER",
+  "STORAGE_API_URL",
+  "STORAGE_BUCKET",
+  "STORAGE_ACCESS_KEY_ID",
+  "STORAGE_SECRET_ACCESS_KEY",
+  "SWAGGER_ENABLED",
+  "PUBLIC_APP_URL",
+  "CORS_ALLOWED_ORIGINS",
+];
+async function freePort() {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const p = (s.address() as AddressInfo).port;
+  await new Promise<void>((r, j) => s.close((e) => (e ? j(e) : r())));
+  return p;
+}
+async function get(port: number, path: string) {
+  return new Promise<{ status: number; body: any }>((resolve, reject) => {
+    const req = request(
+      { host: "127.0.0.1", port, path, agent: false },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () =>
+          resolve({ status: res.statusCode!, body: JSON.parse(data) }),
+        );
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+async function until(check: () => boolean) {
+  const deadline = performance.now() + 10000;
+  while (!check()) {
+    if (performance.now() > deadline) throw Error("MODEL_NOT_READY");
+    await new Promise<void>((r) => setTimeout(r, 5));
+  }
+}
+it.each([
+  "active",
+  "stop-load",
+  "flags-load",
+  "stop-init",
+  "reader-close",
+  "bad-config",
+] as const)(
+  "original private capsule lifecycle: %s",
+  async (scenario) => {
+    const f = createPinnedPlanOptions(createControlledImagePlanRoot(true)),
+      saved = new Map(envKeys.map((k) => [k, process.env[k]])),
+      descriptors = ["platform", "arch", "execArgv"].map(
+        (k) => [k, Object.getOwnPropertyDescriptor(process, k)!] as const,
+      );
+    let owner: any;
+    model.candidates.clear();
+    model.attempts.clear();
+    model.queries = [];
+    model.closing = false;
+    model.closeEntered = false;
+    model.closeGate = undefined;
+    model.resourceLoads = 0;
+    model.resourceEnds = 0;
+    model.now = f.nowMs!;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    model.loadGate =
+      scenario === "stop-load" || scenario === "flags-load" ? gate : undefined;
+    let initEntered = false;
+    try {
+      for (const k of envKeys) {
+        const value = (f.env as any)[k];
+        value === undefined ? delete process.env[k] : (process.env[k] = value);
+      }
+      Object.assign(process.env, {
+        DATABASE_URL:
+          "postgresql://fixture:public-dummy@ep-crimson-grass-azmsfir8-pooler.c-3.ap-southeast-1.aws.neon.tech/neondb?sslmode=require",
+        PUBLIC_APP_URL: "http://localhost:3000",
+        CORS_ALLOWED_ORIGINS: "http://localhost:3000",
+        AUTH_PERSISTENCE: "postgres",
+        JWT_ACCESS_SECRET: "fixture-access-secret-12345678901234567890",
+        JWT_REFRESH_SECRET: "fixture-refresh-secret-12345678901234567890",
+        STORAGE_PROVIDER: "r2",
+        STORAGE_API_URL:
+          "https://4f351f7ca844a641384440a09b1b2ba0.r2.cloudflarestorage.com",
+        STORAGE_BUCKET: "congdongngonngu",
+        STORAGE_ACCESS_KEY_ID: "fixture-access",
+        STORAGE_SECRET_ACCESS_KEY: "fixture-secret",
+        SWAGGER_ENABLED: "false",
+      });
+      for (const [k, d] of descriptors)
+        Object.defineProperty(process, k, {
+          ...d,
+          value: k === "platform" ? "linux" : k === "arch" ? "x64" : [],
+        });
+      jest.spyOn(Date, "now").mockReturnValue(model.now);
+      jest.spyOn(console, "info").mockImplementation(() => {});
+      if (scenario === "reader-close") {
+        const reader = startup.createDiagnosticStartupExpectation({
+          activation: {
+            expectedSourceSha: f.activation.expectedSourceSha!,
+            expectedManifestSha256: f.activation.expectedManifestSha256!,
+          },
+          manifest: f.manifest!,
+          config: f.config!,
+        })!;
+        owner = reader;
+        const token = await reader.read(),
+          pair = reader.claimBoot(token!);
+        await startup.prepareDiagnosticBoot(pair.binding);
+        await pair.boot.activate();
+        pair.boot.stop();
+        await pair.boot.observeStopped();
+        model.closing = true;
+        model.closeGate = gate;
+        const close = pair.boot.closeRunForShutdown();
+        void close.catch(() => {});
+        await until(() => model.closeEntered);
+        const final = reader.finishResourcePhase();
+        void final.catch(() => {});
+        await new Promise<void>((r) => setImmediate(r));
+        expect(reader.snapshot().pg.endRequested).toBe(false);
+        releaseGate();
+        await close;
+        await final;
+        expect(reader.snapshot().pg.state).toBe("CLOSED");
+        return;
+      }
+      const port = await freePort();
+      process.env.PORT = String(port);
+      const listen = jest.spyOn(Server.prototype, "listen");
+      if (scenario === "stop-init") {
+        const { NestApplication } = require("@nestjs/core"),
+          original = NestApplication.prototype.init;
+        jest
+          .spyOn(NestApplication.prototype, "init")
+          .mockImplementation(async function (this: any, ...args: any[]) {
+            const result = await original.apply(this, args);
+            initEntered = true;
+            await gate;
+            return result;
+          });
+      }
+      if (scenario === "bad-config") process.env.AUTH_PERSISTENCE = "memory";
+      owner = await startup.startDiagnosticRuntime({
+        activation: {
+          expectedSourceSha: f.activation.expectedSourceSha!,
+          expectedManifestSha256: f.activation.expectedManifestSha256!,
+        },
+        manifest: f.manifest!,
+        config: f.config!,
+      });
+      if (scenario === "bad-config") {
+        await until(() => owner.snapshot().reader.pg.state === "CLOSED");
+        expect(model.resourceLoads).toBe(0);
+        expect(
+          model.queries.some((sql) =>
+            sql.startsWith(
+              "UPDATE phase30_test_execution.runs SET state='CLOSED'",
+            ),
+          ),
+        ).toBe(true);
+        const failed = await owner.stop();
+        expect(() => owner.inspectClosure(failed)).toThrow();
+        return;
+      }
+      if (scenario !== "active") {
+        await until(() =>
+          scenario === "stop-init" ? initEntered : model.resourceLoads === 1,
+        );
+        expect(owner.snapshot().state).toBe("WAITING");
+        if (scenario === "flags-load") {
+          process.env.ATTACHMENTS_IMAGE_ENABLED = "true";
+          releaseGate();
+          await until(
+            () =>
+              owner.snapshot().reader.state === "STOPPED" ||
+              owner.snapshot().reader.state === "DEBT",
+          );
+        } else {
+          const stopping = owner.stop();
+          let ended = false;
+          void stopping.then(() => (ended = true));
+          await new Promise<void>((r) => setImmediate(r));
+          expect(ended).toBe(false);
+          expect(owner.snapshot().reader.pg.endRequested).toBe(false);
+          expect(model.resourceEnds).toBe(0);
+          releaseGate();
+          await stopping;
+        }
+        const receipt = await owner.stop();
+        expect(owner.inspectClosure(receipt)).toBe(
+          "OWNED_DIAGNOSTIC_WAITING_CLOSED",
+        );
+        expect(model.resourceEnds).toBe(1);
+        expect(owner.snapshot().reader.pg.state).toBe("CLOSED");
+        expect(listen).toHaveBeenCalledTimes(1);
+        return;
+      }
+      await until(
+        () =>
+          owner.snapshot().state === "ACTIVE" ||
+          owner.snapshot().state === "DEBT",
+      );
+      expect({
+        state: owner.snapshot().state,
+        resources: model.resourceLoads,
+        tail: model.queries.slice(-3),
+      }).toEqual({ state: "ACTIVE", resources: 1, tail: expect.any(Array) });
+      expect(model.resourceLoads).toBe(1);
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect((await get(port, "/api/v1/health")).status).toBe(200);
+      const unauthorized = await new Promise<number>((resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/api/v1/attachments",
+            method: "POST",
+            agent: false,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": "2",
+            },
+          },
+          (res) => {
+            res.resume();
+            res.once("end", () => resolve(res.statusCode!));
+          },
+        );
+        req.on("error", reject);
+        req.end("{}");
+      });
+      expect(unauthorized).toBe(401);
+      expect((await get(port, "/api/v1/%61ttachments")).status).toBe(503);
+      expect(
+        jest.mocked(console.info).mock.calls.map((c) => JSON.parse(c[0]).kind),
+      ).toEqual(["DIAGNOSTIC_WAITING", "DIAGNOSTIC_BOOT_WAITING"]);
+      const receipt = await owner.stop();
+      expect(owner.inspectClosure(receipt)).toBe(
+        "OWNED_DIAGNOSTIC_WAITING_CLOSED",
+      );
+      expect(model.resourceEnds).toBe(1);
+      expect(owner.snapshot().reader.pg.state).toBe("CLOSED");
+    } finally {
+      releaseGate();
+      if (owner) await owner.stop();
+      jest.restoreAllMocks();
+      for (const [k, d] of descriptors) Object.defineProperty(process, k, d);
+      for (const [k, v] of saved)
+        v === undefined ? delete process.env[k] : (process.env[k] = v);
+    }
+  },
+  20000,
+);
