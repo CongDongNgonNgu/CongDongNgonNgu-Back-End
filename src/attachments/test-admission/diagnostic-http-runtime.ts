@@ -394,6 +394,18 @@ function buildOriginalApplication(
       http.inspectTransport(closed);
     }
   }
+  const promotionStarted = performance.now();
+  function progress(
+    stage: "CONFIGURED" | "RESOURCES_READY" | "APPLICATION_CREATED" |
+      "APPLICATION_INITIALIZED" | "HTTP_PUBLISHED",
+  ) {
+    check();
+    // Fixed diagnostic metadata only. Never serialize config, requests or errors.
+    console.info(JSON.stringify({
+      kind: "DIAGNOSTIC_PROMOTION", runId: capsule.identity.runId, stage,
+      elapsedMs: Math.floor(performance.now() - promotionStarted),
+    }));
+  }
   async function construct() {
     check();
     const { validateEnvironment } =
@@ -410,6 +422,7 @@ function buildOriginalApplication(
       cfg.attachments.text
     )
       throw fail();
+    progress("CONFIGURED");
     composition = claimComposition.call(capsule.boot, capsule.ticket);
     resourceOwner = createDiagnosticProcessorResources(
       capsule.boot,
@@ -417,6 +430,7 @@ function buildOriginalApplication(
       capsule.processorResourcesSha256,
     );
     const resources = await resourceOwner.load();
+    progress("RESOURCES_READY");
     check();
     r2 = createDiagnosticR2AttachmentStorage({
       endpoint: cfg.providers.storageApiUrl!,
@@ -581,6 +595,7 @@ function buildOriginalApplication(
       abortOnError: false,
     });
     check();
+    progress("APPLICATION_CREATED");
     requiredInstance = app.get(AccessTokenGuard);
     optionalInstance = app.get(OptionalAccessTokenGuard);
     controllerInstance = app.get(AttachmentController);
@@ -607,6 +622,7 @@ function buildOriginalApplication(
       attachmentBodyParser: parser.middleware,
     });
     await app.init();
+    progress("APPLICATION_INITIALIZED");
     check();
     if (
       app.getHttpServer() !== http.server ||
@@ -616,6 +632,7 @@ function buildOriginalApplication(
     const handler = app.getHttpAdapter().getInstance();
     http.publish(capsule, handler);
     published = true;
+    progress("HTTP_PUBLISHED");
   }
   const actual = construct();
   void actual.then(resolveActual, rejectActual);

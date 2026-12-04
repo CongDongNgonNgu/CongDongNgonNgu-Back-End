@@ -379,6 +379,12 @@ it.each([
         await until(() => owner.snapshot().reader.pg.state === "CLOSED");
         expect(model.resourceLoads).toBe(0);
         expect(
+          jest
+            .mocked(console.info)
+            .mock.calls.map((c) => JSON.parse(c[0]))
+            .filter((r) => r.kind === "DIAGNOSTIC_PROMOTION"),
+        ).toEqual([]);
+        expect(
           model.queries.some((sql) =>
             sql.startsWith(
               "UPDATE phase30_test_execution.runs SET state='CLOSED'",
@@ -394,6 +400,16 @@ it.each([
           scenario === "stop-init" ? initEntered : model.resourceLoads === 1,
         );
         expect(owner.snapshot().state).toBe("WAITING");
+        const stages = jest
+          .mocked(console.info)
+          .mock.calls.map((c) => JSON.parse(c[0]))
+          .filter((r) => r.kind === "DIAGNOSTIC_PROMOTION")
+          .map((r) => r.stage);
+        expect(stages).toEqual(
+          scenario === "stop-init"
+            ? ["CONFIGURED", "RESOURCES_READY", "APPLICATION_CREATED"]
+            : ["CONFIGURED"],
+        );
         if (scenario === "flags-load") {
           process.env.ATTACHMENTS_IMAGE_ENABLED = "true";
           releaseGate();
@@ -460,7 +476,36 @@ it.each([
       expect((await get(port, "/api/v1/%61ttachments")).status).toBe(503);
       expect(
         jest.mocked(console.info).mock.calls.map((c) => JSON.parse(c[0]).kind),
-      ).toEqual(["DIAGNOSTIC_WAITING", "DIAGNOSTIC_BOOT_WAITING"]);
+      ).toEqual([
+        "DIAGNOSTIC_WAITING",
+        "DIAGNOSTIC_BOOT_WAITING",
+        ...Array(5).fill("DIAGNOSTIC_PROMOTION"),
+      ]);
+      const progress = jest
+        .mocked(console.info)
+        .mock.calls.map((c) => JSON.parse(c[0]))
+        .filter((r) => r.kind === "DIAGNOSTIC_PROMOTION");
+      expect(progress.map((r) => r.stage)).toEqual([
+        "CONFIGURED",
+        "RESOURCES_READY",
+        "APPLICATION_CREATED",
+        "APPLICATION_INITIALIZED",
+        "HTTP_PUBLISHED",
+      ]);
+      for (const record of progress) {
+        expect(Object.keys(record).sort()).toEqual([
+          "elapsedMs",
+          "kind",
+          "runId",
+          "stage",
+        ]);
+        expect(record.runId).toBe(
+          JSON.parse(Buffer.from(f.manifest!).toString("utf8")).envelope.runId,
+        );
+        expect(
+          Number.isSafeInteger(record.elapsedMs) && record.elapsedMs >= 0,
+        ).toBe(true);
+      }
       const receipt = await owner.stop();
       expect(owner.inspectClosure(receipt)).toBe(
         "OWNED_DIAGNOSTIC_WAITING_CLOSED",
