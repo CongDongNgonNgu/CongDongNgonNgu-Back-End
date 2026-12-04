@@ -69,4 +69,69 @@ describe("diagnostic PostgreSQL original resource owner", () => {
     });
     expect(o.snapshot().clientsEnded).toBe(o.snapshot().clientsCreated);
   }, 30000);
+  it("joins actual borrowed users without sealing SQL or ending the original pool", async () => {
+    const o = owner(),
+      client = await o.sql.connect();
+    let joined = false;
+    const users = o.joinOriginalUsers().then(() => {
+      joined = true;
+    });
+    await client.query("BEGIN READ ONLY");
+    expect((await client.query("SELECT 37 AS value")).rows).toEqual([
+      { value: 37 },
+    ]);
+    await client.query("COMMIT");
+    expect(joined).toBe(false);
+    expect(o.snapshot().endRequested).toBe(false);
+    client.release();
+    await users;
+    expect(o.snapshot()).toMatchObject({
+      state: "OPEN",
+      leasedClients: 0,
+      endRequested: false,
+    });
+    expect((await o.sql.query("SELECT 41 AS value")).rows).toEqual([
+      { value: 41 },
+    ]);
+    await o.joinOriginalUsers();
+    expect(o.inspectClosure(await o.finishResourcePhase())).toBe(
+      "OWNED_PG_CLOSED",
+    );
+  }, 30000);
+  it("preserves actual query error debt while another original transaction lease is still owned", async () => {
+    const o = owner(),
+      client = await o.sql.connect();
+    let terminal = false;
+    try {
+      await client.query("BEGIN READ ONLY");
+      await expect(o.sql.query("SELECT 1 / 0")).rejects.toThrow();
+      const users = o.joinOriginalUsers();
+      void users.then(
+        () => {
+          terminal = true;
+        },
+        () => {
+          terminal = true;
+        },
+      );
+      expect((await client.query("SELECT 53 AS value")).rows).toEqual([
+        { value: 53 },
+      ]);
+      expect(terminal).toBe(false);
+      expect(o.snapshot().endRequested).toBe(false);
+      await client.query("COMMIT");
+      client.release();
+      await expect(users).rejects.toThrow();
+      expect(o.snapshot()).toMatchObject({
+        state: "DEBT",
+        leasedClients: 0,
+        pendingOriginalTasks: 0,
+        endRequested: false,
+      });
+    } finally {
+      if (o.snapshot().leasedClients) client.release();
+    }
+    await expect(o.finishResourcePhase()).rejects.toThrow();
+    expect(o.snapshot().clientsEnded).toBe(o.snapshot().clientsCreated);
+  }, 30000);
 });
