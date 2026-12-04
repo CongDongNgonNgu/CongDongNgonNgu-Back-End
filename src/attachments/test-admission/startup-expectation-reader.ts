@@ -1,0 +1,485 @@
+import {
+  DiagnosticProcessBoot,
+  restrictDiagnosticBootDeadline,
+} from "./diagnostic-process-boot";
+import { randomUUID } from "node:crypto";
+import { types } from "node:util";
+import { captureColdInputs } from "./cold-inputs";
+import { compileColdPinnedManifest } from "./cold-manifest-compiler";
+import { currentDiagnosticColdInputs } from "./diagnostic-process-inputs";
+import {
+  createDiagnosticPgOwner,
+  type DiagnosticPgClosure,
+} from "./diagnostic-pg-owner";
+import type { ColdActivationInputs } from "./guard";
+const {
+  validatedTestTarget,
+} = require("../../../scripts/phase30-sql-target.cjs");
+const OriginalBoot = DiagnosticProcessBoot;
+const restrictBootDeadline = restrictDiagnosticBootDeadline;
+const stopBoot = DiagnosticProcessBoot.prototype.stop;
+const observeBootStopped = DiagnosticProcessBoot.prototype.observeStopped;
+declare const bootBindingBrand: unique symbol;
+export interface StartupBootBinding {
+  readonly [bootBindingBrand]: true;
+}
+export interface StartupBootClaim {
+  readonly boot: DiagnosticProcessBoot;
+  readonly binding: StartupBootBinding;
+}
+// No SQL inspector/writer escapes: a future fixed assembly must consume this original pair.
+const bootBindings = new WeakMap<
+  StartupBootBinding,
+  {
+    boot: DiagnosticProcessBoot;
+    sql: ReturnType<typeof createDiagnosticPgOwner>["sql"];
+    identity: Readonly<StartupWaitingIdentity>;
+  }
+>();
+const unavailable = (): Error => Error("TEST_STARTUP_EXPECTATION");
+const fail = (): never => {
+  throw unavailable();
+};
+const fields = [
+  "waitingNonce",
+  "runId",
+  "activationId",
+  "sourceSha",
+  "manifestSha256",
+  "service",
+  "branch",
+  "notBefore",
+  "expiresAt",
+] as const;
+export interface StartupWaitingIdentity {
+  readonly schema: 1;
+  readonly waitingNonce: string;
+  readonly runId: string;
+  readonly activationId: string;
+  readonly sourceSha: string;
+  readonly manifestSha256: string;
+  readonly service: string;
+  readonly branch: string;
+  readonly notBefore: string;
+  readonly expiresAt: string;
+}
+export interface StartupExpectation extends StartupWaitingIdentity {
+  readonly schema: 1;
+  readonly expectedDeploymentId: string;
+  readonly observedAt: string;
+}
+declare const deliveryBrand: unique symbol;
+export interface StartupExpectationDelivery {
+  readonly [deliveryBrand]: true;
+}
+export interface StartupExpectationOptions {
+  readonly activation: NonNullable<ColdActivationInputs["activation"]>;
+  readonly manifest: Buffer;
+  readonly config: NonNullable<ColdActivationInputs["config"]>;
+}
+function record(
+  value: unknown,
+  keys: readonly string[],
+): Record<string, unknown> {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    types.isProxy(value) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+  )
+    return fail();
+  const names = Reflect.ownKeys(value);
+  if (
+    names.length !== keys.length ||
+    names.some((k) => typeof k !== "string" || !keys.includes(k))
+  )
+    return fail();
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of keys) {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (!d?.enumerable || !("value" in d)) return fail();
+    out[key] = d.value;
+  }
+  return out;
+}
+function canonical(value: unknown): number {
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+  )
+    return fail();
+  const n = Date.parse(value);
+  if (!Number.isFinite(n) || new Date(n).toISOString() !== value) return fail();
+  return n;
+}
+// Exact reviewed proposed table shape. Installation is external and never performed here.
+const select = `SELECT jsonb_build_object(
+ 'schema',e.schema,'waitingNonce',e.waiting_nonce::text,'runId',e.run_id::text,
+ 'activationId',e.activation_id::text,'sourceSha',e.source_sha,'manifestSha256',e.manifest_sha256,
+ 'service',e.service,'branch',e.branch,
+ 'notBefore',to_char(e.not_before AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+ 'expiresAt',to_char(e.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+ 'expectedDeploymentId',e.expected_deployment_id,
+ 'observedAt',to_char(e.observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) AS entry,
+ clock_timestamp() AS observed_at
+ FROM phase30_test_execution.startup_expectations e
+ WHERE e.waiting_nonce=$1::uuid AND e.run_id=$2::uuid AND e.activation_id=$3::uuid
+ AND e.source_sha=$4 AND e.manifest_sha256=$5 AND e.service=$6 AND e.branch=$7
+ AND e.not_before=$8::timestamptz AND e.expires_at=$9::timestamptz`;
+function foreground<T>(actual: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(unavailable());
+    signal.addEventListener("abort", abort, { once: true });
+    actual.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        signal.aborted ? reject(unavailable()) : resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+    if (signal.aborted) abort();
+  });
+}
+/** Delivery-only source primitive. No boot/SQL/provider grant escapes this owner. */
+export function createDiagnosticStartupExpectation(
+  options?: StartupExpectationOptions,
+) {
+  if (options === undefined || options === null) return null;
+  let original: ColdActivationInputs;
+  let deadline: number;
+  let identity: Readonly<StartupWaitingIdentity>;
+  let connectionString: string;
+  try {
+    if (
+      typeof options !== "object" ||
+      types.isProxy(options) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(options))
+    )
+      return fail();
+    const activation = Object.getOwnPropertyDescriptor(options, "activation");
+    if (activation && (!activation.enumerable || !("value" in activation)))
+      return fail();
+    if (!activation || activation.value === undefined) return null;
+    const r = record(options, ["activation", "manifest", "config"]),
+      started = performance.now();
+    const captured = captureColdInputs(
+      currentDiagnosticColdInputs(r as ColdActivationInputs),
+    );
+    if (!captured) return fail();
+    const cold = compileColdPinnedManifest(captured);
+    if (!cold) return fail();
+    original = captured;
+    const d = cold.declarations,
+      env = d.envelope;
+    deadline = started + Date.parse(env.expiresAt) - captured.nowMs! - 1;
+    if (
+      performance.now() >= deadline ||
+      Date.now() >= Date.parse(env.expiresAt) ||
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0"
+    )
+      return fail();
+    connectionString = process.env.DATABASE_URL!;
+    if (typeof connectionString !== "string") return fail();
+    if (validatedTestTarget(connectionString).local) return fail();
+    identity = Object.freeze({
+      schema: 1 as const,
+      waitingNonce: randomUUID(),
+      runId: env.runId,
+      activationId: env.activationId,
+      sourceSha: d.sourceSha,
+      manifestSha256: d.manifestSha256,
+      service: "srv-dahnerh594qs73fp3420",
+      branch: "dev",
+      notBefore: env.notBefore,
+      expiresAt: env.expiresAt,
+    });
+  } catch {
+    return fail();
+  }
+  const pg = createDiagnosticPgOwner({ connectionString }),
+    abort = new AbortController();
+  const tasks = new Set<Promise<unknown>>();
+  let stopped = false,
+    debt = false,
+    reading = false,
+    consumed = false;
+  let delivery: StartupExpectationDelivery | undefined,
+    delivered: Readonly<StartupExpectation> | undefined;
+  let final: Promise<DiagnosticPgClosure> | undefined;
+  let ownedBoot: DiagnosticProcessBoot | undefined;
+  // Observation freshness restricts delivery only, never the immutable run window.
+  let observationDeadline: number | undefined;
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    abort.abort();
+    if (ownedBoot) stopBoot.call(ownedBoot);
+  };
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(
+      stop,
+      Math.max(
+        0,
+        Math.min(deadline, observationDeadline ?? Infinity) - performance.now(),
+      ),
+    );
+    timer.unref();
+  };
+  function latchResourceDebt() {
+    if (pg.snapshot().state === "DEBT") {
+      debt = true;
+      stop();
+    }
+  }
+  function live() {
+    latchResourceDebt();
+    if (
+      stopped ||
+      abort.signal.aborted ||
+      performance.now() >=
+        Math.min(deadline, observationDeadline ?? Infinity) ||
+      Date.now() >= Date.parse(identity.expiresAt) ||
+      Date.now() < Date.parse(identity.notBefore)
+    ) {
+      stop();
+      return fail();
+    }
+    try {
+      if (
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
+        process.env.DATABASE_URL !== connectionString
+      )
+        return fail();
+      const now = currentDiagnosticColdInputs(original);
+      if (!compileColdPinnedManifest(now)) return fail();
+    } catch {
+      stop();
+      return fail();
+    }
+  }
+  function parse(
+    value: unknown,
+    server: unknown,
+    started: number,
+  ): Readonly<StartupExpectation> {
+    const r = record(value, [
+      "schema",
+      ...fields,
+      "expectedDeploymentId",
+      "observedAt",
+    ]);
+    if (
+      r.schema !== 1 ||
+      fields.some((k) => r[k] !== identity[k]) ||
+      typeof r.expectedDeploymentId !== "string" ||
+      !/^dep-[a-z0-9-]{1,80}$/.test(r.expectedDeploymentId)
+    )
+      return fail();
+    if (!(server instanceof Date) || types.isProxy(server)) return fail();
+    const dbNow = Date.prototype.getTime.call(server),
+      observed = canonical(r.observedAt);
+    if (
+      !Number.isFinite(dbNow) ||
+      dbNow < canonical(r.notBefore) ||
+      dbNow >= canonical(r.expiresAt) ||
+      observed > dbNow ||
+      dbNow - observed > 300000
+    )
+      return fail();
+    deadline = Math.min(deadline, started + canonical(r.expiresAt) - dbNow - 1);
+    observationDeadline = Math.min(
+      observationDeadline ?? Infinity,
+      started + 300000 - (dbNow - observed) - 1,
+    );
+    arm();
+    return Object.freeze(r) as unknown as Readonly<StartupExpectation>;
+  }
+  arm();
+  return Object.freeze({
+    identity: () => identity,
+    snapshot: () =>
+      Object.freeze({
+        state: debt
+          ? "DEBT"
+          : stopped
+            ? tasks.size
+              ? "STOPPING"
+              : "STOPPED"
+            : consumed
+              ? "CONSUMED"
+              : delivery
+                ? "DELIVERED"
+                : reading
+                  ? "READING"
+                  : "WAITING",
+        pendingOriginalTasks: tasks.size,
+        pg: pg.snapshot(),
+      }),
+    read(): Promise<StartupExpectationDelivery | null> {
+      try {
+        live();
+        if (reading || delivery || consumed || debt)
+          return Promise.reject(unavailable());
+      } catch {
+        return Promise.reject(unavailable());
+      }
+      reading = true;
+      // Register this exact original task before the first driver dispatch can reenter.
+      let resolveActual!: (value: Readonly<StartupExpectation> | null) => void;
+      let rejectActual!: (error: unknown) => void;
+      const actual = new Promise<Readonly<StartupExpectation> | null>(
+        (resolve, reject) => {
+          resolveActual = resolve;
+          rejectActual = reject;
+        },
+      );
+      tasks.add(actual);
+      void actual.then(
+        () => {
+          tasks.delete(actual);
+          reading = false;
+        },
+        () => {
+          tasks.delete(actual);
+          reading = false;
+        },
+      );
+      const operation = (async () => {
+        const client = await pg.sql.connect();
+        let began = false,
+          commitAttempted = false;
+        try {
+          live();
+          await client.query("BEGIN READ ONLY");
+          began = true;
+          live();
+          await client.query("SET LOCAL statement_timeout='2000ms'");
+          live();
+          await client.query("SET LOCAL lock_timeout='500ms'");
+          live();
+          const started = performance.now();
+          const result = await client.query(
+            select,
+            fields.map((k) => identity[k]),
+          );
+          live();
+          if (result.rows.length > 1) return fail();
+          const value = result.rows.length
+            ? parse(result.rows[0].entry, result.rows[0].observed_at, started)
+            : null;
+          live();
+          commitAttempted = true;
+          await client.query("COMMIT");
+          began = false;
+          live();
+          return value;
+        } catch {
+          if (commitAttempted && began) debt = true;
+          if (began) {
+            try {
+              await client.query("ROLLBACK");
+            } catch {
+              debt = true;
+            }
+          }
+          throw unavailable();
+        } finally {
+          try {
+            client.release();
+          } catch {
+            debt = true;
+            throw unavailable();
+          }
+        }
+      })();
+      void operation.then(resolveActual, (error) => {
+        latchResourceDebt();
+        rejectActual(error);
+      });
+      return foreground(actual, abort.signal).then(
+        (value) => {
+          live();
+          if (!value) return null;
+          delivered = value;
+          delivery = Object.freeze({}) as StartupExpectationDelivery;
+          return delivery;
+        },
+        () => {
+          throw unavailable();
+        },
+      );
+    },
+    claimDelivery(
+      token: StartupExpectationDelivery,
+    ): Readonly<StartupExpectation> {
+      live();
+      if (!delivery || token !== delivery || consumed || !delivered)
+        return fail();
+      consumed = true;
+      delivery = undefined;
+      return delivered;
+    },
+    claimBoot(token: StartupExpectationDelivery): Readonly<StartupBootClaim> {
+      live();
+      if (
+        !delivery ||
+        token !== delivery ||
+        consumed ||
+        !delivered ||
+        ownedBoot
+      )
+        return fail();
+      consumed = true;
+      delivery = undefined;
+      try {
+        // Fixed genuine constructor and same private SQL owner; no caller expected ID/factory.
+        ownedBoot = new OriginalBoot({
+          pool: pg.sql,
+          manifest: original.manifest!,
+          activation: {
+            ...original.activation!,
+            expectedDeploymentId: delivered.expectedDeploymentId,
+          },
+          config: original.config!,
+        });
+        restrictBootDeadline(ownedBoot, deadline);
+        live();
+        const binding = Object.freeze({}) as StartupBootBinding;
+        bootBindings.set(binding, { boot: ownedBoot, sql: pg.sql, identity });
+        // Freshness applies at redemption, not to the later independent Boot receipt.
+        observationDeadline = undefined;
+        arm();
+        return Object.freeze({ boot: ownedBoot, binding });
+      } catch {
+        debt = true;
+        stop();
+        return fail();
+      }
+    },
+    stop,
+    finishResourcePhase(): Promise<DiagnosticPgClosure> {
+      stop();
+      final ??= Promise.allSettled([...tasks]).then(async () => {
+        if (ownedBoot) {
+          const stoppedBoot = await observeBootStopped.call(ownedBoot);
+          if (stoppedBoot.state === "DEBT") debt = true;
+          // Exported users are not joined by Boot task bookkeeping. Keep this owner retained.
+          if (stoppedBoot.compositionExported) {
+            debt = true;
+            return fail();
+          }
+        }
+        const receipt = await pg.finishResourcePhase();
+        if (debt) return fail();
+        return receipt;
+      });
+      void final.catch(() => {});
+      return final;
+    },
+  });
+}
