@@ -902,3 +902,189 @@ it("connected runtime stop joins real HTTP close before original modeled PG end 
     }
   }
 });
+import { readFileSync, readdirSync } from "node:fs";
+import { resolve, join } from "node:path";
+function actualMigrationRows() {
+  const dir = resolve("database/migrations");
+  return readdirSync(dir)
+    .filter((n) => n.endsWith(".sql") && !n.endsWith(".down.sql"))
+    .sort()
+    .map((filename) => ({
+      filename,
+      checksum: crypto
+        .createHash("sha256")
+        .update(
+          readFileSync(join(dir, filename), "utf8")
+            .replace(/\r\n/g, "\n")
+            .replace(/\r/g, "\n"),
+        )
+        .digest("hex"),
+    }));
+}
+async function beginOriginalPreflight(o: any, token: any) {
+  const pair = o.claimBoot(token);
+  let entered!: () => void;
+  const connecting = new Promise<void>((r) => (entered = r));
+  driver.connectHook = entered;
+  const task = (
+    require("./startup-expectation-reader") as any
+  ).prepareDiagnosticBoot(pair.binding);
+  void task.catch(() => {});
+  await connecting;
+  const raw = deliver(1);
+  await query(raw, 0);
+  await query(raw, 1);
+  await query(raw, 2);
+  await query(raw, 3, [
+    {
+      database_name: "neondb",
+      schema_name: "public",
+      server_version: 180001,
+      transaction_read_only: "on",
+    },
+  ]);
+  return { pair, task, raw };
+}
+it("fixed prepare awaits same-owner original migration preflight COMMIT before Boot.prepare", async () => {
+  const { o, token } = await tokenOwner(),
+    prepare = jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue(),
+    a = await beginOriginalPreflight(o, token);
+  expect(prepare).not.toHaveBeenCalled();
+  await query(a.raw, 4, actualMigrationRows());
+  await until(() => a.raw.queries.length === 6);
+  expect(a.raw.queries[5].text).toBe("COMMIT");
+  expect(prepare).not.toHaveBeenCalled();
+  expect(a.raw.release).not.toHaveBeenCalled();
+  await query(a.raw, 5);
+  await a.task;
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(a.raw.release).toHaveBeenCalledTimes(1);
+  expect(a.pair.boot.state).toBe("WAITING_RECEIPT");
+  expect(driver.pools).toHaveLength(1);
+  await expect(
+    (require("./startup-expectation-reader") as any).prepareDiagnosticBoot(
+      a.pair.binding,
+    ),
+  ).rejects.toThrow();
+  expect(driver.pools[0].pending).toHaveLength(2);
+});
+it("migration mismatch seals original binding and aggregate debt without Boot admission", async () => {
+  const { o, token } = await tokenOwner(),
+    prepare = jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue(),
+    a = await beginOriginalPreflight(o, token);
+  const rows = actualMigrationRows();
+  rows[0].checksum = "f".repeat(64);
+  await query(a.raw, 4, rows);
+  await until(() => a.raw.queries.length === 6);
+  expect(a.raw.queries[5].text).toBe("ROLLBACK");
+  await query(a.raw, 5);
+  await expect(a.task).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  expect(o.snapshot().state).toBe("DEBT");
+  expect(a.pair.boot.state).toBe("STOPPED");
+  await expect(
+    (require("./startup-expectation-reader") as any).prepareDiagnosticBoot(
+      a.pair.binding,
+    ),
+  ).rejects.toThrow();
+  expect(driver.pools[0].pending).toHaveLength(2);
+});
+it("stop during original preflight COMMIT cannot end PG or prepare Boot before original ACK", async () => {
+  const { o, token, raw: first } = await tokenOwner(),
+    prepare = jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue(),
+    a = await beginOriginalPreflight(o, token);
+  await query(a.raw, 4, actualMigrationRows());
+  await until(() => a.raw.queries.length === 6);
+  const final = o.finishResourcePhase();
+  void final.catch(() => {});
+  await expect(a.task).rejects.toThrow();
+  expect(a.raw.release).not.toHaveBeenCalled();
+  expect(driver.pools[0].endCallback).toBeUndefined();
+  expect(prepare).not.toHaveBeenCalled();
+  await query(a.raw, 5);
+  await until(() => !!driver.pools[0].endCallback);
+  driver.pools[0].endCallback();
+  first.emit("end");
+  a.raw.emit("end");
+  await expect(final).rejects.toThrow();
+  expect(o.snapshot().state).toBe("DEBT");
+  expect(a.raw.release).toHaveBeenCalledTimes(1);
+});
+it("copied/foreign binding cannot start source-file or SQL preflight", async () => {
+  const fn = (require("./startup-expectation-reader") as any)
+    .prepareDiagnosticBoot;
+  expect(typeof fn).toBe("function");
+  const { o, token } = await tokenOwner(),
+    pair = o.claimBoot(token),
+    open = jest.spyOn(require("node:fs/promises"), "open"),
+    hook = jest.fn();
+  for (const bad of [
+    {},
+    { ...pair.binding },
+    Object.defineProperty({}, "binding", { get: hook }),
+    new Proxy({}, { get: hook }),
+  ])
+    await expect(fn(bad)).rejects.toThrow();
+  expect(hook).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  expect(driver.pools[0].pending).toHaveLength(1);
+});
+it("source FileHandle close failure remains aggregate debt even with a genuinely closed PG owner", async () => {
+  const { o, token, raw: first } = await tokenOwner(),
+    pair = o.claimBoot(token),
+    files = require("node:fs/promises"),
+    openActual = files.open;
+  let retained: any;
+  const originalClose: { call?: () => Promise<void> } = {};
+  const open = jest
+    .spyOn(files, "open")
+    .mockImplementation(async (...args: any[]) => {
+      const h = await openActual(...args);
+      if (!retained) {
+        retained = h;
+        originalClose.call = h.close.bind(h);
+        h.close = () => Promise.reject(Error("ORIGINAL_CLOSE_FAILED"));
+      }
+      return h;
+    });
+  const prepare = jest
+    .spyOn(RunLedger.prototype, "prepare")
+    .mockResolvedValue();
+  try {
+    await expect(
+      (require("./startup-expectation-reader") as any).prepareDiagnosticBoot(
+        pair.binding,
+      ),
+    ).rejects.toThrow();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(driver.pools[0].pending).toHaveLength(1);
+    expect(o.snapshot().state).toBe("DEBT");
+    const final = o.finishResourcePhase();
+    void final.catch(() => {});
+    await until(() => !!driver.pools[0].endCallback);
+    driver.pools[0].endCallback();
+    first.emit("end");
+    await expect(final).rejects.toThrow();
+    expect(o.snapshot().pg.state).toBe("CLOSED");
+    expect(o.snapshot().state).toBe("DEBT");
+  } finally {
+    open.mockRestore();
+    if (originalClose.call) await originalClose.call();
+  }
+});
+it("lost original preflight COMMIT ACK never admits Boot and retains debt through rollback", async () => {
+  const { o, token } = await tokenOwner(),
+    prepare = jest.spyOn(RunLedger.prototype, "prepare").mockResolvedValue(),
+    a = await beginOriginalPreflight(o, token);
+  await query(a.raw, 4, actualMigrationRows());
+  await until(() => a.raw.queries.length === 6);
+  a.raw.queries[5].cb(Error("ACK_UNKNOWN"));
+  await until(() => a.raw.queries.length === 7);
+  expect(a.raw.queries[6].text).toBe("ROLLBACK");
+  expect(a.raw.release).not.toHaveBeenCalled();
+  await query(a.raw, 6);
+  await expect(a.task).rejects.toThrow();
+  expect(prepare).not.toHaveBeenCalled();
+  expect(o.snapshot().state).toBe("DEBT");
+  expect(a.raw.release).toHaveBeenCalledTimes(1);
+});

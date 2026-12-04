@@ -1,3 +1,4 @@
+import { preflightDiagnosticDatabase } from "./diagnostic-database-preflight";
 import {
   createOriginalDiagnosticHttpRuntime,
   type OriginalStartupRuntimeCapsule,
@@ -22,6 +23,8 @@ const {
 const OriginalBoot = DiagnosticProcessBoot;
 const restrictBootDeadline = restrictDiagnosticBootDeadline;
 const stopBoot = DiagnosticProcessBoot.prototype.stop;
+const startBoot = DiagnosticProcessBoot.prototype.start;
+const fixedDatabasePreflight = preflightDiagnosticDatabase;
 const observeBootStopped = DiagnosticProcessBoot.prototype.observeStopped;
 declare const bootBindingBrand: unique symbol;
 export interface StartupBootBinding {
@@ -39,6 +42,7 @@ const bootBindings = new WeakMap<
     sql: ReturnType<typeof createDiagnosticPgOwner>["sql"];
     identity: Readonly<StartupWaitingIdentity>;
     processorResourcesSha256: string;
+    prepare: () => Promise<void>;
   }
 >();
 type StartupReader = NonNullable<
@@ -480,6 +484,43 @@ export function createDiagnosticStartupExpectation(
           sql: pg.sql,
           identity,
           processorResourcesSha256: delivered.processorResourcesSha256,
+          prepare: (() => {
+            let attempted = false;
+            return (): Promise<void> => {
+              try {
+                live();
+                if (attempted) return Promise.reject(unavailable());
+                attempted = true;
+              } catch {
+                return Promise.reject(unavailable());
+              }
+              // Register the exact source-file/SQL original before invoking the fixed helper.
+              let resolveActual!: () => void,
+                rejectActual!: (error: unknown) => void;
+              const actual = new Promise<void>((resolve, reject) => {
+                resolveActual = resolve;
+                rejectActual = reject;
+              });
+              tasks.add(actual);
+              void actual.then(
+                () => tasks.delete(actual),
+                () => tasks.delete(actual),
+              );
+              const operation = (async () => {
+                await fixedDatabasePreflight(pg.sql, abort.signal, deadline);
+                live();
+                await startBoot.call(ownedBoot!);
+                live();
+              })();
+              void operation.then(resolveActual, () => {
+                // Any helper rejection can retain original FileHandle debt outside PG.
+                debt = true;
+                stop();
+                rejectActual(unavailable());
+              });
+              return foreground(actual, abort.signal);
+            };
+          })(),
         });
         // Freshness applies at redemption, not to the later independent Boot receipt.
         observationDeadline = undefined;
@@ -522,6 +563,13 @@ export function createDiagnosticStartupExpectation(
   return reader;
 }
 
+/** Fixed same-owner preflight then original Boot.start. No caller approval/resource data. */
+export function prepareDiagnosticBoot(
+  binding: StartupBootBinding,
+): Promise<void> {
+  const f = bootBindings.get(binding);
+  return f ? f.prepare() : Promise.reject(unavailable());
+}
 /** Read-only exact original capsule assertion. No SQL/capability data is returned. */
 export function assertOriginalStartupRuntimeCapsule(candidate: unknown): void {
   if (!candidate || typeof candidate !== "object") return fail();
