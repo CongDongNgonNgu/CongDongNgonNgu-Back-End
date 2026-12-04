@@ -306,9 +306,13 @@ function buildOriginalApplication(
     response?: ServerResponse,
   ): any {
     check();
+    // IncomingMessage closes when its body ends, before async authentication/response.
+    // The original live response retains this request provenance through that work.
+    const paired = http.pairs.get(req);
     if (
-      !http.requests.has(req) ||
-      (response !== undefined && http.pairs.get(req) !== response)
+      !paired || !http.responses.has(paired) || req.aborted ||
+      paired.destroyed || paired.writableEnded ||
+      (response !== undefined && paired !== response)
     )
       throw fail();
     let yes!: (value: unknown) => void, no!: (error: unknown) => void;
