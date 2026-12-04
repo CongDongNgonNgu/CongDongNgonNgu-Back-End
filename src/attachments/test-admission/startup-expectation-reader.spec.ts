@@ -37,7 +37,10 @@ jest.mock("pg", () => {
   }
   return { Pool, Client };
 });
-import { createDiagnosticStartupExpectation } from "./startup-expectation-reader";
+import {
+  createDiagnosticStartupExpectation,
+  STARTUP_EXPECTATION_SELECT,
+} from "./startup-expectation-reader";
 import { createControlledImagePlanRoot } from "../../../test/phase30/pinned-image-plan-fixture";
 import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixture";
 const create = createDiagnosticStartupExpectation as any;
@@ -223,9 +226,7 @@ it("uses fixed exact SELECT and returns one original inert delivery only after o
     { task, raw } = await tx(o, [selected(o)]),
     token = await task;
   expect(raw.queries[0].text).toBe("BEGIN READ ONLY");
-  expect(raw.queries[3].text).toContain(
-    "FROM phase30_test_execution.startup_expectations",
-  );
+  expect(raw.queries[3].text).toBe(STARTUP_EXPECTATION_SELECT);
   expect(raw.queries[3].values).toContain(o.identity().waitingNonce);
   expect(raw.queries[4].text).toBe("COMMIT");
   expect(raw.release).toHaveBeenCalledTimes(1);

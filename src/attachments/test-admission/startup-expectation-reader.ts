@@ -115,7 +115,7 @@ function canonical(value: unknown): number {
   return n;
 }
 // Exact reviewed proposed table shape. Installation is external and never performed here.
-const select = `SELECT jsonb_build_object(
+export const STARTUP_EXPECTATION_SELECT = `SELECT jsonb_build_object(
  'schema',e.schema,'waitingNonce',e.waiting_nonce::text,'runId',e.run_id::text,
  'activationId',e.activation_id::text,'sourceSha',e.source_sha,'manifestSha256',e.manifest_sha256,
  'service',e.service,'branch',e.branch,
@@ -370,7 +370,7 @@ export function createDiagnosticStartupExpectation(
           live();
           const started = performance.now();
           const result = await client.query(
-            select,
+            STARTUP_EXPECTATION_SELECT,
             fields.map((k) => identity[k]),
           );
           live();
