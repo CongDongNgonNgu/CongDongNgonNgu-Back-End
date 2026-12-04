@@ -156,7 +156,7 @@ it("does not grant closure when original first open reentrantly starts final pha
     f.restore();
   }
 });
-it.each(["construct", "ambiguous-scratch"])(
+it.each(["construct", "ambiguous-scratch", "large-node", "large-node-abort"])(
   "constructs genuine processors or retains allocation uncertainty (%s; synthetic IO, not kernel proof)",
   async (mode) => {
     const hash = (bytes: Buffer) =>
@@ -164,6 +164,12 @@ it.each(["construct", "ambiguous-scratch"])(
       sourceSha = "a".repeat(40),
       content = Buffer.from("approved-model-package"),
       pin = { bytes: content.length, sha256: hash(content) };
+    const nodeContent = mode.startsWith("large-node")
+      ? Buffer.alloc(8 * 1024 * 1024 + 7, 65)
+      : content;
+    const nodePin = { bytes: nodeContent.length, sha256: hash(nodeContent) };
+    let nodeReads = 0,
+      nodeBytes = 0;
     const abort = new AbortController(),
       inspector = jest
         .spyOn(DiagnosticProcessBoot.prototype, "inspectProcessorResources")
@@ -188,7 +194,9 @@ it.each(["construct", "ambiguous-scratch"])(
       jest.spyOn(fs, "open").mockImplementation(async (file) => {
         const bytes = String(file).endsWith("resources.json")
           ? descriptor
-          : content;
+          : String(file) === process.execPath
+            ? nodeContent
+            : content;
         return {
           stat: async () => ({
             isFile: () => true,
@@ -209,6 +217,11 @@ it.each(["construct", "ambiguous-scratch"])(
             const size = Math.min(length, Math.max(0, bytes.length - at));
             bytes.copy(buffer, 0, at, at + size);
             reads++;
+            if (String(file) === process.execPath) {
+              nodeReads++;
+              nodeBytes += size;
+              if (mode === "large-node-abort" && size) abort.abort();
+            }
             return { bytesRead: size, buffer };
           },
           close: async () => {},
@@ -246,7 +259,7 @@ it.each(["construct", "ambiguous-scratch"])(
           JSON.stringify({
             format: 1,
             sourceSha,
-            node: pin,
+            node: nodePin,
             image: {
               entry: api.RESOURCE_IMAGE,
               sharpVersion: "0.35.5",
@@ -280,7 +293,22 @@ it.each(["construct", "ambiguous-scratch"])(
         expect(owner.snapshot().state).toBe("UNKNOWN");
         return;
       }
+      if (mode === "large-node-abort") {
+        await expect(owner.load()).rejects.toThrow();
+        const receipt = await owner.finishResourcePhase();
+        expect(owner.inspectClosure(receipt)).toBe(
+          "OWNED_PROCESSOR_RESOURCE_PHASE_CLOSED",
+        );
+        expect(nodeReads).toBe(1);
+        expect(jest.mocked(fs.mkdtemp)).not.toHaveBeenCalled();
+        return;
+      }
       const result = await owner.load();
+      if (mode === "large-node") {
+        expect(nodeBytes).toBe(nodeContent.length);
+        // Bound repeated full-manifest checks for an executable-sized input.
+        expect(nodeReads).toBeLessThanOrEqual(16);
+      }
       expect(result.imageProcessor).toBeInstanceOf(Image);
       expect(result.videoProcessor).toBeInstanceOf(Video);
       expect(reads).toBeGreaterThan(30);
