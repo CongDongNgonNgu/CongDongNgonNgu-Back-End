@@ -403,7 +403,6 @@ function buildOriginalApplication(
     const cfg = buildConfiguration(validateEnvironment(process.env));
     if (
       cfg.app.environment !== "test" ||
-      cfg.auth.persistence !== "postgres" ||
       cfg.providers.storage !== "r2" ||
       cfg.attachments.enabled ||
       cfg.attachments.image ||
@@ -534,6 +533,7 @@ function buildOriginalApplication(
         { provide: ConfigService, useValue: new ConfigService(cfg) },
         {
           provide: IDENTITY_REPOSITORY,
+          // This fixed TEST leaf binds identity to its original guarded SQL owner.
           useValue: new PostgresIdentityRepository(capsule.sql),
         },
         SessionService,

@@ -258,6 +258,8 @@ async function until(check: () => boolean) {
 }
 it.each([
   "active",
+  "active-memory",
+  "active-default",
   "stop-load",
   "flags-load",
   "stop-init",
@@ -362,7 +364,9 @@ it.each([
             return result;
           });
       }
-      if (scenario === "bad-config") process.env.AUTH_PERSISTENCE = "memory";
+      if (scenario === "bad-config") process.env.STORAGE_PROVIDER = "disabled";
+      if (scenario === "active-memory") process.env.AUTH_PERSISTENCE = "memory";
+      if (scenario === "active-default") delete process.env.AUTH_PERSISTENCE;
       owner = await startup.startDiagnosticRuntime({
         activation: {
           expectedSourceSha: f.activation.expectedSourceSha!,
@@ -385,7 +389,7 @@ it.each([
         expect(() => owner.inspectClosure(failed)).toThrow();
         return;
       }
-      if (scenario !== "active") {
+      if (!["active", "active-memory", "active-default"].includes(scenario)) {
         await until(() =>
           scenario === "stop-init" ? initEntered : model.resourceLoads === 1,
         );
