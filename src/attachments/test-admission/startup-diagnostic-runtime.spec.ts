@@ -1,3 +1,38 @@
+/** Driver-model only: callback/close events below are synthetic. HTTP remains stock Node. */
+jest.mock("pg", () => {
+  class Client extends require("node:events").EventEmitter {
+    release = () => {};
+    connect(cb: any) {
+      queueMicrotask(() => cb());
+    }
+    query(_text: any, _values: any, cb: any) {
+      queueMicrotask(() => cb(undefined, { rowCount: 0, rows: [] }));
+    }
+    end(cb?: any) {
+      queueMicrotask(() => {
+        this.emit("end");
+        cb?.();
+      });
+      return Promise.resolve();
+    }
+  }
+  class Pool extends require("node:events").EventEmitter {
+    clients: any[] = [];
+    constructor(readonly config: any) {
+      super();
+    }
+    connect(cb: any) {
+      const c = new this.config.Client();
+      this.clients.push(c);
+      c.connect(() => cb(undefined, c, () => {}));
+    }
+    end(cb: any) {
+      for (const c of this.clients) c.end();
+      queueMicrotask(() => cb());
+    }
+  }
+  return { Pool, Client };
+});
 import { createServer, request, Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as startup from "./startup-expectation-reader";
@@ -6,7 +41,7 @@ import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixtu
 const crypto: typeof import("node:crypto") = require("node:crypto");
 const start = (options?: unknown) =>
   (startup as any).startDiagnosticRuntime(options);
-/** Genuine PG owner/driver + stock HTTP Server. No SQL/poll/provider work is invoked.
+/** Genuine PG owner with before-capture driver model + stock HTTP Server. No network/provider work.
  * Process descriptors/clock are explicitly synthetic TEST fixtures, NOT clean/deployed boot. */
 const keys = [
   "NODE_ENV",
@@ -144,7 +179,7 @@ it("genuine capsule serves waiting health on one original Server and logs saniti
   expect(owner).not.toHaveProperty("server");
   expect(listen).toHaveBeenCalledTimes(1);
   expect(owner.snapshot().reader.pg).toMatchObject({
-    clientsCreated: 0,
+    clientsCreated: 1,
     pendingOriginalTasks: 0,
   });
   expect((await get(p, "/api/v1/health")).status).toBe(200);
@@ -171,7 +206,7 @@ it("genuine capsule serves waiting health on one original Server and logs saniti
   expect(() => owner.inspectClosure({ ...closure })).toThrow();
   expect(owner.snapshot().reader.pg).toMatchObject({
     state: "CLOSED",
-    clientsCreated: 0,
+    clientsCreated: 1,
     endAcknowledged: true,
   });
 });
@@ -214,7 +249,7 @@ it("terminal stop returns only after original HTTP and genuine empty PG owner cl
   expect(owner.snapshot()).toMatchObject({
     state: "CLOSED",
     http: { state: "CLOSED", sockets: 0, requests: 0, responses: 0 },
-    reader: { pg: { state: "CLOSED", clientsCreated: 0 } },
+    reader: { pg: { state: "CLOSED", clientsCreated: 1, clientsEnded: 1 } },
   });
 });
 

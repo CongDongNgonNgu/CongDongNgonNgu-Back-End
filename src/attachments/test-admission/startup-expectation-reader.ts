@@ -2,6 +2,9 @@ import { preflightDiagnosticDatabase } from "./diagnostic-database-preflight";
 import {
   createOriginalDiagnosticHttpRuntime,
   type OriginalStartupRuntimeCapsule,
+  type OriginalStartupApplicationCapsule,
+  type OriginalDiagnosticApplication,
+  promoteOriginalDiagnosticHttpRuntime,
 } from "./diagnostic-http-runtime";
 import {
   DiagnosticProcessBoot,
@@ -24,8 +27,16 @@ const OriginalBoot = DiagnosticProcessBoot;
 const restrictBootDeadline = restrictDiagnosticBootDeadline;
 const stopBoot = DiagnosticProcessBoot.prototype.stop;
 const startBoot = DiagnosticProcessBoot.prototype.start;
+const activateBoot = DiagnosticProcessBoot.prototype.activate;
+const bootIdentity = DiagnosticProcessBoot.prototype.identity;
+const bootState = Object.getOwnPropertyDescriptor(
+  DiagnosticProcessBoot.prototype,
+  "state",
+)!.get!;
 const fixedDatabasePreflight = preflightDiagnosticDatabase;
 const observeBootStopped = DiagnosticProcessBoot.prototype.observeStopped;
+const observeBootClose =
+  DiagnosticProcessBoot.prototype.observeRunShutdownClose;
 declare const bootBindingBrand: unique symbol;
 export interface StartupBootBinding {
   readonly [bootBindingBrand]: true;
@@ -54,11 +65,25 @@ interface ReaderOriginal {
   identity: Readonly<StartupWaitingIdentity>;
   signal: AbortSignal;
   live: () => void;
+  pg: ReturnType<typeof createDiagnosticPgOwner>;
+  deadline: () => number;
+  applicationJoined: boolean;
 }
 // Only the genuine factory below writes these maps; no public registration/redeemer.
 const privateReaderOriginals = new WeakMap<object, ReaderOriginal>();
 const startupCapsules = new WeakMap<object, ReaderOriginal>();
+const applicationCapsules = new WeakMap<
+  object,
+  {
+    original: ReaderOriginal;
+    waiting: OriginalStartupRuntimeCapsule;
+    binding: StartupBootBinding;
+    boot: DiagnosticProcessBoot;
+    ticket: import("./diagnostic-process-boot").DiagnosticCompositionTicket;
+  }
+>();
 const createWaitingOwner = createOriginalDiagnosticHttpRuntime;
+const promoteApplication = promoteOriginalDiagnosticHttpRuntime;
 const waitingOwners = new Set<object>();
 const unavailable = (): Error => Error("TEST_STARTUP_EXPECTATION");
 const fail = (): never => {
@@ -538,11 +563,31 @@ export function createDiagnosticStartupExpectation(
       final ??= Promise.allSettled([...tasks]).then(async () => {
         if (ownedBoot) {
           const stoppedBoot = await observeBootStopped.call(ownedBoot);
-          if (stoppedBoot.state === "DEBT") debt = true;
+          if (
+            stoppedBoot.uncertain ||
+            (stoppedBoot.state === "DEBT" &&
+              (!stoppedBoot.compositionExported ||
+                !privateReaderOriginals.get(reader)?.applicationJoined))
+          )
+            debt = true;
           // Exported users are not joined by Boot task bookkeeping. Keep this owner retained.
-          if (stoppedBoot.compositionExported) {
+          if (
+            stoppedBoot.compositionExported &&
+            !privateReaderOriginals.get(reader)?.applicationJoined
+          ) {
             debt = true;
             return fail();
+          }
+        }
+        // Old stopped receipts intentionally do not cover a later admitted cleanup close.
+        const closing = ownedBoot
+          ? observeBootClose.call(ownedBoot)
+          : undefined;
+        if (closing) {
+          try {
+            await closing;
+          } catch {
+            debt = true;
           }
         }
         const receipt = await pg.finishResourcePhase();
@@ -559,6 +604,9 @@ export function createDiagnosticStartupExpectation(
     identity,
     signal: abort.signal,
     live,
+    pg,
+    deadline: () => deadline,
+    applicationJoined: false,
   });
   return reader;
 }
@@ -577,11 +625,27 @@ export function assertOriginalStartupRuntimeCapsule(candidate: unknown): void {
   if (!f || privateReaderOriginals.get(f.reader) !== f) return fail();
   f.live();
 }
+/** Exact private application provenance only; no mutable resource access or registration. */
+export function assertOriginalStartupApplicationCapsule(
+  candidate: unknown,
+): void {
+  if (!candidate || typeof candidate !== "object") return fail();
+  const fact = applicationCapsules.get(candidate);
+  if (
+    !fact ||
+    startupCapsules.get(fact.waiting) !== fact.original ||
+    bootBindings.get(fact.binding)?.boot !== fact.boot ||
+    privateReaderOriginals.get(fact.original.reader) !== fact.original
+  )
+    return fail();
+  fact.original.live();
+  if (bootState.call(fact.boot) !== "ACTIVE") return fail();
+}
 declare const waitingClosureBrand: unique symbol;
 export interface DiagnosticWaitingClosure {
   readonly [waitingClosureBrand]: true;
 }
-/** Connected WAITING source cut only: no polling, schema preflight, Nest, Boot or providers. */
+/** Fixed diagnostic assembly; no caller receipt, app, handler, pool, or activation callback. */
 export async function startDiagnosticRuntime(
   options?: StartupExpectationOptions,
 ) {
@@ -597,6 +661,8 @@ export async function startDiagnosticRuntime(
   });
   startupCapsules.set(capsule, f);
   let http: ReturnType<typeof createOriginalDiagnosticHttpRuntime> | undefined;
+  let application: OriginalDiagnosticApplication | undefined;
+  let loop: Promise<void> = Promise.resolve();
   let receipt: DiagnosticWaitingClosure | undefined,
     debt = false,
     stopStarted = false;
@@ -624,12 +690,19 @@ export async function startDiagnosticRuntime(
       const actual = (async () => {
         // A synchronous factory can stop before returning its original HTTP owner.
         await construction;
+        await Promise.allSettled([loop]);
+        if (application) {
+          const closed = await application.stop();
+          application.inspectClosure(closed);
+          f.applicationJoined = true;
+        }
         if (http) {
           const closed = await http.stop();
           http.inspectClosure(closed);
         }
         await reader.finishResourcePhase();
         receipt = Object.freeze({}) as DiagnosticWaitingClosure;
+        process.removeListener("SIGTERM", onTerm);
         waitingOwners.delete(retained);
         return receipt;
       })();
@@ -640,6 +713,10 @@ export async function startDiagnosticRuntime(
     }
     return originalClosure;
   }
+  const onTerm = () => {
+    void stop();
+  };
+  process.once("SIGTERM", onTerm);
   f.signal.addEventListener(
     "abort",
     () => {
@@ -668,6 +745,87 @@ export async function startDiagnosticRuntime(
     });
     if (Buffer.byteLength(log) > 2048) return fail();
     console.info(log);
+    // Pre-enroll the private polling/promotion lifetime before its first dispatch.
+    let loopDone!: () => void;
+    loop = new Promise<void>((resolve) => {
+      loopDone = resolve;
+    });
+    const pause = () =>
+      new Promise<void>((resolve) => {
+        if (f.signal.aborted) {
+          resolve();
+          return;
+        }
+        const done = () => {
+          clearTimeout(timer);
+          f.signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(
+          done,
+          Math.max(0, Math.min(250, f.deadline() - performance.now())),
+        );
+        f.signal.addEventListener("abort", done, { once: true });
+        if (f.signal.aborted) done();
+      });
+    const polling = (async () => {
+      let token: StartupExpectationDelivery | null = null;
+      while (!token) {
+        f.live();
+        token = await reader.read();
+        if (!token) await pause();
+      }
+      f.live();
+      const claim = reader.claimBoot(token);
+      await prepareDiagnosticBoot(claim.binding);
+      f.live();
+      const identity = bootIdentity.call(claim.boot);
+      if (!identity) return fail();
+      const bootLog = JSON.stringify({
+        kind: "DIAGNOSTIC_BOOT_WAITING",
+        identity,
+      });
+      if (Buffer.byteLength(bootLog) > 2048) return fail();
+      console.info(bootLog);
+      let ticket:
+        import("./diagnostic-process-boot").DiagnosticCompositionTicket | null =
+        null;
+      while (!ticket) {
+        f.live();
+        ticket = await activateBoot.call(claim.boot);
+        if (!ticket) await pause();
+      }
+      f.live();
+      const binding = bootBindings.get(claim.binding)!;
+      const appCapsule: OriginalStartupApplicationCapsule = Object.freeze({
+        waiting: capsule,
+        binding: claim.binding,
+        boot: claim.boot,
+        ticket,
+        sql: f.sql,
+        processorResourcesSha256: binding.processorResourcesSha256,
+        signal: f.signal,
+        deadline: f.deadline(),
+        identity: f.identity,
+        pg: f.pg,
+      });
+      applicationCapsules.set(appCapsule, {
+        original: f,
+        waiting: capsule,
+        binding: claim.binding,
+        boot: claim.boot,
+        ticket,
+      });
+      assertOriginalStartupApplicationCapsule(appCapsule);
+      application = promoteApplication(appCapsule);
+      await application.ready;
+      assertOriginalStartupApplicationCapsule(appCapsule);
+    })();
+    void polling.then(loopDone, () => {
+      if (!f.signal.aborted) debt = true;
+      loopDone();
+      void stop();
+    });
     return Object.freeze({
       identity: () => f.identity,
       snapshot: () =>
@@ -679,7 +837,9 @@ export async function startDiagnosticRuntime(
                 ? "CLOSED"
                 : f.signal.aborted
                   ? "STOPPING"
-                  : "WAITING",
+                  : application?.snapshot().state === "ACTIVE"
+                    ? "ACTIVE"
+                    : "WAITING",
           http: http!.snapshot(),
           reader: reader.snapshot(),
         }),

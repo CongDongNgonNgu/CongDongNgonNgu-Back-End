@@ -864,6 +864,11 @@ it("connected runtime stop joins real HTTP close before original modeled PG end 
     runtime = await (
       require("./startup-expectation-reader") as any
     ).startDiagnosticRuntime(input());
+    // Polling is now automatic: acknowledge its ORIGINAL absent-row transaction first.
+    const raw = deliver();
+    await query(raw,0);await query(raw,1);await query(raw,2);
+    await query(raw,3,[]);await query(raw,4);
+    await until(()=>raw.release.mock.calls.length===1);
     let endReached!: () => void;
     const actualEnd = new Promise<void>((resolve) => {
       endReached = resolve;
@@ -887,6 +892,7 @@ it("connected runtime stop joins real HTTP close before original modeled PG end 
     const acknowledge = driver.pools[0].endCallback;
     driver.pools[0].endCallback = undefined;
     acknowledge();
+    raw.emit("end");
     const receipt = await original;
     expect(runtime.inspectClosure(receipt)).toBe(
       "OWNED_DIAGNOSTIC_WAITING_CLOSED",

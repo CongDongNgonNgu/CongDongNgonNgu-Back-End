@@ -1310,6 +1310,8 @@ it.each(["ACK", "UNKNOWN"])(
     await reached(() => query.mock.calls.some((c) => c[0] === "COMMIT"));
     expect(b.state).toBe("STOPPING");
     expect(b.closeRunForShutdown()).toBe(task);
+    expect(typeof (b as any).observeRunShutdownClose).toBe("function");
+    expect((b as any).observeRunShutdownClose()).toBe(task);
     let settled = false;
     void task.then(
       () => (settled = true),

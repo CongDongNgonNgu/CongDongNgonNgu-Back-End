@@ -994,6 +994,10 @@ export class DiagnosticProcessBoot {
     );
     return original;
   }
+  /** Read-only exact original cleanup lifetime, independent of an earlier stopped receipt. */
+  observeRunShutdownClose(): Promise<void> | undefined {
+    return facts(this).cleanupClose;
+  }
   /** Resolves only on original stopped task settlement. Does not join composition users. */
   observeStopped(): Promise<Readonly<DiagnosticBootStopped>> {
     const f = facts(this);
