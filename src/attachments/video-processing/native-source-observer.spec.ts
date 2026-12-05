@@ -60,3 +60,10 @@ it.each([Infinity, "999999999999999"])("rejects raw global deadline %s before an
     expect(gate).not.toHaveBeenCalled();
   } finally { for (const factory of factories) factory.mockRestore(); }
 });
+
+it('early source timer callbacks retain the same absolute deadline', async () => {
+  jest.useFakeTimers(); const timers=jest.spyOn(global,'setTimeout');
+  const observer=native.createSourceProbeObserver(config()), invocation=observer.prepare({...options(),deadline:performance.now()+500});
+  try {const callback=timers.mock.calls[0][0] as ()=>void;jest.advanceTimersByTime(400);callback();expect(observer.state(invocation)).toBe('ISSUED');jest.advanceTimersByTime(101);const receipt=await observer.observeOriginal(invocation);expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');}
+  finally {observer.retire(invocation);timers.mockRestore();jest.useRealTimers();}
+});
