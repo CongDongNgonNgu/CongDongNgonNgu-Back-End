@@ -506,7 +506,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
-      const hash = createHash("sha256"), buffer = Buffer.alloc(65536), chunks: Buffer[] = [];
+      const hash = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, info.size + 1)), chunks: Buffer[] = [];
       let size = 0;
       for (;;) {
         live(f);
@@ -529,7 +529,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     f.sourceFiles.add(handle);
     const info = await handle.stat();
     if (!info.isFile() || info.size !== pin.bytes) return unavailable();
-    const digest = createHash("sha256"), buffer = Buffer.alloc(65536);
+    const digest = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, pin.bytes));
     let at = 0;
     while (at < pin.bytes) {
       live(f);

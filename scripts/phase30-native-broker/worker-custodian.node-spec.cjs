@@ -13,6 +13,7 @@ const ENV = Object.freeze({
   LC_ALL: "C",
 });
 const modes = [
+  "short-original-read",
   "slow-worker-admission",
   "worker-admission-expiry",
   "source",
@@ -208,6 +209,8 @@ async function init(args) {
       assert.notEqual(fixture.ino, base.ino);
     }
     const originalOpen = fsp.open;
+    let originalReadCalls=0,maximumReadRequest=0;
+    if(mode === "short-original-read") fsp.open=async function(file,...rest){const handle=await originalOpen.call(this,file,...rest);if(file===process.execPath){const read=handle.read.bind(handle);handle.read=(buffer,offset,length,position)=>{originalReadCalls++;maximumReadRequest=Math.max(maximumReadRequest,length);return read(buffer,offset,Math.min(length,32768),position);};}return handle;};
     let releaseClose,
       actualHandleClose = false,
       closeSeen = false;
@@ -302,7 +305,7 @@ async function init(args) {
     const receipt = await manager.observeOriginal(h),
       closure = manager.inspectClosure(h, receipt);
     assert.equal(manager.hasUnsettled(h), false);
-    if (["source", "nonroot-source", "slow-worker-admission"].includes(mode)) {
+    if (["source", "nonroot-source", "slow-worker-admission", "short-original-read"].includes(mode)) {
       assert.equal(failed, false);
       assert.equal(result.state, "SOURCE_VALIDATED_PENDING_NATIVE");
       assert.equal(result.next, "SOURCE_PROBE");
@@ -329,6 +332,7 @@ async function init(args) {
         assert.equal(closure, "NO_WORKER_FORK");
       else assert.equal(closure, "OWNED_WORKER_REAPED");
     }
+    if(mode === "short-original-read"){assert.ok(originalReadCalls>=Math.ceil(fs.statSync(process.execPath).size/32768)+1);assert.ok(maximumReadRequest>32768&&maximumReadRequest<=1048576);}
     if (mode === "pending-handle-close") assert.equal(actualHandleClose, true);
     assert.deepEqual(
       fs
@@ -347,7 +351,7 @@ async function init(args) {
       closure,
       failed,
       brokerGates,
-      workerGates,
+      workerGates, originalReadCalls, maximumReadRequest,
       originalObserved: true,
       parentSha256: manifest.parentSha256,
       role: "NODE_WORKER_SOURCE_VALIDATION",

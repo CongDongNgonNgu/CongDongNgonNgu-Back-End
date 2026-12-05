@@ -376,7 +376,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
-      const hash = createHash("sha256"), buffer = Buffer.alloc(65536), chunks: Buffer[] = [];
+      const hash = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, info.size + 1)), chunks: Buffer[] = [];
       let size = 0;
       for (;;) {
         live(f);
