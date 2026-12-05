@@ -98,14 +98,21 @@ async function main(){
  const temporary=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(temporary,'phase30-preflight-cost-')),created=[],directories=[];
  try{
   const host=hostReports(),variants={};
-  for(const size of [4096,65536]){const dir=path.join(root,String(size));fs.mkdirSync(dir);directories.push(dir);
+  for(const size of [4096,65536,'canonical']){const dir=path.join(root,String(size));fs.mkdirSync(dir);directories.push(dir);
    for(const entry of canonical){let b=entry.bytes;if(entry.name==='native-version-core.h'&&size===65536){const s=b.toString('ascii'),anchor='unsigned char buffer[4096];';if(s.split(anchor).length!==2)throw Error('MEASUREMENT_EXPERIMENT_ANCHOR');b=Buffer.from(s.replace(anchor,'unsigned char buffer[65536];'),'ascii');}const target=path.join(dir,entry.name);fs.writeFileSync(target,b,{flag:'wx'});created.push(target);}
    const code=path.join(dir,'measurement.c'),executable=path.join(dir,'measurement');fs.writeFileSync(code,wrapper,{flag:'wx'});created.push(code);const result=spawnSync('/usr/bin/cc',['-std=c11','-D_FORTIFY_SOURCE=2','-O2','-Wall','-Wextra','-Werror','-Wpedantic',code,'-o',executable],{env:environment,shell:false,encoding:'utf8',timeout:10000,maxBuffer:8192});if(fs.existsSync(executable))created.push(executable);if(result.error||result.status!==0||result.signal)throw Error('MEASUREMENT_COMPILE:'+result.stderr);variants[size]=executable;
+  }
+  const canonicalObservations=[];
+  for(const input of inputs)for(const branch of ['regular','pipe']){
+   const sample={tool:input.tool,...await measure(variants.canonical,input.file,input.pin,input.bytes,branch)},chunks=Math.ceil(input.pin.bytes/65536);
+   const actual=sample.preadCalls,expected=branch==='regular'?2*chunks+1:chunks;
+   if(actual!==expected||branch==='regular'&&sample.readCalls!==0)throw Error('AssertionError CANONICAL_COPY_READ_BUDGET tool:'+input.tool+' branch:'+branch+' actual: '+actual+' expected: '+expected);
+   canonicalObservations.push(sample);
   }
   const observations=[];
   for(const size of [4096,65536,65536,4096])for(const input of inputs)for(const branch of ['regular','pipe'])observations.push({bufferBytes:size,tool:input.tool,...await measure(variants[size],input.file,input.pin,input.bytes,branch)});
   for(const sample of observations){const chunks=Math.ceil(pins[sample.tool].bytes/sample.bufferBytes);if(sample.inputBranch==='regular'?(sample.preadCalls!==2*chunks+1||sample.readCalls!==0):(sample.preadCalls!==chunks||sample.readCalls<chunks+1))throw Error('MEASUREMENT_COPY_AUDIT_COUNTS');}
-  console.log(JSON.stringify({kind:'PHASE30_PREFLIGHT_COST_MEASUREMENT',node:process.version,platform:process.platform,arch:process.arch,sourceSha:process.env.GITHUB_SHA??null,hostReports:host,copyAudit:{baselineHeaderSha256:sha(canonical.find(x=>x.name==='native-version-core.h').bytes),experimentalHeaderSha256:sha(fs.readFileSync(path.join(root,'65536','native-version-core.h'))),wrapperSha256:sha(Buffer.from(wrapper)),order:'ABBA_4096_65536_65536_4096_EACH_TWO_PINNED_TOOLS_REGULAR_AND_PIPE',observations,cache:'OS_CACHE_NOT_RESET',scope:'EXACT_SEALED_IMAGE_FUNCTION_ONLY_NO_EXECUTION_ADMISSION_OR_API',productionChanged:false},limitations:['Linux runner is not Render CPU quota','No full pipeline or runtime acceptance','Lifetime maxRSS includes process initialization','Experimental64KiB copy exists only in disposable source fixture'] }));
+  console.log(JSON.stringify({kind:'PHASE30_PREFLIGHT_COST_MEASUREMENT',node:process.version,platform:process.platform,arch:process.arch,sourceSha:process.env.GITHUB_SHA??null,hostReports:host,copyAudit:{baselineHeaderSha256:sha(canonical.find(x=>x.name==='native-version-core.h').bytes),experimentalHeaderSha256:sha(fs.readFileSync(path.join(root,'65536','native-version-core.h'))),wrapperSha256:sha(Buffer.from(wrapper)),order:'ABBA_4096_65536_65536_4096_EACH_TWO_PINNED_TOOLS_REGULAR_AND_PIPE',canonicalObservations,canonicalMaximumAuditChunkBytes:65536,observations,cache:'OS_CACHE_NOT_RESET',scope:'EXACT_SEALED_IMAGE_FUNCTION_ONLY_NO_EXECUTION_ADMISSION_OR_API',productionChanged:false},limitations:['Linux runner is not Render CPU quota','No full pipeline or runtime acceptance','Lifetime maxRSS includes process initialization','Experimental64KiB copy exists only in disposable source fixture'] }));
  }finally{
   if(path.dirname(root)!==temporary||!path.basename(root).startsWith('phase30-preflight-cost-')||fs.realpathSync(root)!==root)throw Error('MEASUREMENT_CLEANUP_SCOPE');
   for(const file of created.reverse())fs.unlinkSync(file);for(const dir of directories.reverse())fs.rmdirSync(dir);fs.rmdirSync(root);
