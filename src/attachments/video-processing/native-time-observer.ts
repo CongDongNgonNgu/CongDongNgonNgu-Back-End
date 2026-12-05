@@ -62,6 +62,7 @@ interface Challenge { nonce: string; clockUs: number; guardUs: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
   state: NativeTimeState;
+  began: number;
   signal: AbortSignal;
   deadline: number;
   admittedDeadline: number;
@@ -136,7 +137,16 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     return f ?? unavailable();
   };
   function reject(f: Facts, code: Failure) {
-    if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
+    if (!f.rejected) {
+      f.rejected = true;
+      if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+        // Closed enums/booleans/timing only; no exception, protocol record or input.
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_NATIVE_VERSION_FAILURE", command: kind, code, state: f.state,
+          elapsedMs: Math.floor(performance.now() - f.began), expired: performance.now() >= f.admittedDeadline,
+          brokerSpawnIntent: f.spawnIntent, commandPermitIntent: f.permitIntent, nativeStarted: f.nativeStarted })); } catch { /* Observation cannot alter original retirement. */ }
+      }
+      f.result.reject(error(code));
+    }
   }
   function closeBroker(f: Facts): Promise<void> {
     if (f.brokerClose) return f.brokerClose;
@@ -446,7 +456,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (!(raw.signal instanceof AbortSignal) || raw.signal.aborted || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline) || raw.deadline <= now ||
           typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
       const f: Facts = {
-        state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
+        state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
         admittedDeadline: Math.min(raw.deadline, now + 1000),
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
