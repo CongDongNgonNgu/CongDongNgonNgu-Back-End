@@ -3,7 +3,7 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["binding-copy-abort", "binding-audit-abort", "binding-copy-expiry", "binding-audit-expiry", "slow-broker-admission", "slow-command-admission", "broker-gate-expiry", "command-gate-expiry", "starved-command-expiry", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command", "success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending", "sequence-success", "sequence-denied-ffmpeg", "sequence-denied-ffprobe", "sequence-time-late"]);
+const modes = Object.freeze(["ffmpeg-audit-backpressure-abort", "binding-copy-abort", "binding-audit-abort", "binding-copy-expiry", "binding-audit-expiry", "slow-broker-admission", "slow-command-admission", "broker-gate-expiry", "command-gate-expiry", "starved-command-expiry", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command", "success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending", "sequence-success", "sequence-denied-ffmpeg", "sequence-denied-ffprobe", "sequence-time-late"]);
 const compileFlags = Object.freeze({ "one-second-native-cap": "NATIVE_TIME_TEST_HOLD_EXEC", "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN", "sequence-time-late": "NATIVE_TIME_TEST_LATE_COMPLETION" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -166,9 +166,19 @@ async function namespaceInit(args, supervisor = false) {
         return child;
       };
     }
+    let heldAudit,releaseAudit,auditBytes=0,auditEnd=false,auditChildClosed=false;
+    const auditDigest=crypto.createHash('sha256');
+    if(mode==='ffmpeg-audit-backpressure-abort'){
+      const originalSpawn=childProcess.spawn;
+      childProcess.spawn=(...args)=>{const child=originalSpawn(...args);if(args[0]==='/proc/self/fd/7'){
+        heldAudit=child.stdio[4];const resume=heldAudit.resume.bind(heldAudit);heldAudit.pause();heldAudit.resume=()=>heldAudit;
+        heldAudit.on('data',chunk=>{auditBytes+=chunk.length;auditDigest.update(chunk);});heldAudit.once('end',()=>{auditEnd=true;});
+        releaseAudit=()=>{heldAudit.resume=resume;resume();};heldAudit.read(0);child.once('close',()=>{auditChildClosed=true;});
+      }return child;};
+    }
     const factory = tool === "time" ? createNativeTimeObserver : tool === "ffmpeg" ? createFfmpegVersionObserver : createFfprobeVersionObserver;
     const observer = factory({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
-    const extended = ["slow-broker-admission", "slow-command-admission", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command"].includes(mode);
+    const extended = ["ffmpeg-audit-backpressure-abort", "slow-broker-admission", "slow-command-admission", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command"].includes(mode);
     const expiresInGate = ["broker-gate-expiry", "command-gate-expiry", "starved-command-expiry"].includes(mode);
     const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : extended ? 5000 : expiresInGate ? 500 : 800);
     let brokerCalls = 0, commandCalls = 0, releaseGate;
@@ -184,6 +194,14 @@ async function namespaceInit(args, supervisor = false) {
     const foreground = observer.run(invocation).then(value => ({ ok: true, version: value.version }), e => ({ ok: false, code: e.message }));
     const until = async state => { const bound = performance.now() + 500; while (observer.state(invocation) !== state) { if (performance.now() >= bound) throw Error("STATE_" + state); await new Promise(resolve => setTimeout(resolve, 1)); } };
     let retainedPendingGate = false, retainedAfterForeground = false;
+    if(mode==='ffmpeg-audit-backpressure-abort'){
+      const bound=performance.now()+1500;while(!heldAudit||heldAudit.readableLength===0){if(performance.now()>=bound)throw Error('AUDIT_NOT_BUFFERED');await new Promise(resolve=>setTimeout(resolve,1));}
+      await new Promise(resolve=>setTimeout(resolve,40));const bufferedBytes=heldAudit.readableLength;abort.abort();const result=await foreground;
+      await new Promise(resolve=>setTimeout(resolve,30));const retainedAfterForeground=!originalSettled&&!auditChildClosed&&observer.hasUnsettled(invocation);
+      releaseAudit();const receipt=await original,pin=require(path.join(root,'source/native-identity.js')).MINIMAL_NATIVE.ffmpeg;
+      const completeAudit=auditEnd&&auditBytes===pin.bytes&&auditDigest.digest('hex')===pin.sha256;
+      return finish(true,{result,bufferedBytes,retainedAfterForeground,completeAudit,kind:observer.inspectClosure(invocation,receipt),brokerCalls,commandCalls,unsettled:observer.hasUnsettled(invocation)});
+    }
     if (mode === "pending-gate-abort") {
       await until("COMMAND_GATE"); abort.abort();
       const result = await foreground;
@@ -214,7 +232,7 @@ async function namespaceInit(args, supervisor = false) {
     let resources;if(result.ok){resources=observer.resourceObservation(invocation,closure);const scratch=observer.scratchObservation(invocation,closure);if(scratch.nativeBytes<1||Object.values(scratch).reduce((a,b)=>a+b,0)>67108864)throw Error("SCRATCH_OBSERVATION");if(resources.selfPeakBytes<1||resources.rootPeakBytes<1)throw Error("RESOURCE_POSITIVE");}
     finish(true, { resources, result, kind: observer.inspectClosure(invocation, closure), retainedAfterForeground, brokerCalls, commandCalls, unsettled: observer.hasUnsettled(invocation), uid: process.getuid(), parentPid: process.pid });
   } catch (e) {
-    finish(false, { harnessError: typeof e?.message === "string" && /^STATE_[A-Z_]+$/.test(e.message) ? e.message : "ORIGINAL_PARENT_OBSERVER" });
+    finish(false, { harnessError: typeof e?.message === "string" && /^(?:STATE_|AUDIT_)[A-Z_]+$/.test(e.message) ? e.message : "ORIGINAL_PARENT_OBSERVER" });
   }
 }
 if (process.argv[2] === "--namespace-init" || process.argv[2] === "--observer-init") namespaceInit(process.argv.slice(3), process.argv[2] === "--observer-init");
@@ -353,6 +371,7 @@ else {
     assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stdout + " " + result.stderr); assert.equal(result.stderr, "");
     assert.equal(result.stdout.trim().split("\n").length, 1); return JSON.parse(result.stdout);
   }
+  test('cancelled large native audit remains original-owned until the paused transport drains',()=>{const r=run('ffmpeg-audit-backpressure-abort');assert.equal(r.result.ok,false);assert.equal(r.result.code,'PROCESSING_CANCELLED');assert.ok(r.bufferedBytes>0);assert.equal(r.retainedAfterForeground,true);assert.equal(r.completeAudit,true);assert.equal(r.kind,'NO_COMMAND_FORK');assert.equal(r.brokerCalls,1);assert.equal(r.commandCalls,0);assert.equal(r.unsettled,false);});
   for(const mode of ["binding-copy-expiry","binding-audit-expiry","binding-copy-abort","binding-audit-abort"])test("parent expiry/abort retains original preparation until same transport drains: "+mode,()=>{const r=run(mode);assert.equal(r.result.ok,false);assert.equal(r.result.code,mode.endsWith("-abort")?"PROCESSING_CANCELLED":"PROCESSING_TIMEOUT");assert.equal(r.retainedAfterForeground,true);assert.equal(r.successorDenied,true);assert.deepEqual(r.calls,["BROKER"]);assert.equal(r.kind,"NO_COMMAND_FORK");assert.equal(r.unsettled,false);});
   for (const mode of ["slow-broker-admission", "slow-command-admission"]) test("actual native version with modeled admission beyond1s: " + mode, () => {
     const r=run(mode); assert.equal(r.result.ok,true); assert.equal(r.kind,"COMMAND_CLOSED"); assert.equal(r.brokerCalls,1); assert.equal(r.commandCalls,1); assert.equal(r.unsettled,false);

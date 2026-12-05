@@ -152,7 +152,7 @@ static int sealed_image(int input, int audit, size_t maximum, bool executable, b
   int memory = memfd_create("phase30-pinned-image", flags);
   if (memory < 0) unknown("EXEC_MEMFD_UNAVAILABLE");
   size_t copied = 0;
-  unsigned char buffer[4096];
+  unsigned char buffer[65536];
   for (;;) {
     fresh();
     if (!regular) wait_fd(input, POLLIN | POLLHUP);
