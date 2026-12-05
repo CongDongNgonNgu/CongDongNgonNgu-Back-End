@@ -201,7 +201,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     )
       throw unavailable();
     const digest = createHash("sha256"),
-      buffer = Buffer.alloc(65536);
+      buffer = Buffer.alloc(Math.min(1048576, st.size));
     let at = 0;
     while (at < st.size) {
       check(f);

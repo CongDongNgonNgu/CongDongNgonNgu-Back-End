@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "early-timer" | "slow-admission" | "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
+  stage: "large-node-reads" | "large-node-short-reads" | "large-node-truncated" | "large-node-appended" | "large-node-corrupt" | "large-node-expiry" | "large-node-abort" | "early-timer" | "slow-admission" | "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -161,7 +161,9 @@ async function completedMockWorker(
       mime: "video/mp4",
     });
   const originalValidate = mp4.validateMp4Structure;
-  const nodeBytes = Buffer.from("node-original"),
+  const largeNode = stage.startsWith("large-node-");
+  const noDispatch = ["source-alias","large-node-truncated","large-node-appended","large-node-corrupt","large-node-expiry","large-node-abort"].includes(stage);
+  const nodeBytes = largeNode ? Buffer.alloc(2621440,78) : Buffer.from("node-original"),
     entryBytes = Buffer.from("entry-original"),
     brokerBytes = Buffer.from("broker-original"),
     graphBytes = Buffer.from("graph-original");
@@ -183,7 +185,7 @@ async function completedMockWorker(
   let clock = 100,
     fd = 100,
     spawned = 0;
-  let sourceWritten = false, sourceReadOnly = false, permitDeadline: number | undefined;
+  let sourceWritten = false, sourceReadOnly = false, permitDeadline: number | undefined, nodeReadCalls=0, nodeEofReads=0, nodeMaxRead=0;
   Object.defineProperty(process, "platform", {
     value: "linux",
     configurable: true,
@@ -237,14 +239,20 @@ async function completedMockWorker(
             offset: number,
             length: number,
             position: number,
-          ) => ({
-            bytesRead: data.copy(
-              b,
-              offset,
-              position,
-              Math.min(data.length, position + length),
-            ),
-          }),
+          ) => {
+            if(file===process.execPath&&largeNode){
+              if(position===data.length&&length===1)nodeEofReads++;else{nodeReadCalls++;nodeMaxRead=Math.max(nodeMaxRead,length);}
+              if(stage==='large-node-expiry')clock=10001;
+              if(stage==='large-node-abort')controller.abort();
+              if(stage==='large-node-appended'&&position===data.length){b[offset]=1;return {bytesRead:1};}
+              if(stage==='large-node-truncated'&&position>=1310720)return {bytesRead:0};
+              const cap=stage==='large-node-short-reads'?32768:length;
+              const count=data.copy(b,offset,position,Math.min(data.length,position+cap));
+              if(stage==='large-node-corrupt'&&position===0&&count)b[offset]^=1;
+              return {bytesRead:count};
+            }
+            return {bytesRead:data.copy(b,offset,position,Math.min(data.length,position+length))};
+          },
           close: async () => {},
           writeFile: async () => { if (sourceFile) sourceWritten = true; },
           chmod: async () => { if (sourceFile) sourceReadOnly = true; },
@@ -416,15 +424,15 @@ async function completedMockWorker(
       manager.releaseCleanup(h);
     }
     const receipt = await manager.observeOriginal(h);
-    expect(manager.inspectClosure(h, receipt)).toBe(stage === "source-alias" ? "NO_BROKER_DISPATCH" : "OWNED_WORKER_REAPED");
+    expect(manager.inspectClosure(h, receipt)).toBe(noDispatch ? "NO_BROKER_DISPATCH" : "OWNED_WORKER_REAPED");
     expect(manager.hasUnsettled(h)).toBe(false);
-    if (stage === "source-alias") expect(() => manager.scratchSnapshot(h)).toThrow();
+    if (noDispatch) expect(() => manager.scratchSnapshot(h)).toThrow();
     else expect(manager.scratchSnapshot(h)).toEqual({ sourceBytes: input.length, uniqueFiles: 1 });
-    if (stage === "zero-resources" || stage === "source-alias") expect(() => manager.resourceObservation(h, receipt)).toThrow();
+    if (stage === "zero-resources" || noDispatch) expect(() => manager.resourceObservation(h, receipt)).toThrow();
     else expect(manager.resourceObservation(h, receipt)).toEqual({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 });
     expect(() => manager.resourceObservation(h, { ...receipt })).toThrow();
-    expect(spawned).toBe(stage === "source-alias" ? 0 : 1);
-    return {...result,permitDeadline};
+    expect(spawned).toBe(noDispatch ? 0 : 1);
+    return {...result,permitDeadline,nodeReadCalls,nodeEofReads,nodeMaxRead};
   } finally {
     for (const spy of spies.reverse()) spy.mockRestore();
     for (const [key, value] of Object.entries(descriptors)) {
@@ -473,3 +481,7 @@ it.each([true,false])('limits worker failure diagnostics to exact TEST metadata 
 it('worker admission waiting consumes remaining time without subtracting it twice from the permit',async()=>{const result=await completedMockWorker('slow-admission');expect(result.ok).toBe(true);expect(result.permitDeadline).toBe(1098000);});
 
 it('an early worker timer callback cannot retire before the current absolute deadline',async()=>{expect((await completedMockWorker('early-timer')).ok).toBe(true);});
+
+it('verifies the complete2.5MiB Node image with bounded batched reads and a separate EOF probe',async()=>{const r=await completedMockWorker('large-node-reads');expect(r.ok).toBe(true);expect(r.nodeReadCalls).toBeLessThanOrEqual(4);expect(r.nodeMaxRead).toBeLessThanOrEqual(1048576);expect(r.nodeEofReads).toBe(1);});
+it('complete verification still accepts genuine partial original reads',async()=>{const r=await completedMockWorker('large-node-short-reads');expect(r.ok).toBe(true);expect(r.nodeReadCalls).toBe(80);expect(r.nodeEofReads).toBe(1);});
+it.each(['large-node-truncated','large-node-appended','large-node-corrupt','large-node-expiry','large-node-abort'] as const)('rejects %s without later dispatch or fabricated closure',async mode=>{expect((await completedMockWorker(mode)).ok).toBe(false);});
