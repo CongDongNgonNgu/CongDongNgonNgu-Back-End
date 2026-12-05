@@ -13,6 +13,8 @@ const ENV = Object.freeze({
   LC_ALL: "C",
 });
 const modes = [
+  "slow-worker-admission",
+  "worker-admission-expiry",
   "source",
   "nonroot-source",
   "worker-stderr",
@@ -234,7 +236,7 @@ async function init(args) {
     const gate = new Promise((r) => {
       releaseGate = r;
     });
-    const deadline = performance.now() + 2500;
+    const deadline = performance.now() + (mode === "slow-worker-admission" ? 4000 : mode === "worker-admission-expiry" ? 1000 : 2500);
     const h = manager.prepare(Buffer.from(manifest.source, "base64"), {
       owner: {},
       signal: controller.signal,
@@ -246,6 +248,7 @@ async function init(args) {
       },
       admitWorker: async () => {
         workerGates++;
+        if (["slow-worker-admission", "worker-admission-expiry"].includes(mode)) await sleep(1800);
         if (mode === "deny-worker" || mode === "pending-handle-close")
           throw Error("DENIED");
         if (mode === "pending-gate") await gate;
@@ -279,6 +282,10 @@ async function init(args) {
       assert.equal(manager.hasUnsettled(h), true);
       releaseGate();
     }
+    if (mode === "worker-admission-expiry") {
+      await until(() => workerGates === 1); await until(() => foreground);
+      assert.equal(observed, false); assert.equal(manager.hasUnsettled(h), true);
+    }
     if (mode === "pending-handle-close") {
       await until(() => closeSeen && workerGates === 1);
       await sleep(80);
@@ -295,7 +302,7 @@ async function init(args) {
     const receipt = await manager.observeOriginal(h),
       closure = manager.inspectClosure(h, receipt);
     assert.equal(manager.hasUnsettled(h), false);
-    if (mode === "source" || mode === "nonroot-source") {
+    if (["source", "nonroot-source", "slow-worker-admission"].includes(mode)) {
       assert.equal(failed, false);
       assert.equal(result.state, "SOURCE_VALIDATED_PENDING_NATIVE");
       assert.equal(result.next, "SOURCE_PROBE");
@@ -313,6 +320,7 @@ async function init(args) {
       } else if (
         [
           "deny-worker",
+          "worker-admission-expiry",
           "pending-handle-close",
           "pending-gate",
           "abort",
@@ -439,6 +447,7 @@ else {
           fs.readFileSync(path.join(dist, name)),
         );
       let main = entry;
+      if (mode === "slow-worker-admission") main = Buffer.concat([Buffer.from("setTimeout(()=>{},1000);\n"), entry]);
       if (mode === "worker-stderr")
         main = Buffer.concat([
           Buffer.from('process.stderr.write("diagnostic");\n'),

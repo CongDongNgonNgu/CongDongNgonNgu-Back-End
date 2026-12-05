@@ -60,3 +60,20 @@ it.each([Infinity, "999999999999999"])("rejects raw global deadline %s before an
     expect(gate).not.toHaveBeenCalled();
   } finally { for (const factory of factories) factory.mockRestore(); }
 });
+
+it('early source timer callbacks retain the same absolute deadline', async () => {
+  jest.useFakeTimers(); const timers=jest.spyOn(global,'setTimeout');
+  const observer=native.createSourceProbeObserver(config()), invocation=observer.prepare({...options(),deadline:performance.now()+500});
+  try {const callback=timers.mock.calls[0][0] as ()=>void;jest.advanceTimersByTime(400);callback();expect(observer.state(invocation)).toBe('ISSUED');jest.advanceTimersByTime(101);const receipt=await observer.observeOriginal(invocation);expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');}
+  finally {observer.retire(invocation);timers.mockRestore();jest.useRealTimers();}
+});
+
+it.each(['enabled','disabled','logger-throws'])('reports one bounded original source failure (%s)',async mode=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{if(mode==='logger-throws')throw Error('private logger detail');});jest.useFakeTimers();
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=mode==='disabled'?'other':'srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';
+  const observer=native.createSourceDecodeObserver(config()),invocation=observer.prepare({...options(),deadline:performance.now()+500});jest.advanceTimersByTime(501);
+  const receipt=await observer.observeOriginal(invocation);expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');await expect(observer.run(invocation)).rejects.toThrow();observer.retire(invocation);
+  if(mode==='disabled')expect(output).not.toHaveBeenCalled();else{expect(output).toHaveBeenCalledTimes(1);expect(JSON.parse(output.mock.calls[0][0])).toEqual({kind:'DIAGNOSTIC_NATIVE_SOURCE_FAILURE',command:'SOURCE_DECODE',code:'PROCESSING_TIMEOUT',state:'ISSUED',elapsedMs:expect.any(Number),expired:true,brokerSpawnIntent:false,commandPermitIntent:false,nativeStarted:false});}
+ }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();jest.useRealTimers();}
+});

@@ -98,10 +98,11 @@ function deferred<T>() {
   void promise.catch(() => {});
   return { promise, resolve, reject };
 }
-interface Challenge { nonce: string; clockUs: number; guardUs: number }
+interface Challenge { nonce: string; clockUs: number; guardUs: number; receivedAt: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
   state: NativeSourceState;
+  began: number;
   signal: AbortSignal;
   deadline: number;
   admittedDeadline: number;
@@ -225,7 +226,15 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     return f ?? unavailable();
   };
   function reject(f: Facts, code: Failure) {
-    if (!f.rejected) { f.rejected = true; f.result.reject(error(code)); }
+    if (!f.rejected) {
+      f.rejected = true;
+      if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_NATIVE_SOURCE_FAILURE", command: kind, code, state: f.state,
+          elapsedMs: Math.floor(performance.now() - f.began), expired: performance.now() >= f.admittedDeadline,
+          brokerSpawnIntent: f.spawnIntent, commandPermitIntent: f.permitIntent, nativeStarted: f.nativeStarted })); } catch { /* Observation cannot alter original retirement. */ }
+      }
+      f.result.reject(error(code));
+    }
   }
   function closeBroker(f: Facts): Promise<void> {
     if (f.brokerClose) return f.brokerClose;
@@ -274,14 +283,21 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
     if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
+  function armDeadline(f: Facts): void {
+    clearTimeout(f.timer);
+    f.timer = setTimeout(() => {
+      if (f.state === "CLOSED" || f.sealed) return;
+      if (performance.now() < f.admittedDeadline) armDeadline(f);
+      else retire(f, "PROCESSING_TIMEOUT");
+    }, Math.max(1, Math.ceil(f.admittedDeadline - performance.now())));
+  }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
     if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
     // Each original admission can only narrow this invocation, including foreground lifetime.
     if (value < f.admittedDeadline) {
       f.admittedDeadline = value;
-      clearTimeout(f.timer);
-      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+      armDeadline(f);
     }
     return value;
   }
@@ -352,7 +368,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       try { value = await pending; } finally { f.gatePending = false; finalize(f); }
       const limit = checkLimit(value, f);
       const c = f.challenge, now = performance.now();
-      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - now) * 1000 - 2000));
+      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - c.receivedAt) * 1000 - 2000));
       if (!Number.isSafeInteger(mapped) || mapped <= 0 || now >= limit) return unavailable();
       live(f);
       if (performance.now() >= limit || !f.control || f.control.destroyed || f.control.writableEnded) return unavailable();
@@ -380,7 +396,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (f.challenge || !Number.isSafeInteger(raw.clockUs) || !Number.isSafeInteger(raw.guardUs) ||
           (raw.clockUs as number) <= 0 || (raw.guardUs as number) <= (raw.clockUs as number) ||
           raw.uid !== process.getuid?.() || raw.gid !== process.getgid?.() || raw.parentPid !== process.pid) return unavailable();
-      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number };
+      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number, receivedAt: performance.now() };
       void commandGate(f);
       return;
     }
@@ -602,7 +618,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (parentArtifact && (artifactInvocation || now >= parentArtifact.deadline)) return unavailable();
       artifactInvocation = true;
       const f: Facts = {
-        state: "ISSUED", signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
+        state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admittedDeadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admitBroker: raw.admitBroker as NativeSourcePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeSourcePreparation["admitCommand"],
         closure: deferred<NativeSourceClosure>(), result: deferred<Readonly<NativeSourceResult>>(),
@@ -617,7 +633,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
         stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
       };
       f.abort = () => retire(f, "PROCESSING_CANCELLED");
-      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(f.deadline - performance.now())));
+      armDeadline(f);
       f.signal.addEventListener("abort", f.abort, { once: true });
       const invocation = Object.freeze({}) as NativeSourceInvocation;
       invocations.set(invocation, f);

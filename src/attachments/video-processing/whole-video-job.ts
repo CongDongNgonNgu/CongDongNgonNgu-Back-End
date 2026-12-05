@@ -129,6 +129,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         configuration: { ...native, source: f.input, sourceSha256: sourceHash }, admitBroker: f.options.admitNativeBroker, admitCommand: f.options.admitNativeCommand });
       let normalization: Readonly<NativeNormalizeResult> | undefined, thumbnail: Readonly<NativeThumbnailResult> | undefined;
       for (let index = 0; index < 10; index++) {
+        const commandBegan = performance.now();
         sequence = index; stage = "NATIVE_COMMAND";
         check(f);
         observeMemory(f);
@@ -141,6 +142,12 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         check(f);
         observeMemory(f);
         observeScratch(f);
+        if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+          // Verified original closure and resource bounds only; never overall API headroom.
+          try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_COMMAND_CLOSED", sequence,
+            elapsedMs: Math.floor(performance.now() - began), commandElapsedMs: Math.floor(performance.now() - commandBegan),
+            combinedObservedJobPeakBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak, resourceScope: "WORKER_AND_SERIAL_NATIVE_NOT_API" })); } catch { /* Observation cannot alter original custody. */ }
+        }
         if (sequence === 3 && (!("sourceSha256" in result) || result.sourceSha256 !== sourceHash || !result.probe ||
             result.probe.width !== source.metadata.width || result.probe.height !== source.metadata.height || result.probe.frameRate !== source.metadata.frameRate)) throw unavailable();
         if (sequence === 5) {

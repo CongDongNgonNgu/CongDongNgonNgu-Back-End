@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
+  stage: "early-timer" | "slow-admission" | "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -183,7 +183,7 @@ async function completedMockWorker(
   let clock = 100,
     fd = 100,
     spawned = 0;
-  let sourceWritten = false, sourceReadOnly = false;
+  let sourceWritten = false, sourceReadOnly = false, permitDeadline: number | undefined;
   Object.defineProperty(process, "platform", {
     value: "linux",
     configurable: true,
@@ -198,6 +198,8 @@ async function completedMockWorker(
   });
   const now = jest.spyOn(performance, "now").mockImplementation(() => clock);
   const spies: jest.SpyInstance[] = [now];
+  const earlyTimers=stage === "early-timer" ? jest.spyOn(global,"setTimeout") : undefined;
+  if(earlyTimers) spies.push(earlyTimers);
   try {
     if (stage === "resource-abort-independent") {
       // Foreground abort must settle its own resource wait independently of
@@ -305,8 +307,10 @@ async function completedMockWorker(
         const control = new Writable({
           write(chunk: any, _encoding: any, done: any) {
             done();
+            if (chunk.toString().startsWith("PERMIT")) permitDeadline=Number(chunk.toString().trim().split(" ").at(-1));
             if (chunk.toString().startsWith("PERMIT"))
               Promise.resolve().then(() => {
+                if(earlyTimers) (earlyTimers.mock.calls[0][0] as ()=>void)();
                 if (readiness) { permitted = true; acknowledge(); return; }
                 if (stage === "batched-resources") {
                   const batch = Buffer.from(Array.from({length:20},(_,i)=>JSON.stringify({kind:"NODE_WORKER",sequence:0,nonce:"a".repeat(64),status:"WORKER_RESOURCE_SAMPLE",selfPeakBytes:(100+i)*1024,rootPeakBytes:(1024+i)*1024})+"\n").join(""));
@@ -378,7 +382,7 @@ async function completedMockWorker(
         signal: controller.signal,
         deadline: 10000,
         admitBroker: async () => (stage === "broker-cleanup" ? 200 : 1000),
-        admitWorker: async () => (stage === "on-time" ? 900 : 200),
+        admitWorker: async () => {if(stage === "slow-admission") clock=150; return stage === "on-time" ? 900 : 200;},
       });
     const foreground = manager.run(h).then(
       (value: any) => ({ ok: true, value }),
@@ -420,7 +424,7 @@ async function completedMockWorker(
     else expect(manager.resourceObservation(h, receipt)).toEqual({ selfPeakBytes: 1048576, rootPeakBytes: 32 * 1048576 });
     expect(() => manager.resourceObservation(h, { ...receipt })).toThrow();
     expect(spawned).toBe(stage === "source-alias" ? 0 : 1);
-    return result;
+    return {...result,permitDeadline};
   } finally {
     for (const spy of spies.reverse()) spy.mockRestore();
     for (const [key, value] of Object.entries(descriptors)) {
@@ -465,3 +469,7 @@ it.each([true,false])('limits worker failure diagnostics to exact TEST metadata 
   expect(manager.hasUnsettled(h)).toBe(false);
  }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;io.mockRestore();output.mockRestore();}
 });
+
+it('worker admission waiting consumes remaining time without subtracting it twice from the permit',async()=>{const result=await completedMockWorker('slow-admission');expect(result.ok).toBe(true);expect(result.permitDeadline).toBe(1098000);});
+
+it('an early worker timer callback cannot retire before the current absolute deadline',async()=>{expect((await completedMockWorker('early-timer')).ok).toBe(true);});
