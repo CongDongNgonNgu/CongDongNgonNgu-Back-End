@@ -84,6 +84,12 @@ jobs:
       - name: Package checksum-pinned TEST native processors
         run: npm run build:attachments -- --download
 
+      - name: Isolated preflight cost measurement - no native execution
+        timeout-minutes: 1
+        run: node scripts/phase30-native-broker/preflight-cost.cjs
+        env:
+          PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/dist/attachments/processors
+
       - name: Explicit source-pinned broker package and ABI inspection
         timeout-minutes: 3
         shell: bash
