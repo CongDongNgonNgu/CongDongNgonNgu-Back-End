@@ -30,11 +30,32 @@ const wrapper=`#define _GNU_SOURCE
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-static uint64_t measured_reads, measured_preads, measured_writes, measured_polls;
-static ssize_t measured_read(int fd, void *b, size_t n) { measured_reads++; return read(fd,b,n); }
-static ssize_t measured_pread(int fd, void *b, size_t n, off_t at) { measured_preads++; return pread(fd,b,n,at); }
-static ssize_t measured_write(int fd, const void *b, size_t n) { measured_writes++; return write(fd,b,n); }
-static int measured_poll(struct pollfd *p, nfds_t n, int wait) { measured_polls++; return poll(p,n,wait); }
+static uint64_t measured_reads, measured_preads, measured_writes, measured_polls, measured_partial_writes, measured_audit_eagain, measured_audit_poll_timeouts;
+static ssize_t measured_read(int fd, void *b, size_t n) { measured_reads++;
+#ifdef PHASE30_MEASUREMENT_PARTIAL_IO
+  if (n > 997) n=997;
+#endif
+  return read(fd,b,n); }
+static ssize_t measured_pread(int fd, void *b, size_t n, off_t at) { measured_preads++;
+#ifdef PHASE30_MEASUREMENT_PARTIAL_IO
+  if (n > 997) n=997;
+#endif
+  return pread(fd,b,n,at); }
+static ssize_t measured_write(int fd, const void *b, size_t n) { measured_writes++; const size_t requested=n;
+#ifdef PHASE30_MEASUREMENT_PARTIAL_IO
+  if (n > 251) n=251;
+#endif
+  ssize_t result=write(fd,b,n);
+  if (result > 0 && (size_t)result < requested) measured_partial_writes++;
+  if (fd == 3 && result < 0 && errno == EAGAIN) measured_audit_eagain++;
+  return result; }
+static int measured_poll(struct pollfd *p, nfds_t n, int wait) { measured_polls++; int result=poll(p,n,wait);
+  if (n == 1 && p[0].fd == 3 && (p[0].events & POLLOUT) && result == 0) { measured_audit_poll_timeouts++;
+#ifdef PHASE30_MEASUREMENT_AUDIT_HANDSHAKE
+    static bool sent; if (!sent) { const unsigned char marker=1; if (write(5,&marker,1) != 1) _exit(9); sent=true; }
+#endif
+  }
+  return result; }
 #define read measured_read
 #define pread measured_pread
 #define write measured_write
@@ -57,7 +78,7 @@ int main(int argc, char **argv) {
   if (getrusage(RUSAGE_SELF,&after) != 0 || close(image) != 0) return 5;
   int64_t user=(int64_t)(after.ru_utime.tv_sec-before.ru_utime.tv_sec)*1000000+after.ru_utime.tv_usec-before.ru_utime.tv_usec;
   int64_t system=(int64_t)(after.ru_stime.tv_sec-before.ru_stime.tv_sec)*1000000+after.ru_stime.tv_usec-before.ru_stime.tv_usec;
-  printf("{\\"elapsedUs\\":%" PRIu64 ",\\"cpuUserUs\\":%" PRId64 ",\\"cpuSystemUs\\":%" PRId64 ",\\"maxRssKiB\\":%ld,\\"readCalls\\":%" PRIu64 ",\\"preadCalls\\":%" PRIu64 ",\\"writeCalls\\":%" PRIu64 ",\\"pollCalls\\":%" PRIu64 "}\\n",ended-began,user,system,after.ru_maxrss,measured_reads,measured_preads,measured_writes,measured_polls);
+  printf("{\\"elapsedUs\\":%" PRIu64 ",\\"cpuUserUs\\":%" PRId64 ",\\"cpuSystemUs\\":%" PRId64 ",\\"maxRssKiB\\":%ld,\\"readCalls\\":%" PRIu64 ",\\"preadCalls\\":%" PRIu64 ",\\"writeCalls\\":%" PRIu64 ",\\"pollCalls\\":%" PRIu64 ",\\"partialWriteCalls\\":%" PRIu64 ",\\"auditEagainCalls\\":%" PRIu64 ",\\"auditPollTimeouts\\":%" PRIu64 "}\\n",ended-began,user,system,after.ru_maxrss,measured_reads,measured_preads,measured_writes,measured_polls,measured_partial_writes,measured_audit_eagain,measured_audit_poll_timeouts);
   return fflush(stdout)==0?0:6;
 }
 `;
@@ -69,25 +90,30 @@ function hostReports(){
  }
  return {samples,maxRssKiB:process.resourceUsage().maxRSS,scope:'FULL_REPORT_GENERATION_ONLY_NOT_WHOLE_PREFLIGHT_OR_RENDER'};
 }
-function measure(executable,file,pin,inputBytes,inputBranch){return new Promise((resolve,reject)=>{
- const child=spawn(executable,[file,inputBranch],{env:environment,shell:false,stdio:['ignore','pipe','pipe','pipe','pipe']});
- let output='',errors='',bytes=0,failure,ended=false,auditEnd=false,inputClosed=false;const digest=crypto.createHash('sha256');
+function measure(executable,file,pin,inputBytes,inputBranch,{holdAuditUntilPollTimeout=false}={}){return new Promise((resolve,reject)=>{
+ const child=spawn(executable,[file,inputBranch],{env:environment,shell:false,stdio:['ignore','pipe','pipe','pipe','pipe','pipe']});
+ let output='',errors='',bytes=0,failure,ended=false,auditEnd=false,inputClosed=false,markerBytes=0,markerEnd=false,markerClosed=false;const digest=crypto.createHash('sha256');
  const fail=code=>{failure??=Error(code);child.kill('SIGKILL');};
  const timer=setTimeout(()=>fail('MEASUREMENT_TIMEOUT'),5000);
  child.once('error',()=>fail('MEASUREMENT_SPAWN'));
  child.stdout.on('data',b=>{output+=b.toString('utf8');if(output.length>2048)fail('MEASUREMENT_OUTPUT_BOUND');});
  child.stderr.on('data',b=>{errors+=b.toString('utf8');if(errors.length>2048)fail('MEASUREMENT_ERROR_BOUND');});
  child.stdio[3].on('data',b=>{bytes+=b.length;if(bytes>pin.bytes)fail('MEASUREMENT_AUDIT_BOUND');else digest.update(b);});
+ if(holdAuditUntilPollTimeout)child.stdio[3].pause();
+ child.stdio[5].on('data',b=>{markerBytes+=b.length;if(!holdAuditUntilPollTimeout||markerBytes!==1||b[0]!==1)return fail('MEASUREMENT_AUDIT_HANDSHAKE');child.stdio[3].resume();});
+ child.stdio[5].once('end',()=>{markerEnd=true;});const markerOriginalClosed=new Promise(resolve=>child.stdio[5].once('close',()=>{markerClosed=true;resolve();}));child.stdio[5].once('error',()=>fail('MEASUREMENT_AUDIT_HANDSHAKE'));
  child.stdio[3].once('end',()=>{auditEnd=true;});
  child.stdio[3].once('error',()=>fail('MEASUREMENT_AUDIT_ERROR'));
  child.stdio[4].once('error',()=>fail('MEASUREMENT_INPUT_ERROR'));
  child.stdio[4].once('close',()=>{inputClosed=true;});
  child.stdio[4].end(inputBranch==='pipe'?inputBytes:undefined);
- child.once('close',(code,signal)=>{clearTimeout(timer);ended=true;try{
+ child.once('close',async(code,signal)=>{ended=true;try{
+  await markerOriginalClosed;clearTimeout(timer);
   if(failure)throw failure;if(code!==0||signal||errors||!auditEnd||(inputBranch==='pipe'&&!inputClosed)||bytes!==pin.bytes||digest.digest('hex')!==pin.sha256)throw Error('MEASUREMENT_AUDIT_OR_CLOSURE');
-  const value=JSON.parse(output);const keys=['elapsedUs','cpuUserUs','cpuSystemUs','maxRssKiB','readCalls','preadCalls','writeCalls','pollCalls'];
+  if(!markerEnd||!markerClosed||markerBytes!==(holdAuditUntilPollTimeout?1:0))throw Error('MEASUREMENT_AUDIT_HANDSHAKE_CLOSURE');
+  const value=JSON.parse(output);const keys=['elapsedUs','cpuUserUs','cpuSystemUs','maxRssKiB','readCalls','preadCalls','writeCalls','pollCalls','partialWriteCalls','auditEagainCalls','auditPollTimeouts'];
   if(Object.keys(value).length!==keys.length||keys.some(k=>!Number.isSafeInteger(value[k])||value[k]<0)||!value.elapsedUs||!value.maxRssKiB)throw Error('MEASUREMENT_RECEIPT');
-  resolve({...value,auditedBytes:bytes,auditedSha256:pin.sha256,auditEof:true,inputBranch,inputOriginalClosed:inputClosed,originalProcessClosed:ended,nativeExecuted:false});
+  resolve({...value,auditedBytes:bytes,auditedSha256:pin.sha256,auditEof:true,inputBranch,inputOriginalClosed:inputClosed,originalProcessClosed:ended,nativeExecuted:false,auditBackpressureHandshakeObserved:holdAuditUntilPollTimeout});
  }catch(e){reject(e);}});
  });}
 async function main(){
@@ -98,14 +124,27 @@ async function main(){
  const temporary=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(temporary,'phase30-preflight-cost-')),created=[],directories=[];
  try{
   const host=hostReports(),variants={};
-  for(const size of [4096,65536]){const dir=path.join(root,String(size));fs.mkdirSync(dir);directories.push(dir);
-   for(const entry of canonical){let b=entry.bytes;if(entry.name==='native-version-core.h'&&size===65536){const s=b.toString('ascii'),anchor='unsigned char buffer[4096];';if(s.split(anchor).length!==2)throw Error('MEASUREMENT_EXPERIMENT_ANCHOR');b=Buffer.from(s.replace(anchor,'unsigned char buffer[65536];'),'ascii');}const target=path.join(dir,entry.name);fs.writeFileSync(target,b,{flag:'wx'});created.push(target);}
-   const code=path.join(dir,'measurement.c'),executable=path.join(dir,'measurement');fs.writeFileSync(code,wrapper,{flag:'wx'});created.push(code);const result=spawnSync('/usr/bin/cc',['-std=c11','-D_FORTIFY_SOURCE=2','-O2','-Wall','-Wextra','-Werror','-Wpedantic',code,'-o',executable],{env:environment,shell:false,encoding:'utf8',timeout:10000,maxBuffer:8192});if(fs.existsSync(executable))created.push(executable);if(result.error||result.status!==0||result.signal)throw Error('MEASUREMENT_COMPILE:'+result.stderr);variants[size]=executable;
+  for(const size of [4096,65536,'canonical','canonical-partial','canonical-backpressure']){const dir=path.join(root,String(size));fs.mkdirSync(dir);directories.push(dir);
+   for(const entry of canonical){let b=entry.bytes;if(entry.name==='native-version-core.h'&&typeof size==='number'){const s=b.toString('ascii'),anchors=s.match(/unsigned char buffer\[(?:4096|65536)\];/g);if(!anchors||anchors.length!==1)throw Error('MEASUREMENT_EXPERIMENT_ANCHOR');b=Buffer.from(s.replace(anchors[0],'unsigned char buffer['+size+'];'),'ascii');}const target=path.join(dir,entry.name);fs.writeFileSync(target,b,{flag:'wx'});created.push(target);}
+   const code=path.join(dir,'measurement.c'),executable=path.join(dir,'measurement');fs.writeFileSync(code,wrapper,{flag:'wx'});created.push(code);const result=spawnSync('/usr/bin/cc',['-std=c11','-D_FORTIFY_SOURCE=2','-O2','-Wall','-Wextra','-Werror','-Wpedantic',...(size==='canonical-partial'?['-DPHASE30_MEASUREMENT_PARTIAL_IO']:size==='canonical-backpressure'?['-DPHASE30_MEASUREMENT_AUDIT_HANDSHAKE']:[]),code,'-o',executable],{env:environment,shell:false,encoding:'utf8',timeout:10000,maxBuffer:8192});if(fs.existsSync(executable))created.push(executable);if(result.error||result.status!==0||result.signal)throw Error('MEASUREMENT_COMPILE:'+result.stderr);variants[size]=executable;
+  }
+  const canonicalObservations=[];
+  for(const input of inputs)for(const branch of ['regular','pipe']){
+   const sample={tool:input.tool,...await measure(variants.canonical,input.file,input.pin,input.bytes,branch)},chunks=Math.ceil(input.pin.bytes/65536);
+   const actual=sample.preadCalls,expected=branch==='regular'?2*chunks+1:chunks;
+   if(actual!==expected||branch==='regular'&&sample.readCalls!==0)throw Error('AssertionError CANONICAL_COPY_READ_BUDGET tool:'+input.tool+' branch:'+branch+' actual: '+actual+' expected: '+expected);
+   canonicalObservations.push(sample);
+  }
+  const partialIOObservations=[],backpressureObservations=[];
+  for(const input of inputs){
+   for(const branch of ['regular','pipe']){const sample={tool:input.tool,...await measure(variants['canonical-partial'],input.file,input.pin,input.bytes,branch)};if(sample.partialWriteCalls<1)throw Error('MEASUREMENT_PARTIAL_WRITE_NOT_EXERCISED');partialIOObservations.push(sample);}
+   const sample={tool:input.tool,...await measure(variants['canonical-backpressure'],input.file,input.pin,input.bytes,'regular',{holdAuditUntilPollTimeout:true})};
+   if(sample.auditPollTimeouts<1||!sample.auditBackpressureHandshakeObserved)throw Error('MEASUREMENT_AUDIT_BACKPRESSURE_NOT_EXERCISED');backpressureObservations.push(sample);
   }
   const observations=[];
   for(const size of [4096,65536,65536,4096])for(const input of inputs)for(const branch of ['regular','pipe'])observations.push({bufferBytes:size,tool:input.tool,...await measure(variants[size],input.file,input.pin,input.bytes,branch)});
   for(const sample of observations){const chunks=Math.ceil(pins[sample.tool].bytes/sample.bufferBytes);if(sample.inputBranch==='regular'?(sample.preadCalls!==2*chunks+1||sample.readCalls!==0):(sample.preadCalls!==chunks||sample.readCalls<chunks+1))throw Error('MEASUREMENT_COPY_AUDIT_COUNTS');}
-  console.log(JSON.stringify({kind:'PHASE30_PREFLIGHT_COST_MEASUREMENT',node:process.version,platform:process.platform,arch:process.arch,sourceSha:process.env.GITHUB_SHA??null,hostReports:host,copyAudit:{baselineHeaderSha256:sha(canonical.find(x=>x.name==='native-version-core.h').bytes),experimentalHeaderSha256:sha(fs.readFileSync(path.join(root,'65536','native-version-core.h'))),wrapperSha256:sha(Buffer.from(wrapper)),order:'ABBA_4096_65536_65536_4096_EACH_TWO_PINNED_TOOLS_REGULAR_AND_PIPE',observations,cache:'OS_CACHE_NOT_RESET',scope:'EXACT_SEALED_IMAGE_FUNCTION_ONLY_NO_EXECUTION_ADMISSION_OR_API',productionChanged:false},limitations:['Linux runner is not Render CPU quota','No full pipeline or runtime acceptance','Lifetime maxRSS includes process initialization','Experimental64KiB copy exists only in disposable source fixture'] }));
+  console.log(JSON.stringify({kind:'PHASE30_PREFLIGHT_COST_MEASUREMENT',node:process.version,platform:process.platform,arch:process.arch,sourceSha:process.env.GITHUB_SHA??null,hostReports:host,copyAudit:{canonicalHeaderSha256:sha(canonical.find(x=>x.name==='native-version-core.h').bytes),fourKiBComparisonHeaderSha256:sha(fs.readFileSync(path.join(root,'4096','native-version-core.h'))),sixtyFourKiBComparisonHeaderSha256:sha(fs.readFileSync(path.join(root,'65536','native-version-core.h'))),wrapperSha256:sha(Buffer.from(wrapper)),order:'ABBA_4096_65536_65536_4096_EACH_TWO_PINNED_TOOLS_REGULAR_AND_PIPE',canonicalObservations,partialIOObservations,backpressureObservations,canonicalMaximumAuditChunkBytes:65536,observations,cache:'OS_CACHE_NOT_RESET',scope:'EXACT_SEALED_IMAGE_FUNCTION_ONLY_NO_EXECUTION_ADMISSION_OR_API',productionSourceModifiedByMeasurement:false},limitations:['Linux runner is not Render CPU quota','No full pipeline or runtime acceptance','Lifetime maxRSS includes process initialization','4KiB/64KiB comparison fixtures are disposable; canonical fixture retains the unmodified pinned source'] }));
  }finally{
   if(path.dirname(root)!==temporary||!path.basename(root).startsWith('phase30-preflight-cost-')||fs.realpathSync(root)!==root)throw Error('MEASUREMENT_CLEANUP_SCOPE');
   for(const file of created.reverse())fs.unlinkSync(file);for(const dir of directories.reverse())fs.rmdirSync(dir);fs.rmdirSync(root);
