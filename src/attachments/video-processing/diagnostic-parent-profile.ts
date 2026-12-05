@@ -1,0 +1,36 @@
+import type { VideoCommandKind } from './video-command-admission';
+import type { ArchivalVerificationObservation } from './job-archival-verification';
+export type ProfileRole=VideoCommandKind|'VIDEO_WORKER'|'WHOLE_VIDEO_WORKER';
+export type ProfilePhase='HOST'|'MANIFEST'|'FF_ARCHIVES'|'TIME_BUNDLE_AND_EXECUTABLE'|'EXECUTABLES_TIME_BUNDLE_AND_BROKER'|'BROKER_ADMISSION'|'BROKER_PREPARATION_OBSERVED'|'COMMAND_ADMISSION'|'PERMIT_EXECUTION_ORIGINAL_CLOSE'|'NODE_FILE'|'WORKER_FILE'|'BROKER_FILE'|'WORKER_GRAPH'|'SCRATCH_SETUP'|'WORKER_ADMISSION'|'PERMIT_WORKER_SOURCE_VALIDATION';
+export type ProfileOutcome='COMMAND_SUCCESS_ORIGINAL_CLOSED'|'SOURCE_VALIDATED_ORIGINAL_RETAINED'|'FOREGROUND_FAILURE';
+interface PhaseSample {phase:ProfilePhase;observedMs:number;completed:boolean}
+export interface ParentObservedProfile {phase(value:ProfilePhase):void;archive(value:ArchivalVerificationObservation):void;finish(outcome:ProfileOutcome,originalClosureObserved:boolean):void}
+const roles:readonly ProfileRole[]=['TIME_VERSION','FFMPEG_VERSION','FFPROBE_VERSION','SOURCE_PROBE','SOURCE_DECODE','NORMALIZE','OUTPUT_PROBE','OUTPUT_DECODE','THUMBNAIL','THUMBNAIL_DECODE','VIDEO_WORKER','WHOLE_VIDEO_WORKER'];
+const phases:readonly ProfilePhase[]=['HOST','MANIFEST','FF_ARCHIVES','TIME_BUNDLE_AND_EXECUTABLE','EXECUTABLES_TIME_BUNDLE_AND_BROKER','BROKER_ADMISSION','BROKER_PREPARATION_OBSERVED','COMMAND_ADMISSION','PERMIT_EXECUTION_ORIGINAL_CLOSE','NODE_FILE','WORKER_FILE','BROKER_FILE','WORKER_GRAPH','SCRATCH_SETUP','WORKER_ADMISSION','PERMIT_WORKER_SOURCE_VALIDATION'];
+const outcomes:readonly ProfileOutcome[]=['COMMAND_SUCCESS_ORIGINAL_CLOSED','SOURCE_VALIDATED_ORIGINAL_RETAINED','FOREGROUND_FAILURE'];
+const noop:ParentObservedProfile=Object.freeze({phase:()=>{},archive:()=>{},finish:()=>{}});
+export function isExactDiagnosticTest():boolean {try{return process.env.NODE_ENV==='test'&&process.env.RENDER_SERVICE_ID==='srv-dahnerh594qs73fp3420'&&process.env.RENDER_GIT_BRANCH==='dev';}catch{return false;}}
+/** No timer, async work, I/O or authority. All observation failures are inert. */
+export function createParentObservedProfile(role:ProfileRole):ParentObservedProfile {
+ if(!isExactDiagnosticTest()||!roles.includes(role))return noop;
+ let began:number;try{began=performance.now();if(!Number.isFinite(began))return noop;}catch{return noop;}
+ let emitted=false,invalid=false,truncated=false,active:ProfilePhase|undefined,last=began;
+ let archiveObservation:ArchivalVerificationObservation|'NOT_APPLICABLE'|'NOT_REACHED'=role==='TIME_VERSION'||role.endsWith('WORKER')?'NOT_APPLICABLE':'NOT_REACHED';
+ const samples:PhaseSample[]=[];
+ const clock=()=>{const now=performance.now();if(!Number.isFinite(now)||now<last){invalid=true;return null;}return now;};
+ return Object.freeze({
+  phase(value:ProfilePhase){try{if(emitted||invalid||!phases.includes(value))return;const now=clock();if(now===null)return;if(samples.length>=15){truncated=true;return;}if(active)samples.push({phase:active,observedMs:Math.floor(now-last),completed:true});active=value;last=now;}catch{invalid=true;}},
+  archive(value:ArchivalVerificationObservation){if(!emitted&&['VERIFIED_NOW','REUSED','STANDALONE_VERIFIED'].includes(value))archiveObservation=value;},
+  finish(outcome:ProfileOutcome,originalClosureObserved:boolean){try{if(emitted||invalid||!outcomes.includes(outcome)||typeof originalClosureObserved!=='boolean')return;emitted=true;const now=clock();if(now===null||!isExactDiagnosticTest())return;const complete=outcome!=='FOREGROUND_FAILURE',observed=active?[...samples,{phase:active,observedMs:Math.floor(now-last),completed:complete}]:samples;
+   console.info(JSON.stringify({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role,outcome,originalClosureObserved,archiveObservation,phases:observed,totalObservedMs:Math.floor(now-began),phasesTruncated:truncated,timeBasis:'PARENT_WALL_NOT_ISOLATED_C_OR_SQL_CPU',scope:'OBSERVATION_ONLY_NOT_AUTHORIZATION_OR_JOB_ACCEPTANCE'}));
+  }catch{/* Never change original settlement or retry a failed logger. */}},
+ });
+}
+/** API parent only. Lifetime max includes startup/earlier jobs; samples miss intervening peaks. */
+export function apiParentMemorySnapshot(){
+ const positive=(value:number)=>Number.isSafeInteger(value)&&value>0?value:null;
+ let apiCurrentRssBytes:number|null=null,apiProcessLifetimeMaxRssBytes:number|null=null;
+ try{apiCurrentRssBytes=positive(process.memoryUsage.rss());}catch{/* Missing observation stays null. */}
+ try{if(process.platform==='linux')apiProcessLifetimeMaxRssBytes=positive(process.resourceUsage().maxRSS*1024);}catch{/* No fabricated zero or peak. */}
+ return {apiCurrentRssBytes,apiProcessLifetimeMaxRssBytes,apiResourceScope:'API_PARENT_SAMPLES_LIFETIME_MAX_NOT_PER_JOB_PEAK_OR_CONTAINER_USAGE' as const};
+}

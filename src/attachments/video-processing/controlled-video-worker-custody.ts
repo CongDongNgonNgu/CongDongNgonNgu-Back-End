@@ -1,3 +1,4 @@
+import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { createHash } from "node:crypto";
 import { open, mkdtemp, rm, realpath, lstat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -82,6 +83,7 @@ function limit(value: unknown, original: number): number {
   return value;
 }
 interface Facts {
+  profile?: ParentObservedProfile;
   handle: ControlledWorkerInvocation;
   input: Buffer;
   options: ControlledWorkerPreparation;
@@ -262,9 +264,11 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     }
   }
   async function execute(f: Facts, rejectForeground: () => void) {
+    f.profile = createParentObservedProfile(whole ? "WHOLE_VIDEO_WORKER" : "VIDEO_WORKER"); f.profile.phase("HOST");
     const began = performance.now();
     let stage = "PLATFORM", reported = false;
     const failure = () => {
+      f.profile?.finish("FOREGROUND_FAILURE", false);
       if (!reported && process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
         reported = true;
         try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_WORKER_FAILURE", stage, spawnAttempted: f.spawnAttempted, uncertain: f.unknown, elapsedMs: Math.floor(performance.now() - began) })); } catch { /* Observation cannot alter retirement. */ }
@@ -277,28 +281,28 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     try {
       if (process.platform !== "linux") throw unavailable();
       check(f);
-      stage = "NODE_FILE";
+      stage = "NODE_FILE"; f.profile?.phase("NODE_FILE");
       const node = await originalFile(
         f,
         process.execPath,
         config.nodeSha256,
         128 * 1024 * 1024,
       );
-      stage = "WORKER_FILE";
+      stage = "WORKER_FILE"; f.profile?.phase("WORKER_FILE");
       const script = await originalFile(
         f,
         join(config.workerRoot, whole ? "video-processing/whole-video-worker.js" : "video-processing/controlled-video-worker.js"),
         config.workerSha256,
         65536,
       );
-      stage = "BROKER_FILE";
+      stage = "BROKER_FILE"; f.profile?.phase("BROKER_FILE");
       const broker = await originalFile(
         f,
         join(config.brokerDirectory, "phase30-worker-custodian"),
         config.brokerSha256,
         1048576,
       );
-      stage = "WORKER_GRAPH";
+      stage = "WORKER_GRAPH"; f.profile?.phase("WORKER_GRAPH");
       for (const name of graphMembers) {
         const h = await originalFile(
           f,
@@ -308,7 +312,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         );
         await close(f, h);
       }
-      stage = "SCRATCH_SETUP";
+      stage = "SCRATCH_SETUP"; f.profile?.phase("SCRATCH_SETUP");
       const root = await open(
         config.workerRoot,
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
@@ -359,10 +363,11 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       const reopened = await input.stat({ bigint: true }); check(f);
       if (!reopened.isFile() || reopened.dev !== written.dev || reopened.ino !== written.ino || reopened.nlink !== 1n || reopened.size !== written.size || (reopened.mode & 0o222n) !== 0n) throw unavailable();
       f.scratch = Object.freeze({ sourceBytes: Number(reopened.size), uniqueFiles: 1 });
-      stage = "BROKER_ADMISSION";
+      stage = "BROKER_ADMISSION"; f.profile?.phase("BROKER_ADMISSION");
       const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
       f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
       f.rescheduleDeadline?.();
+      f.profile?.phase("BROKER_PREPARATION_OBSERVED");
       check(f, deadline);
       stage = "BROKER_DISPATCH";
       f.spawnAttempted = true;
@@ -519,10 +524,12 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             )
               throw unavailable();
             const receivedAt = performance.now();
+            f.profile?.phase("WORKER_ADMISSION");
             challengeNonce = record.nonce;
             originalGate = (async () => {
               try {
                 const bound = await gate(f, f.options.admitWorker, deadline);
+                f.profile?.phase("PERMIT_WORKER_SOURCE_VALIDATION");
                 f.admittedDeadline = Math.min(f.admittedDeadline, bound);
                 f.rescheduleDeadline?.();
                 check(f, bound);
@@ -733,6 +740,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const fail = () => {
+          f.profile?.finish("FOREGROUND_FAILURE", false);
           f.resourceReady?.reject(unavailable());
           if (settled) return;
           settled = true;
@@ -779,6 +787,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
                 check(f);
                 if (!f.receipt) throw unavailable();
                 pass(result);
+                f.profile?.finish("COMMAND_SUCCESS_ORIGINAL_CLOSED", true);
               } catch {
                 fail();
               }
@@ -798,6 +807,8 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       // Neither a worker acknowledgment nor C write/flush order supplies the
       // other's facts. Keep both under the same original deadline/cancellation.
       const [source] = await Promise.all([f.session.sourceValidated(), f.resourceReady.promise]);
+      check(f);
+      f.profile?.finish("SOURCE_VALIDATED_ORIGINAL_RETAINED", false);
       check(f); return source;
     },
     validateNormalized(handle: ControlledWorkerInvocation, bytes: Buffer) { const f = facts(handle); if (!f.session) throw unavailable(); return f.session.validateNormalized(bytes); },
