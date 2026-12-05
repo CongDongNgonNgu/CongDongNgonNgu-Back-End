@@ -1,4 +1,4 @@
-import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
+import { createParentObservedProfile, isExactDiagnosticTest, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { createHash } from "node:crypto";
 import { open, mkdtemp, rm, realpath, lstat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -267,11 +267,14 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
     f.profile = createParentObservedProfile(whole ? "WHOLE_VIDEO_WORKER" : "VIDEO_WORKER"); f.profile.phase("HOST");
     const began = performance.now();
     let stage = "PLATFORM", reported = false;
-    const failure = () => {
+    let observedTerminal: {status:'WORKER_CLOSED'|'STOPPED_NO_FORK';ok:boolean;code:number;signal:number}|undefined;
+    const diagnosticState = (now:number) => { if(!Number.isFinite(now))throw Error("DIAGNOSTIC_CLOCK_UNAVAILABLE"); return {remainingOriginalBudgetMs:Math.floor(Math.min(f.options.deadline,f.admittedDeadline)-now),originalDeadlineExpired:now>=Math.min(f.options.deadline,f.admittedDeadline),cancelled:f.options.signal.aborted,resourceSampleRecords:f.resourceSamples,terminalStatus:observedTerminal?.status??'NOT_OBSERVED',terminalOk:observedTerminal?.ok??null,rootCode:observedTerminal?.code??null,rootSignal:observedTerminal?.signal??null}; };
+    type FailureObservation='EXECUTION_ERROR'|'CHILD_ERROR'|'SESSION_FAILURE'|'SESSION_IO_ERROR'|'CONTROL_STREAM_ERROR'|'OUTPUT_OR_PROTOCOL_ERROR'|'OUTPUT_STREAM_ERROR'|'LIVE_RESOURCE_LIMIT'|'WORKER_ADMISSION_FAILURE'|'WORKER_TERMINAL_REJECTED';
+    const failure = (reason:FailureObservation='EXECUTION_ERROR') => {
       f.profile?.finish("FOREGROUND_FAILURE", false);
-      if (!reported && process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+      if (!reported && isExactDiagnosticTest()) {
         reported = true;
-        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_WORKER_FAILURE", stage, spawnAttempted: f.spawnAttempted, uncertain: f.unknown, elapsedMs: Math.floor(performance.now() - began) })); } catch { /* Observation cannot alter retirement. */ }
+        try { const now=performance.now(); console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_WORKER_FAILURE", stage, reason, spawnAttempted: f.spawnAttempted, uncertain: f.unknown, elapsedMs: Math.floor(now - began), ...diagnosticState(now) })); } catch { /* Observation cannot alter retirement. */ }
       }
       f.retired = true; f.resourceReady?.reject(unavailable()); f.session?.fail(); rejectForeground();
     };
@@ -403,7 +406,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         childSignal: string | null = null;
       child.once("error", () => {
         f.unknown = true;
-        failure();
+        failure("CHILD_ERROR");
       });
       child.once("close", (code, signal) => {
         childCode = code;
@@ -425,11 +428,11 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       f.stop = stop;
       const requests = (child.stdio as readonly unknown[])[10] as Writable, thumbnail = (child.stdio as readonly unknown[])[11] as Readable;
       const extraClosed = [requests, thumbnail].map(port => new Promise<void>(resolve => port.once("close", resolve)));
-      if (f.session) f.session.attach(requests, thumbnail, () => check(f), () => { stop(); failure(); });
-      else { requests.on("error", () => { inputError = true; failure(); }); thumbnail.on("error", () => { inputError = true; failure(); }); requests.end(); thumbnail.resume(); }
+      if (f.session) f.session.attach(requests, thumbnail, () => check(f), () => { stop(); failure("SESSION_FAILURE"); });
+      else { requests.on("error", () => { inputError = true; failure("SESSION_IO_ERROR"); }); thumbnail.on("error", () => { inputError = true; failure("SESSION_IO_ERROR"); }); requests.end(); thumbnail.resume(); }
       child.stdin?.on("error", () => {
         inputError = true;
-        failure();
+        failure("CONTROL_STREAM_ERROR");
       });
       function collect(
         stream: Readable,
@@ -444,12 +447,12 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
               } catch {
                 f.unknown = true;
                 stop();
-                failure();
+                failure("OUTPUT_OR_PROTOCOL_ERROR");
               }
             });
             stream.once("error", () => {
               f.unknown = true;
-              failure();
+              failure("OUTPUT_STREAM_ERROR");
             });
             stream.once("end", resolve);
           }),
@@ -493,7 +496,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             if (record.status === "RESOURCES") f.resources = observation;
             else if (++f.resourceSamples > 128) throw unavailable();
             f.resourceSample = observation;
-            if (observation.selfPeakBytes + observation.rootPeakBytes > 201326592) { stop(); failure(); }
+            if (observation.selfPeakBytes + observation.rootPeakBytes > 201326592) { stop(); failure("LIVE_RESOURCE_LIMIT"); }
             else if (observation.selfPeakBytes > 0 && observation.rootPeakBytes > 0) f.resourceReady?.resolve();
           } else if (record.status === "CHALLENGE") {
             stage = "WORKER_ADMISSION";
@@ -547,7 +550,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
                 );
               } catch {
                 stop();
-                failure();
+                failure("WORKER_ADMISSION_FAILURE");
               }
             })();
           } else if (
@@ -581,7 +584,9 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
             )
               throw unavailable();
             terminal = record;
-            if (record.status === "STOPPED_NO_FORK" || !record.ok || record.code !== 0 || record.signal !== 0 || !f.resources || !f.resources.selfPeakBytes || !f.resources.rootPeakBytes) failure();
+            observedTerminal={status:record.status,ok:record.ok,code:record.code,signal:record.signal};
+            if(isExactDiagnosticTest()) { try { const now=performance.now();console.info(JSON.stringify({kind:'DIAGNOSTIC_VIDEO_WORKER_TERMINAL',role:whole?'WHOLE_VIDEO_WORKER':'VIDEO_WORKER',elapsedMs:Math.floor(now-began),...diagnosticState(now),originalClosureObserved:false,scope:'VALIDATED_C_TERMINAL_NOT_ORIGINAL_JOIN'})); } catch { /* No authority or original settlement from diagnostics. */ } }
+            if (record.status === "STOPPED_NO_FORK" || !record.ok || record.code !== 0 || record.signal !== 0 || !f.resources || !f.resources.selfPeakBytes || !f.resources.rootPeakBytes) failure("WORKER_TERMINAL_REJECTED");
           } else throw unavailable();
         }
         if (status.length > 2048) throw unavailable();

@@ -145,7 +145,7 @@ it("closes a prepared never-dispatched original when cancelled before run withou
 
 /** Synthetic original I/O callbacks exercise deadline admission only; not Linux proof. */
 async function completedMockWorker(
-  stage: "large-node-reads" | "large-node-short-reads" | "large-node-truncated" | "large-node-appended" | "large-node-corrupt" | "large-node-expiry" | "large-node-abort" | "early-timer" | "slow-admission" | "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
+  stage: "terminal-rejection" | "large-node-reads" | "large-node-short-reads" | "large-node-truncated" | "large-node-appended" | "large-node-corrupt" | "large-node-expiry" | "large-node-abort" | "early-timer" | "slow-admission" | "on-time" | "validation" | "cleanup" | "broker-cleanup" | "whole-retention" | "zero-resources" | "batched-resources" | "source-alias" | "resource-ready" | "resource-abort" | "resource-abort-independent",
 ) {
   const promises = require("node:fs/promises"),
     processes = require("node:child_process"),
@@ -343,8 +343,8 @@ async function completedMockWorker(
                     sequence: 0,
                     nonce: "a".repeat(64),
                     status: "WORKER_CLOSED",
-                    ok: true,
-                    code: 0,
+                    ok: stage !== "terminal-rejection",
+                    code: stage === "terminal-rejection" ? 2 : 0,
                     signal: 0,
                   }) + "\n",
                 );
@@ -473,7 +473,7 @@ it.each([true,false])('limits worker failure diagnostics to exact TEST metadata 
  try{
   process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=enabled?'srv-dahnerh594qs73fp3420':'other';process.env.RENDER_GIT_BRANCH='dev';
   const manager=create(config()),h=manager.prepare(bytes(),opts());await expect(manager.run(h)).rejects.toThrow('CONTROLLED_WORKER_UNAVAILABLE');await manager.observeOriginal(h);
-  if(enabled){expect(output).toHaveBeenCalledTimes(2);const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records[0]).toMatchObject({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role:'VIDEO_WORKER',outcome:'FOREGROUND_FAILURE',originalClosureObserved:false});const record=records[1];expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_WORKER_FAILURE',stage:process.platform==='linux'?'NODE_FILE':'PLATFORM',spawnAttempted:false,uncertain:false,elapsedMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('private');}else expect(output).not.toHaveBeenCalled();
+  if(enabled){expect(output).toHaveBeenCalledTimes(2);const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records[0]).toMatchObject({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role:'VIDEO_WORKER',outcome:'FOREGROUND_FAILURE',originalClosureObserved:false});const record=records[1];expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_WORKER_FAILURE',stage:process.platform==='linux'?'NODE_FILE':'PLATFORM',spawnAttempted:false,uncertain:false,elapsedMs:expect.any(Number),reason:'EXECUTION_ERROR',remainingOriginalBudgetMs:expect.any(Number),originalDeadlineExpired:false,cancelled:false,resourceSampleRecords:0,terminalStatus:'NOT_OBSERVED',terminalOk:null,rootCode:null,rootSignal:null});expect(JSON.stringify(record)).not.toContain('private');}else expect(output).not.toHaveBeenCalled();
   expect(manager.hasUnsettled(h)).toBe(false);
  }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;io.mockRestore();output.mockRestore();}
 });
@@ -485,3 +485,15 @@ it('an early worker timer callback cannot retire before the current absolute dea
 it('verifies the complete2.5MiB Node image with bounded batched reads and a separate EOF probe',async()=>{const r=await completedMockWorker('large-node-reads');expect(r.ok).toBe(true);expect(r.nodeReadCalls).toBeLessThanOrEqual(4);expect(r.nodeMaxRead).toBeLessThanOrEqual(1048576);expect(r.nodeEofReads).toBe(1);});
 it('complete verification still accepts genuine partial original reads',async()=>{const r=await completedMockWorker('large-node-short-reads');expect(r.ok).toBe(true);expect(r.nodeReadCalls).toBe(80);expect(r.nodeEofReads).toBe(1);});
 it.each(['large-node-truncated','large-node-appended','large-node-corrupt','large-node-expiry','large-node-abort'] as const)('rejects %s without later dispatch or fabricated closure',async mode=>{expect((await completedMockWorker(mode)).ok).toBe(false);});
+
+it.each(['normal','logger-throws'])('observes a validated worker terminal separately from original join (%s)',async mode=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]])),output=jest.spyOn(console,'info').mockImplementation(()=>{if(mode==='logger-throws')throw Error('credential-private-logger');});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const result=await completedMockWorker('on-time');expect(result.ok).toBe(true);const records=output.mock.calls.map(c=>JSON.parse(c[0])).filter(r=>r.kind==='DIAGNOSTIC_VIDEO_WORKER_TERMINAL');expect(records).toHaveLength(1);expect(records[0]).toMatchObject({role:'VIDEO_WORKER',terminalStatus:'WORKER_CLOSED',terminalOk:true,rootCode:0,rootSignal:0,originalClosureObserved:false,scope:'VALIDATED_C_TERMINAL_NOT_ORIGINAL_JOIN'});expect(Number.isFinite(records[0].remainingOriginalBudgetMs)).toBe(true);expect(JSON.stringify(records)).not.toContain('credential');
+ }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
+});
+
+it('records original validated terminal rejection without treating it as deadline expiry',async()=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]])),output=jest.spyOn(console,'info').mockImplementation(()=>{});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const result=await completedMockWorker('terminal-rejection');expect(result.ok).toBe(false);const records=output.mock.calls.map(c=>JSON.parse(c[0])),failures=records.filter(r=>r.kind==='DIAGNOSTIC_VIDEO_WORKER_FAILURE');expect(failures).toHaveLength(1);expect(failures[0]).toMatchObject({reason:'WORKER_TERMINAL_REJECTED',terminalStatus:'WORKER_CLOSED',terminalOk:false,rootCode:2,rootSignal:0,originalDeadlineExpired:false,cancelled:false});expect(failures[0].remainingOriginalBudgetMs).toBeGreaterThan(0);const terminal=records.filter(r=>r.kind==='DIAGNOSTIC_VIDEO_WORKER_TERMINAL');expect(terminal).toHaveLength(1);expect(terminal[0].originalClosureObserved).toBe(false);
+ }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
+});
