@@ -32,7 +32,8 @@ export function createJobArchivalScope(owner:object,directory:string,signal:Abor
 }
 /** Called only by the fixed admission manager, after original observer preparation. */
 export function bindJobArchivalInvocation(scope:JobArchivalScope,owner:object,invocation:object):void {
-  const value=facts(scope,owner);live(value);
+  // Identity registration is not permission to run; retain even an expired/sealed original.
+  const value=facts(scope,owner);
   if(!invocation||Object.getPrototypeOf(invocation)!==Object.prototype||!Object.isFrozen(invocation)||Reflect.ownKeys(invocation).length||bindings.has(invocation))return unavailable();
   bindings.set(invocation,value);
 }

@@ -26,7 +26,7 @@ async function namespaceInit(args, supervisor = false) {
     const executable = path.join(brokerDirectory, tool === "time" ? "native-time-broker" : "native-" + tool + "-version-broker");
     if (!fs.lstatSync(executable).isFile() || fs.realpathSync(executable) !== executable || hash(fs.readFileSync(executable)) !== brokerHash) throw Error("BROKER");
     const sourceReceipt = JSON.parse(fs.readFileSync(path.join(root, "source-receipt.json"), "utf8"));
-    const sourceNames = ["observer-harness.cjs", "source/video-resource-observation.js", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js", "source/native-identity.js", "source/native-distribution.js", "version-broker-pins.json"];
+    const sourceNames = ["observer-harness.cjs", "source/video-resource-observation.js", "source/job-archival-verification.js", "source/native-time-observer.js", "source/native-time.js", "source/native-memory.js", "source/time-version-admission.js", "source/video-command-admission.js", "source/native-identity.js", "source/native-distribution.js", "version-broker-pins.json"];
     if (Object.keys(sourceReceipt).length !== sourceNames.length) throw Error("STAGED_SOURCE_RECEIPT");
     for (const name of sourceNames) { if (!/^[a-f0-9]{64}$/.test(sourceReceipt[name]) || hash(fs.readFileSync(path.join(root, name))) !== sourceReceipt[name]) throw Error("STAGED_SOURCE_HASH"); }
     if (mode === "unprivileged" && !supervisor) {
@@ -233,7 +233,7 @@ else {
     hostNs = fs.readlinkSync("/proc/self/ns/pid");
     root = fs.mkdtempSync(path.join(os.tmpdir(), "phase30-time-parent-")); fs.chmodSync(root, 0o755);
     fs.mkdirSync(path.join(root, "source"), { mode: 0o755 });
-    const staged = { "source/video-resource-observation.js":path.join(path.dirname(timeFile),"video-resource-observation.js"), "observer-harness.cjs": __filename, "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js"), "source/time-version-admission.js": path.join(path.dirname(timeFile), "time-version-admission.js"), "source/video-command-admission.js": path.join(path.dirname(timeFile), "video-command-admission.js"), "source/native-identity.js": path.join(path.dirname(timeFile), "native-identity.js"), "source/native-distribution.js": path.join(path.dirname(timeFile), "native-distribution.js") };
+    const staged = { "source/video-resource-observation.js":path.join(path.dirname(timeFile),"video-resource-observation.js"), "observer-harness.cjs": __filename, "source/job-archival-verification.js":path.join(path.dirname(timeFile),"job-archival-verification.js"), "source/native-time-observer.js": moduleFile, "source/native-time.js": timeFile, "source/native-memory.js": path.join(path.dirname(timeFile), "native-memory.js"), "source/time-version-admission.js": path.join(path.dirname(timeFile), "time-version-admission.js"), "source/video-command-admission.js": path.join(path.dirname(timeFile), "video-command-admission.js"), "source/native-identity.js": path.join(path.dirname(timeFile), "native-identity.js"), "source/native-distribution.js": path.join(path.dirname(timeFile), "native-distribution.js") };
     const receipt = {};
     for (const [relative, original] of Object.entries(staged)) {
       const bytes = fs.readFileSync(original); receipt[relative] = hash(bytes);
