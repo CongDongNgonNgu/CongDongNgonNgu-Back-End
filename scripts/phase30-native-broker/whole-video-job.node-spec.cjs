@@ -19,10 +19,10 @@ const roles = Object.freeze([
 ]);
 const members = Object.freeze([
  'video-processing/controlled-video-processor.js','video-processing/whole-video-job.js','video-processing/whole-video-worker.js','video-processing/whole-video-worker-session.js','video-processing/whole-video-worker-protocol.js','video-processing/controlled-video-worker-custody.js',
- 'video-processing/job-archival-verification.js','video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
+ 'video-processing/diagnostic-parent-profile.js','video-processing/job-archival-verification.js','video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
  'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
 ]);
-const modes = Object.freeze(['adapter-sei','adapter-audio','adapter-denied-native','adapter-abort','adapter-source-mutation','adapter-native-unknown','adapter-worker-memory','adapter-worker-proc-failure','adapter-source-inode','whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
+const modes = Object.freeze(['whole-profile','whole-profile-denied','whole-profile-late','adapter-sei','adapter-audio','adapter-denied-native','adapter-abort','adapter-source-mutation','adapter-native-unknown','adapter-worker-memory','adapter-worker-proc-failure','adapter-source-inode','whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
 async function init(args) {
   let finished=false;
   const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(timer);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
@@ -38,7 +38,9 @@ async function init(args) {
     const scratchRoot=fs.mkdtempSync(path.join(root,'owned-job-'+mode+'-'));
     fs.chmodSync(scratchRoot,0o700);
     if(fs.realpathSync(scratchRoot)!==scratchRoot||path.dirname(scratchRoot)!==root)throw Error('OWNED_CASE_ROOT');
-    const adapterMode=mode.startsWith('adapter-'),caseMode=adapterMode?mode.replace('adapter-','whole-'):mode;
+    const profileMode=mode.startsWith('whole-profile'),diagnostics=[];
+    if(profileMode){process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';console.info=wire=>{const record=JSON.parse(wire);if(diagnostics.length>=40)throw Error('DIAGNOSTIC_BOUND');diagnostics.push(record);};}
+    const adapterMode=mode.startsWith('adapter-'),caseMode=profileMode?(mode==='whole-profile'?'whole-sei':'whole-denied-native'):adapterMode?mode.replace('adapter-','whole-'):mode;
     if(caseMode==='whole-source-inode'){
       const promises=require('node:fs/promises'),originalOpen=promises.open;
       promises.open=async(file,flags,...rest)=>{
@@ -63,7 +65,7 @@ async function init(args) {
     const gate=async phase=>{calls.push(phase);return deadline;};
     const h=manager.prepare(input,{owner,signal:controller.signal,deadline,admitWorkerBroker:()=>gate('WORKER_BROKER'),admitWorker:()=>gate('WORKER'),
       admitNativeBroker:async(ticket,request,limit)=>{calls.push('BROKER_'+request.sequence);return limit;},
-      admitNativeCommand:async(ticket,request,limit)=>{calls.push('COMMAND_'+request.sequence);if(caseMode==='whole-denied-native'&&request.sequence===8)throw Error('DENIED');if(caseMode==='whole-abort'&&request.sequence===4)controller.abort();return limit;}});
+      admitNativeCommand:async(ticket,request,limit)=>{calls.push('COMMAND_'+request.sequence);if(mode==='whole-profile-late'&&request.sequence===8){const expired=performance.now()+20;await new Promise(resolve=>setTimeout(resolve,40));return expired;}if(caseMode==='whole-denied-native'&&request.sequence===8)throw Error('DENIED');if(caseMode==='whole-abort'&&request.sequence===4)controller.abort();return limit;}});
     if(caseMode==='whole-source-mutation')input.fill(0);
     const result=await manager.run(h).then(value=>({ok:true,value}),error=>({ok:false,error:error.message}));
     if(caseMode==='whole-native-unknown'){
@@ -82,7 +84,7 @@ async function init(args) {
     if(workerFault&&calls.some(call=>call.startsWith('BROKER_')))throw Error('DISPATCH_AFTER_WORKER_RESOURCE_FAILURE');
     if(caseMode==='whole-source-inode'&&calls.length)throw Error('DISPATCH_AFTER_SOURCE_REPLACEMENT');
     const scratch=fs.readdirSync(scratchRoot).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
-    finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING'});
+    finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING',...(profileMode?{diagnostics}:{})});
   }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
 }
 if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
@@ -123,7 +125,16 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
     const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,path.join(root,'harness.cjs'),'--namespace-init',root,hostNs,mode,fixturePin],{env,shell:false,encoding:'utf8',timeout:19000,maxBuffer:32768,killSignal:'SIGKILL'});
     if(r.error||r.status!==0||r.signal||r.stderr)failed=true;
     assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.equal(r.stdout.trim().split('\n').length,1);
-    const result=JSON.parse(r.stdout),caseMode=mode.startsWith('adapter-')?mode.replace('adapter-','whole-'):mode;assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(caseMode));
+    const result=JSON.parse(r.stdout),caseMode=mode==='whole-profile'?'whole-sei':mode.startsWith('whole-profile-')?'whole-denied-native':mode.startsWith('adapter-')?mode.replace('adapter-','whole-'):mode;assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(caseMode));
+    if(mode.startsWith('whole-profile')){
+      const profiles=result.diagnostics.filter(r=>r.kind==='DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT');
+      const worker=profiles.filter(r=>r.role==='WHOLE_VIDEO_WORKER');assert.equal(worker.length,1);assert.equal(worker[0].outcome,'SOURCE_VALIDATED_ORIGINAL_RETAINED');assert.equal(worker[0].originalClosureObserved,false);
+      const native=profiles.filter(r=>r.role!=='WHOLE_VIDEO_WORKER');assert.equal(native.length,mode==='whole-profile'?10:9);
+      native.forEach((r,i)=>{const failed=mode!=='whole-profile'&&i===8;assert.equal(r.outcome,failed?'FOREGROUND_FAILURE':'COMMAND_SUCCESS_ORIGINAL_CLOSED');assert.equal(r.originalClosureObserved,!failed);if(failed)assert.equal(r.phases.at(-1).phase,'COMMAND_ADMISSION');assert.equal(r.archiveObservation,i===0?'NOT_APPLICABLE':i===1?'VERIFIED_NOW':'REUSED');});
+      for(const p of profiles){assert.equal(p.timeBasis,'PARENT_WALL_NOT_ISOLATED_C_OR_SQL_CPU');assert.equal(p.scope,'OBSERVATION_ONLY_NOT_AUTHORIZATION_OR_JOB_ACCEPTANCE');assert.equal(p.phasesTruncated,false);assert.ok(p.phases.length>0&&p.phases.length<=16);assert.ok(Number.isSafeInteger(p.totalObservedMs)&&p.totalObservedMs>=0);for(const phase of p.phases){assert.ok(Number.isSafeInteger(phase.observedMs)&&phase.observedMs>=0);assert.equal(phase.completed,p.outcome!=='FOREGROUND_FAILURE'||phase!==p.phases.at(-1));}}
+      const baseline=result.diagnostics.filter(r=>r.kind==='DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');assert.equal(baseline.length,1);assert.equal(baseline[0].stage,'BEFORE_WORKER');
+      const closed=result.diagnostics.filter(r=>r.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED');assert.equal(closed.length,mode==='whole-profile'?10:8);for(const r of [...baseline,...closed]){assert.ok(r.apiCurrentRssBytes>0);assert.ok(r.apiProcessLifetimeMaxRssBytes>0);assert.equal(r.apiResourceScope,'API_PARENT_SAMPLES_LIFETIME_MAX_NOT_PER_JOB_PEAK_OR_CONTAINER_USAGE');}
+    }
     if(caseMode==='whole-native-unknown'){assert.equal(result.retained,true);assert.equal(result.namespaceTeardown,true);}else assert.equal(result.closed,true);
   });
   after(()=>{if(!root||failed)return;assert.equal(fs.realpathSync(root),root);assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));assert.ok(path.basename(root).startsWith('phase30-whole-video-'));fs.rmSync(root,{recursive:true});});

@@ -473,7 +473,7 @@ it.each([true,false])('limits worker failure diagnostics to exact TEST metadata 
  try{
   process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=enabled?'srv-dahnerh594qs73fp3420':'other';process.env.RENDER_GIT_BRANCH='dev';
   const manager=create(config()),h=manager.prepare(bytes(),opts());await expect(manager.run(h)).rejects.toThrow('CONTROLLED_WORKER_UNAVAILABLE');await manager.observeOriginal(h);
-  if(enabled){expect(output).toHaveBeenCalledTimes(1);const record=JSON.parse(output.mock.calls[0][0]);expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_WORKER_FAILURE',stage:process.platform==='linux'?'NODE_FILE':'PLATFORM',spawnAttempted:false,uncertain:false,elapsedMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('private');}else expect(output).not.toHaveBeenCalled();
+  if(enabled){expect(output).toHaveBeenCalledTimes(2);const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records[0]).toMatchObject({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role:'VIDEO_WORKER',outcome:'FOREGROUND_FAILURE',originalClosureObserved:false});const record=records[1];expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_WORKER_FAILURE',stage:process.platform==='linux'?'NODE_FILE':'PLATFORM',spawnAttempted:false,uncertain:false,elapsedMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('private');}else expect(output).not.toHaveBeenCalled();
   expect(manager.hasUnsettled(h)).toBe(false);
  }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;io.mockRestore();output.mockRestore();}
 });

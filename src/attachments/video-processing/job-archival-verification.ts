@@ -2,6 +2,8 @@ import { isAbsolute, resolve } from 'node:path';
 
 declare const scopeBrand: unique symbol;
 export interface JobArchivalScope { readonly [scopeBrand]: true }
+/** Observation only; never accepted as an authorization proof. */
+export type ArchivalVerificationObservation="VERIFIED_NOW"|"REUSED"|"STANDALONE_VERIFIED";
 interface ScopeFacts {
   owner: object;
   directory: string;
@@ -38,23 +40,23 @@ export function bindJobArchivalInvocation(scope:JobArchivalScope,owner:object,in
   bindings.set(invocation,value);
 }
 /** The verifier is fixed observer code, never a request/worker callback or a completion claim. */
-export async function verifyJobArchives(invocation:object,directory:string,signal:AbortSignal,deadline:number,verify:()=>Promise<void>):Promise<void> {
+export async function verifyJobArchives(invocation:object,directory:string,signal:AbortSignal,deadline:number,verify:()=>Promise<void>):Promise<ArchivalVerificationObservation> {
   const value=bindings.get(invocation);
   if(typeof verify!=='function')return unavailable();
-  if(!value){const original=verify();if(!(original instanceof Promise))return unavailable();await original;return;}
+  if(!value){const original=verify();if(!(original instanceof Promise))return unavailable();await original;return "STANDALONE_VERIFIED";}
   let started=false;
   try{
     live(value);
     if(value.directory!==directory||value.signal!==signal||!Number.isFinite(deadline)||deadline>value.deadline||deadline<=performance.now())return unavailable();
     if(value.verifying)return unavailable();
-    if(value.verified)return;
+    if(value.verified)return "REUSED";
     value.verifying=true;started=true;
     const original=verify();if(!(original instanceof Promise))return unavailable();
     // Never race this original with abort/seal or replace a pending close promise.
     await original;
     live(value);
     if(performance.now()>=deadline)throw Error('PROCESSING_TIMEOUT');
-    value.verified=true;
+    value.verified=true;return "VERIFIED_NOW";
   }catch(error){value.sealed=true;throw error;}
   finally{if(started)value.verifying=false;}
 }

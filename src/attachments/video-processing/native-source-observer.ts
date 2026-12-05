@@ -1,3 +1,4 @@
+import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { verifyJobArchives } from "./job-archival-verification";
 import { strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -102,6 +103,7 @@ function deferred<T>() {
 interface Challenge { nonce: string; clockUs: number; guardUs: number; receivedAt: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
+  profile?: ParentObservedProfile;
   state: NativeSourceState;
   began: number;
   signal: AbortSignal;
@@ -229,6 +231,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
   function reject(f: Facts, code: Failure) {
     if (!f.rejected) {
       f.rejected = true;
+      f.profile?.finish("FOREGROUND_FAILURE", f.state === "CLOSED");
       if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
         try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_NATIVE_SOURCE_FAILURE", command: kind, code, state: f.state,
           elapsedMs: Math.floor(performance.now() - f.began), expired: performance.now() >= f.admittedDeadline,
@@ -352,6 +355,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (kind === "OUTPUT_PROBE" && parentArtifact && "outputProbeSucceeded" in parentArtifact) parentArtifact.outputProbeSucceeded = true;
       if (kind === "OUTPUT_DECODE" && parentArtifact && "outputDecodeSucceeded" in parentArtifact) parentArtifact.outputDecodeSucceeded = true;
       f.result.resolve(observed);
+      f.profile?.finish("COMMAND_SUCCESS_ORIGINAL_CLOSED", true);
     }
     else reject(f, resourceExceeded?"PROCESSING_MEMORY_LIMIT": f.signal.aborted ? "PROCESSING_CANCELLED" : expired ? "PROCESSING_TIMEOUT" : "PROCESSING_INVALID");
   }
@@ -361,6 +365,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     f.commandGateStarted = true;
     try {
       live(f);
+      f.profile?.phase("COMMAND_ADMISSION");
       f.state = "COMMAND_GATE";
       f.gatePending = true;
       const pending = f.admitCommand();
@@ -368,6 +373,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       let value: unknown;
       try { value = await pending; } finally { f.gatePending = false; finalize(f); }
       const limit = checkLimit(value, f);
+      f.profile?.phase("PERMIT_EXECUTION_ORIGINAL_CLOSE");
       const c = f.challenge, now = performance.now();
       const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - c.receivedAt) * 1000 - 2000));
       if (!Number.isSafeInteger(mapped) || mapped <= 0 || now >= limit) return unavailable();
@@ -551,6 +557,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
   }
   async function closeImages(f: Facts) { for (const handle of f.sourceFiles) await closeOriginal(f, handle); }
   async function execute(f: Facts, invocation: NativeSourceInvocation) {
+    f.profile = createParentObservedProfile(kind); f.profile.phase("HOST");
     try {
       live(f);
       const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
@@ -558,11 +565,15 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       let nativeImage!: FileHandle, timeImage!: FileHandle;
       f.preflightPending = true;
       try {
+        f.profile?.phase("MANIFEST");
         const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
         assertMinimalNativeManifest(manifest, process.platform, process.arch);
-        await verifyJobArchives(invocation,processors,f.signal,f.admittedDeadline,async()=>{
+        f.profile?.phase("FF_ARCHIVES");
+        const archiveObservation = await verifyJobArchives(invocation,processors,f.signal,f.admittedDeadline,async()=>{
           for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
         });
+        f.profile?.archive(archiveObservation);
+        f.profile?.phase("EXECUTABLES_TIME_BUNDLE_AND_BROKER");
         assertNativeTimeManifest(JSON.parse((await ownedSource(f, join(processors, "time-manifest.json"), 16384)).toString("utf8")));
         for (const pin of NATIVE_TIME_DISTRIBUTION) await ownedSource(f, join(processors, "source", "time", pin.file), pin.bytes, pin);
         nativeImage = await retainedImage(f, join(processors, "bin", tool), nativePin);
@@ -584,12 +595,14 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
         if (size !== info.size || sha(code.subarray(0, size)) !== brokerHash || code.subarray(0, 6).toString("hex") !== "7f454c460201" || code.readUInt16LE(16) !== 3 || code.readUInt16LE(18) !== 62) return unavailable();
       } finally { f.preflightPending = false; }
       live(f);
+      f.profile?.phase("BROKER_ADMISSION");
       f.state = "BROKER_GATE"; f.gatePending = true;
       const pending = f.admitBroker();
       if (!(pending instanceof Promise)) return unavailable();
       let value: unknown;
       try { value = await pending; } finally { f.gatePending = false; }
       const limit = checkLimit(value, f);
+      f.profile?.phase("BROKER_PREPARATION_OBSERVED");
       live(f);
       if (performance.now() >= limit) return unavailable();
       f.spawnIntent = true;

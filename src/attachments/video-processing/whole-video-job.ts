@@ -1,3 +1,4 @@
+import { apiParentMemorySnapshot, isExactDiagnosticTest } from "./diagnostic-parent-profile";
 import { createHash } from "node:crypto";
 import { createWholeVideoWorkerCustody, type ControlledWorkerStartup, type ControlledWorkerInvocation } from "./controlled-video-worker-custody";
 import { createVideoNativeChecksAdmission, type VideoNativeChecksConfiguration, type TimeVersionAdmissionOptions } from "./time-version-admission";
@@ -108,6 +109,9 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
     const began = performance.now();
     let stage = "WORKER_PREPARATION", sequence: number | null = null;
     try {
+      if (isExactDiagnosticTest()) {
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT", stage: "BEFORE_WORKER", ...apiParentMemorySnapshot() })); } catch { /* Observation cannot authorize dispatch. */ }
+      }
       check(f);
       const gate = (callback: () => Promise<number>) => async () => {
         const limit = await callback(); check(f);
@@ -146,7 +150,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
           // Verified original closure and resource bounds only; never overall API headroom.
           try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_COMMAND_CLOSED", sequence,
             elapsedMs: Math.floor(performance.now() - began), commandElapsedMs: Math.floor(performance.now() - commandBegan),
-            combinedObservedJobPeakBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak, resourceScope: "WORKER_AND_SERIAL_NATIVE_NOT_API" })); } catch { /* Observation cannot alter original custody. */ }
+            ...apiParentMemorySnapshot(), combinedObservedJobPeakBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak, resourceScope: "WORKER_AND_SERIAL_NATIVE_NOT_API" })); } catch { /* Observation cannot alter original custody. */ }
         }
         if (sequence === 3 && (!("sourceSha256" in result) || result.sourceSha256 !== sourceHash || !result.probe ||
             result.probe.width !== source.metadata.width || result.probe.height !== source.metadata.height || result.probe.frameRate !== source.metadata.frameRate)) throw unavailable();
