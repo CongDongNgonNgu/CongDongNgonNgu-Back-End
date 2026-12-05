@@ -3,8 +3,8 @@
 const fs = require("node:fs"), path = require("node:path"), os = require("node:os"), crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 const { spawn, spawnSync } = childProcess;
-const modes = Object.freeze(["success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending", "sequence-success", "sequence-denied-ffmpeg", "sequence-denied-ffprobe", "sequence-time-late"]);
-const compileFlags = Object.freeze({ "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN", "sequence-time-late": "NATIVE_TIME_TEST_LATE_COMPLETION" });
+const modes = Object.freeze(["binding-copy-abort", "binding-audit-abort", "binding-copy-expiry", "binding-audit-expiry", "slow-broker-admission", "slow-command-admission", "broker-gate-expiry", "command-gate-expiry", "starved-command-expiry", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command", "success", "unprivileged", "broker-denied", "command-denied", "pending-gate-abort", "native-abort", "native-deadline", "late-original", "unknown-original", "wrong-broker-pin", "binding-success", "binding-denied", "binding-pending-gate-abort", "ffmpeg-version", "ffprobe-version", "ffmpeg-denied", "ffprobe-denied", "ffmpeg-cross-kind", "ffprobe-cross-kind", "broker-close-pending", "sequence-success", "sequence-denied-ffmpeg", "sequence-denied-ffprobe", "sequence-time-late"]);
+const compileFlags = Object.freeze({ "one-second-native-cap": "NATIVE_TIME_TEST_HOLD_EXEC", "native-abort": "NATIVE_TIME_TEST_HOLD_EXEC", "native-deadline": "NATIVE_TIME_TEST_HOLD_EXEC", "late-original": "NATIVE_TIME_TEST_LATE_COMPLETION", "unknown-original": "NATIVE_TIME_TEST_FORK_ACK_UNKNOWN", "sequence-time-late": "NATIVE_TIME_TEST_LATE_COMPLETION" });
 const environment = Object.freeze({ PATH: "/usr/sbin:/usr/bin:/sbin:/bin", LANG: "C", LC_ALL: "C" });
 const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const moduleFile = path.resolve(__dirname, "../../dist/attachments/video-processing/native-time-observer.js");
@@ -43,7 +43,25 @@ async function namespaceInit(args, supervisor = false) {
     childProcess.spawnSync = () => { throw Error("FORBIDDEN_SYNC_NATIVE"); };
     if (mode.startsWith("binding-")) {
       const { createTimeVersionAdmission } = require(path.join(root, "source", "time-version-admission.js"));
-      const channel = {}, calls = [], abort = new AbortController(), deadline = performance.now() + 800;
+      const heldPreparation = ["binding-copy-expiry", "binding-audit-expiry", "binding-copy-abort", "binding-audit-abort"].includes(mode);
+      const abortPreparation = heldPreparation && mode.endsWith("-abort");
+      const channel = {}, calls = [], abort = new AbortController(), deadline = performance.now() + (abortPreparation ? 5000 : heldPreparation ? 500 : 800);
+      let releasePreparation, preparationBlocked = false;
+      if (heldPreparation) {
+        const originalSpawn = childProcess.spawn;
+        childProcess.spawn = (...args) => {
+          const child = originalSpawn(...args);
+          if (args[0] === "/proc/self/fd/7") {
+            if (mode.startsWith("binding-copy-")) {
+              const input = child.stdio[3], originalEnd = input.end.bind(input);
+              input.end = (...values) => { preparationBlocked=true; releasePreparation=()=>originalEnd(...values); return input; };
+            } else {
+              const audit = child.stdio[4]; audit.pause(); preparationBlocked=true; releasePreparation=()=>audit.resume();
+            }
+          }
+          return child;
+        };
+      }
       let originalTicket, originalRequest, releaseGate;
       const pending = new Promise(resolve => { releaseGate = resolve; });
       const fresh = (phase, ticket, request) => {
@@ -61,6 +79,16 @@ async function namespaceInit(args, supervisor = false) {
       const original = manager.observeOriginal(offer.ticket);
       let settled = false; void original.then(() => { settled = true; });
       await manager.request(channel, offer.request);
+      if (heldPreparation) {
+        if(abortPreparation){const until=performance.now()+1000;while(!preparationBlocked){if(performance.now()>=until)throw Error("PREPARATION_BARRIER");await new Promise(resolve=>setTimeout(resolve,1));}abort.abort();}
+        const result=await manager.result(offer.ticket).then(()=>({ok:true}),e=>({ok:false,code:e.message}));
+        await new Promise(resolve=>setTimeout(resolve,30));
+        const retainedAfterForeground=preparationBlocked&&!settled&&manager.hasUnsettled(offer.ticket);
+        let successorDenied=false;try{manager.offerTime();}catch{successorDenied=true;}
+        if(typeof releasePreparation!=="function")throw Error("PREPARATION_NOT_HELD");
+        releasePreparation();const receipt=await original;
+        return finish(true,{result,retainedAfterForeground,successorDenied,calls,kind:manager.inspectClosure(offer.ticket,receipt),unsettled:manager.hasUnsettled(offer.ticket)});
+      }
       if (mode === "binding-pending-gate-abort") {
         const bound = performance.now() + 500;
         while (!calls.includes("COMMAND")) { if (performance.now() >= bound) throw Error("BOUND_GATE_TIMEOUT"); await new Promise(resolve => setTimeout(resolve, 1)); }
@@ -128,15 +156,25 @@ async function namespaceInit(args, supervisor = false) {
         return child;
       };
     }
+    if (mode === "delayed-challenge") {
+      const originalSpawn = childProcess.spawn;
+      childProcess.spawn = (...args) => {
+        const child = originalSpawn(...args);
+        if (args[0] === "/proc/self/fd/7") { child.stdout.pause(); setTimeout(() => child.stdout.resume(), 1200); }
+        return child;
+      };
+    }
     const factory = tool === "time" ? createNativeTimeObserver : tool === "ffmpeg" ? createFfmpegVersionObserver : createFfprobeVersionObserver;
     const observer = factory({ processorsDirectory: path.join(root, "processors"), brokerDirectory, brokerSha256: mode === "wrong-broker-pin" ? "0".repeat(64) : brokerHash });
-    const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : 800);
+    const extended = ["slow-broker-admission", "slow-command-admission", "delayed-challenge", "one-second-native-cap", "widen-command", "nonfinite-command"].includes(mode);
+    const expiresInGate = ["broker-gate-expiry", "command-gate-expiry", "starved-command-expiry"].includes(mode);
+    const abort = new AbortController(), deadline = performance.now() + (mode === "native-deadline" ? 150 : extended ? 5000 : expiresInGate ? 500 : 800);
     let brokerCalls = 0, commandCalls = 0, releaseGate;
     const pending = new Promise(resolve => { releaseGate = resolve; });
     const invocation = observer.prepare({
       signal: abort.signal, deadline,
-      admitBroker: async () => { brokerCalls++; if (mode === "broker-denied") throw Error("DENIED"); return deadline; },
-      admitCommand: async () => { commandCalls++; if (mode === "command-denied" || mode === "broker-close-pending" || mode.endsWith("-denied")) throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; return deadline; },
+      admitBroker: async () => { brokerCalls++; if (mode === "broker-denied") throw Error("DENIED"); if (["slow-broker-admission", "broker-gate-expiry"].includes(mode)) await new Promise(resolve => setTimeout(resolve, 1200)); return mode === "widen-command" ? deadline - 100 : deadline; },
+      admitCommand: async () => { commandCalls++; if (mode === "command-denied" || mode === "broker-close-pending" || mode.endsWith("-denied")) throw Error("DENIED"); if (mode === "pending-gate-abort") return pending; if (["slow-command-admission", "command-gate-expiry"].includes(mode)) await new Promise(resolve => setTimeout(resolve,1200)); if (mode === "starved-command-expiry") { const until=performance.now()+1000; while(performance.now()<until) {} } return mode === "nonfinite-command" ? Infinity : deadline; },
     });
     const original = observer.observeOriginal(invocation);
     let originalSettled = false;
@@ -169,7 +207,7 @@ async function namespaceInit(args, supervisor = false) {
       if (originalSettled || !observer.hasUnsettled(invocation) || observer.state(invocation) !== "UNKNOWN") throw Error("UNKNOWN_RELEASED");
       return finish(true, { result, retainedOriginal: true, namespaceTeardown: true, brokerCalls, commandCalls });
     }
-    if (mode === "late-original") retainedAfterForeground = !originalSettled && observer.hasUnsettled(invocation);
+    if (["late-original", "broker-gate-expiry", "command-gate-expiry"].includes(mode)) retainedAfterForeground = !originalSettled && observer.hasUnsettled(invocation);
     const closure = await original;
     let resources;if(result.ok){resources=observer.resourceObservation(invocation,closure);const scratch=observer.scratchObservation(invocation,closure);if(scratch.nativeBytes<1||Object.values(scratch).reduce((a,b)=>a+b,0)>67108864)throw Error("SCRATCH_OBSERVATION");if(resources.selfPeakBytes<1||resources.rootPeakBytes<1)throw Error("RESOURCE_POSITIVE");}
     finish(true, { resources, result, kind: observer.inspectClosure(invocation, closure), retainedAfterForeground, brokerCalls, commandCalls, unsettled: observer.hasUnsettled(invocation), uid: process.getuid(), parentPid: process.pid });
@@ -313,6 +351,15 @@ else {
     assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stdout + " " + result.stderr); assert.equal(result.stderr, "");
     assert.equal(result.stdout.trim().split("\n").length, 1); return JSON.parse(result.stdout);
   }
+  for(const mode of ["binding-copy-expiry","binding-audit-expiry","binding-copy-abort","binding-audit-abort"])test("parent expiry/abort retains original preparation until same transport drains: "+mode,()=>{const r=run(mode);assert.equal(r.result.ok,false);assert.equal(r.result.code,mode.endsWith("-abort")?"PROCESSING_CANCELLED":"PROCESSING_TIMEOUT");assert.equal(r.retainedAfterForeground,true);assert.equal(r.successorDenied,true);assert.deepEqual(r.calls,["BROKER"]);assert.equal(r.kind,"NO_COMMAND_FORK");assert.equal(r.unsettled,false);});
+  for (const mode of ["slow-broker-admission", "slow-command-admission"]) test("actual native version with modeled admission beyond1s: " + mode, () => {
+    const r=run(mode); assert.equal(r.result.ok,true); assert.equal(r.kind,"COMMAND_CLOSED"); assert.equal(r.brokerCalls,1); assert.equal(r.commandCalls,1); assert.equal(r.unsettled,false);
+  });
+  for (const mode of ["broker-gate-expiry", "command-gate-expiry", "starved-command-expiry", "delayed-challenge", "widen-command", "nonfinite-command"]) test("original deadline and narrowing deny native fork: " + mode, () => {
+    const r=run(mode); assert.equal(r.result.ok,false); assert.equal(r.kind,mode==="broker-gate-expiry"?"NO_BROKER_DISPATCH":"NO_COMMAND_FORK"); assert.equal(r.unsettled,false);
+    if (["broker-gate-expiry","command-gate-expiry"].includes(mode)) assert.equal(r.retainedAfterForeground,true);
+  });
+  test("version native execution remains1s inside a longer preparation deadline",()=>{const r=run("one-second-native-cap");assert.equal(r.result.ok,false);assert.ok(["PROCESSING_TIMEOUT","PROCESSING_INVALID"].includes(r.result.code));assert.equal(r.kind,"COMMAND_CLOSED");assert.equal(r.unsettled,false);});
   for (const mode of ["success", "unprivileged"]) test("actual compiled parent source observes pinned native success: " + mode, () => {
     const r = run(mode); assert.equal(r.result.ok, true); assert.match(r.result.version, /^time \(GNU Time\)/);
     assert.equal(r.kind, "COMMAND_CLOSED"); assert.equal(r.brokerCalls, 1); assert.equal(r.commandCalls, 1); assert.equal(r.unsettled, false);

@@ -77,7 +77,7 @@ export function createVideoSourceChecksAdmission(input: VideoSourceChecksOptions
   const binding = bindVersions<VideoSourceChecksResult>({ ...own, deadline: Math.min(own.deadline, originalBegan + 15000) }, [
     createNativeTimeObserver(version(config.timeBrokerSha256)), createFfmpegVersionObserver(version(config.ffmpegVersionBrokerSha256)), createFfprobeVersionObserver(version(config.ffprobeVersionBrokerSha256)),
     createSourceProbeObserver(source(config.sourceProbeBrokerSha256)), createSourceDecodeObserver(source(config.sourceDecodeBrokerSha256)),
-  ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE"], [1000, 1000, 1000, 15000, 15000]);
+  ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE"], [15000, 15000, 15000, 15000, 15000]);
   return Object.freeze({ resourceSnapshot:binding.resourceSnapshot, get state() { return binding.state; }, get sourceChecksComplete() { return binding.versionsComplete; }, offerNextCommand: binding.offerNextVersion, request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
 export interface VideoNormalizedChecksConfiguration extends VideoSourceChecksConfiguration {
@@ -126,7 +126,7 @@ function normalizedAdmission(input: VideoNormalizedChecksOptions | VideoNativeCh
         return { ...original, run(invocation: NativeTimeInvocation) { return original.run(invocation).then(result => { thumbnail = result; return result; }); } }; },
       () => createThumbnailDecodeObserver({ ...version(config.thumbnailDecodeBrokerSha256), thumbnail: thumbnail || unavailable() }),
     ] : []),
-  ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE", "NORMALIZE", "OUTPUT_PROBE", "OUTPUT_DECODE", ...(complete ? ["THUMBNAIL", "THUMBNAIL_DECODE"] : [])], [1000, 1000, 1000, 15000, 15000, 15000, 15000, 15000, ...(complete ? [15000, 15000] : [])]);
+  ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE", "NORMALIZE", "OUTPUT_PROBE", "OUTPUT_DECODE", ...(complete ? ["THUMBNAIL", "THUMBNAIL_DECODE"] : [])], [15000, 15000, 15000, 15000, 15000, 15000, 15000, 15000, ...(complete ? [15000, 15000] : [])]);
   return Object.freeze({ resourceSnapshot:binding.resourceSnapshot, get state() { return binding.state; }, get normalizedChecksComplete() { return binding.versionsComplete; }, offerNextCommand: binding.offerNextVersion,
     request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
@@ -136,7 +136,7 @@ export function createTimeVersionAdmission(input: TimeVersionAdmissionOptions) {
   return Object.freeze({ resourceSnapshot:binding.resourceSnapshot, get state() { return binding.state; }, offerTime: binding.offerNextVersion, request: binding.request,
     result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
-function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly BoundSpecification<R>[], commandKinds: readonly string[] = kinds, windows: readonly number[] = observers.map(() => 1000)) {
+function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly BoundSpecification<R>[], commandKinds: readonly string[] = kinds, windows: readonly number[] = observers.map(() => 15000)) {
   const { owner, channel, signal, admitBroker, admitCommand } = input, began = performance.now();
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline) || input.deadline <= began || typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
   const deadline = Math.min(input.deadline, began + 15000), entries = new WeakMap<VideoCommandTicket, Entry<R>>(), originals: Entry<R>[] = [];

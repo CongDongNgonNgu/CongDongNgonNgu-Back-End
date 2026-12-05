@@ -35,7 +35,7 @@ function syntheticObserver() {
   let invocation: object, started = false, closed = false;
   const close = (kind = "COMMAND_CLOSED") => { if (!closed) { closed = true; const receipt = Object.freeze({}); receipts.set(receipt, kind); original.resolve(receipt); } };
   const port = {
-    prepare: jest.fn(() => { invocation = Object.freeze({}); return invocation; }),
+    prepare: jest.fn((_options: { deadline: number }) => { invocation = Object.freeze({}); return invocation; }),
     run: jest.fn(() => { started = true; return foreground.promise; }),
     retire: () => { foreground.reject(Error("PROCESSING_CANCELLED")); if (!started) close("NO_BROKER_DISPATCH"); },
     observeOriginal: () => original.promise,
@@ -47,12 +47,12 @@ function syntheticObserver() {
   };
   return { port, close, succeed: () => foreground.resolve(Object.freeze({ version: "synthetic version" })), fail: () => foreground.reject(Error("PROCESSING_TIMEOUT")) };
 }
-function syntheticSequence() {
+function syntheticSequence(budgetMs=500) {
   const ports = [syntheticObserver(), syntheticObserver(), syntheticObserver()];
   jest.spyOn(native, "createNativeTimeObserver").mockReturnValue(ports[0].port as any);
   jest.spyOn(native, "createFfmpegVersionObserver").mockReturnValue(ports[1].port as any);
   jest.spyOn(native, "createFfprobeVersionObserver").mockReturnValue(ports[2].port as any);
-  const input = options(), manager = create(input);
+  const input = options(); input.deadline=performance.now()+budgetMs; const manager = create(input);
   return { ports, input, manager };
 }
 const tick = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
@@ -116,3 +116,8 @@ it("cancels an unused real original without creating any next invocation", async
 
 it("consumes only original receipt metrics and refuses the next invocation on observed resource excess",async()=>{const f=syntheticSequence(),offer=f.manager.offerNextVersion();f.ports[0].port.resourceObservation=()=>({selfPeakBytes:201326592,rootPeakBytes:1});await f.manager.request(f.input.channel,offer.request);f.ports[0].succeed();f.ports[0].close();await f.manager.result(offer.ticket);await f.manager.observeOriginal(offer.ticket);expect(()=>f.manager.offerNextVersion()).toThrow();expect(f.ports[1].port.prepare).not.toHaveBeenCalled();expect(f.manager.resourceSnapshot()).toEqual({closedCommands:0,maximumCommandBytes:0,maximumScratchReservationBytes:1024});});
 it("records detached original command resources before exposing the next offer",async()=>{const f=syntheticSequence(),offer=f.manager.offerNextVersion();await f.manager.request(f.input.channel,offer.request);f.ports[0].succeed();f.ports[0].close();await f.manager.result(offer.ticket);await f.manager.observeOriginal(offer.ticket);expect(f.manager.resourceSnapshot()).toEqual({closedCommands:1,maximumCommandBytes:3072,maximumScratchReservationBytes:1024});expect(Object.isFrozen(f.manager.resourceSnapshot())).toBe(true);f.manager.seal();});
+
+it('version prefix preparation retains the original remaining whole-job deadline',async()=>{
+ const f=syntheticSequence(5000),offer=f.manager.offerNextVersion();
+ try{expect(f.ports[0].port.prepare.mock.calls[0][0].deadline).toBe(f.input.deadline);}finally{f.manager.seal();await f.manager.observeOriginal(offer.ticket);}
+});
