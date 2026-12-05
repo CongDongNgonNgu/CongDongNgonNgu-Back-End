@@ -109,3 +109,17 @@ it.each([true,false])('reports bounded TEST-only failure stage without serializi
   expect(f.manager.hasUnsettled(h)).toBe(false);expect(f.native.offerNextCommand).not.toHaveBeenCalled();
  }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;output.mockRestore();}
 });
+
+it.each(['enabled','disabled','logger-throws'])('reports at most ten verified original command closures (%s)',async mode=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{if(mode==='logger-throws')throw Error('private logger detail');});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=mode==='disabled'?'other':'srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(),h=f.manager.prepare(f.source,f.options);await f.manager.run(h);await f.manager.observeOriginal(h);
+  const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records).toHaveLength(mode==='disabled'?0:10);
+  records.forEach((record,sequence)=>{expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_COMMAND_CLOSED',sequence,elapsedMs:expect.any(Number),commandElapsedMs:expect.any(Number),combinedObservedJobPeakBytes:49*1048576,scratchReservationBytes:expect.any(Number),resourceScope:'WORKER_AND_SERIAL_NATIVE_NOT_API'});expect(record.scratchReservationBytes).toBeGreaterThan(0);expect(record.scratchReservationBytes).toBeLessThanOrEqual(67108864);});
+ }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
+});
+it('does not report command closure while its original receipt is pending or after cancellation',async()=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]])),output=jest.spyOn(console,'info').mockImplementation(()=>{});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(true),h=f.manager.prepare(f.source,f.options),outcome=f.manager.run(h);await new Promise<void>(resolve=>setImmediate(resolve));expect(output).not.toHaveBeenCalled();f.controller.abort();await expect(outcome).rejects.toThrow();f.commandOriginal.resolve({});await f.manager.observeOriginal(h);expect(output.mock.calls.map(call=>JSON.parse(call[0])).filter(record=>record.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED')).toHaveLength(0);
+ }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
+});

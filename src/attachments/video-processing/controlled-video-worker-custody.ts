@@ -95,6 +95,7 @@ interface Facts {
   receipt?: ControlledWorkerClosure;
   closureKind?: "NO_BROKER_DISPATCH" | "NO_WORKER_FORK" | "OWNED_WORKER_REAPED";
   fail?: () => void;
+  rescheduleDeadline?: () => void;
   resolve: (r: ControlledWorkerClosure) => void;
   observed: Promise<ControlledWorkerClosure>;
   stop?: () => void;
@@ -361,6 +362,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       stage = "BROKER_ADMISSION";
       const deadline = await gate(f, f.options.admitBroker, f.options.deadline);
       f.admittedDeadline = Math.min(f.admittedDeadline, deadline);
+      f.rescheduleDeadline?.();
       check(f, deadline);
       stage = "BROKER_DISPATCH";
       f.spawnAttempted = true;
@@ -516,16 +518,18 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
               originalGate
             )
               throw unavailable();
+            const receivedAt = performance.now();
             challengeNonce = record.nonce;
             originalGate = (async () => {
               try {
                 const bound = await gate(f, f.options.admitWorker, deadline);
                 f.admittedDeadline = Math.min(f.admittedDeadline, bound);
+                f.rescheduleDeadline?.();
                 check(f, bound);
                 const mapped = Math.min(
                   record.guardUs,
                   record.clockUs +
-                    Math.floor((bound - performance.now()) * 1000) -
+                    Math.floor((bound - receivedAt) * 1000) -
                     2000,
                 );
                 if (!Number.isSafeInteger(mapped) || mapped <= record.clockUs)
@@ -727,11 +731,13 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
       }
       return new Promise((resolve, reject) => {
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const fail = () => {
           f.resourceReady?.reject(unavailable());
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          f.rescheduleDeadline = undefined;
           f.options.signal.removeEventListener("abort", abort);
           reject(unavailable());
         };
@@ -739,6 +745,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          f.rescheduleDeadline = undefined;
           f.options.signal.removeEventListener("abort", abort);
           resolve(v);
         };
@@ -748,10 +755,18 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
           f.stop?.();
           fail();
         };
-        const timer = setTimeout(
-          abort,
-          Math.max(0, f.options.deadline - performance.now()),
-        );
+        const armDeadline = () => {
+          clearTimeout(timer);
+          if (settled || f.retired) return;
+          const deadline = Math.min(f.options.deadline, f.admittedDeadline);
+          timer = setTimeout(() => {
+            if (settled || f.retired) return;
+            if (performance.now() < Math.min(f.options.deadline, f.admittedDeadline)) armDeadline();
+            else abort();
+          }, Math.max(1, Math.ceil(deadline - performance.now())));
+        };
+        f.rescheduleDeadline = armDeadline;
+        armDeadline();
         f.options.signal.addEventListener("abort", abort, { once: true });
         f.fail = abort;
         const actual = execute(f, fail);
