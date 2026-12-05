@@ -110,7 +110,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
     let stage = "WORKER_PREPARATION", sequence: number | null = null;
     try {
       if (isExactDiagnosticTest()) {
-        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT", stage: "BEFORE_WORKER", ...apiParentMemorySnapshot() })); } catch { /* Observation cannot authorize dispatch. */ }
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT", stage: "BEFORE_WORKER", remainingOriginalBudgetMs: Math.floor(Math.min(f.deadline, f.workerDeadline) - began), ...apiParentMemorySnapshot() })); } catch { /* Observation cannot authorize dispatch. */ }
       }
       check(f);
       const gate = (callback: () => Promise<number>) => async () => {
@@ -150,7 +150,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
           // Verified original closure and resource bounds only; never overall API headroom.
           try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_COMMAND_CLOSED", sequence,
             elapsedMs: Math.floor(performance.now() - began), commandElapsedMs: Math.floor(performance.now() - commandBegan),
-            ...apiParentMemorySnapshot(), combinedObservedJobPeakBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak, resourceScope: "WORKER_AND_SERIAL_NATIVE_NOT_API" })); } catch { /* Observation cannot alter original custody. */ }
+            remainingOriginalBudgetMs: Math.floor(Math.min(f.deadline, f.workerDeadline) - performance.now()), ...apiParentMemorySnapshot(), combinedObservedJobPeakBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak, resourceScope: "WORKER_AND_SERIAL_NATIVE_NOT_API" })); } catch { /* Observation cannot alter original custody. */ }
         }
         if (sequence === 3 && (!("sourceSha256" in result) || result.sourceSha256 !== sourceHash || !result.probe ||
             result.probe.width !== source.metadata.width || result.probe.height !== source.metadata.height || result.probe.frameRate !== source.metadata.frameRate)) throw unavailable();
@@ -189,7 +189,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
     } catch (error) {
       // Metadata only on the exact existing TEST deployment; never error/input/config.
       if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
-        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_JOB_FAILURE", stage, sequence, elapsedMs: Math.floor(performance.now() - began) })); } catch { /* Observation cannot alter retirement. */ }
+        try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_JOB_FAILURE", stage, sequence, elapsedMs: Math.floor(performance.now() - began), remainingOriginalBudgetMs: Math.floor(Math.min(f.deadline, f.workerDeadline) - performance.now()) })); } catch { /* Observation cannot alter retirement. */ }
       }
       retire(f, error instanceof Error && ["PROCESSING_MEMORY_LIMIT", "PROCESSING_DISK_LIMIT"].includes(error.message) ? error : unavailable());
     }
