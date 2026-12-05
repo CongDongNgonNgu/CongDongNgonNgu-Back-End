@@ -56,7 +56,9 @@ async function namespaceInit(args, supervisor = false) {
               const input = child.stdio[3], originalEnd = input.end.bind(input);
               input.end = (...values) => { preparationBlocked=true; releasePreparation=()=>originalEnd(...values); return input; };
             } else {
-              const audit = child.stdio[4]; audit.pause(); preparationBlocked=true; releasePreparation=()=>audit.resume();
+              const audit = child.stdio[4], originalResume = audit.resume.bind(audit);
+              audit.pause(); audit.resume=()=>audit; preparationBlocked=true;
+              releasePreparation=()=>{audit.resume=originalResume; return originalResume();};
             }
           }
           return child;
