@@ -61,3 +61,17 @@ describe('original native Time invocation ownership', () => {
     expect(gate).not.toHaveBeenCalled();
   });
 });
+
+
+it.each(['enabled','disabled','throwing'])('reports only bounded original native failure classification (%s)',async mode=>{
+ jest.useFakeTimers();
+ const prior={NODE_ENV:process.env.NODE_ENV,RENDER_SERVICE_ID:process.env.RENDER_SERVICE_ID,RENDER_GIT_BRANCH:process.env.RENDER_GIT_BRANCH};
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{if(mode==='throwing')throw Error('LOGGER_FAILURE');});
+ try{
+  process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=mode==='disabled'?'other':'srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';
+  const observer=configured(),invocation=observer.prepare({...preparation(),deadline:performance.now()+5000});
+  jest.advanceTimersByTime(1001);const receipt=await observer.observeOriginal(invocation);
+  expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');expect(observer.hasUnsettled(invocation)).toBe(false);
+  if(mode==='disabled')expect(output).not.toHaveBeenCalled();else{expect(output).toHaveBeenCalledTimes(1);expect(JSON.parse(output.mock.calls[0][0])).toEqual({kind:'DIAGNOSTIC_NATIVE_VERSION_FAILURE',command:'TIME_VERSION',code:'PROCESSING_TIMEOUT',state:'ISSUED',elapsedMs:expect.any(Number),expired:true,brokerSpawnIntent:false,commandPermitIntent:false,nativeStarted:false});}
+ }finally{for(const [key,value]of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;output.mockRestore();jest.useRealTimers();}
+});
