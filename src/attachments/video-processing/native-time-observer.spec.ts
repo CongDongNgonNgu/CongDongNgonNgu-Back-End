@@ -70,8 +70,20 @@ it.each(['enabled','disabled','throwing'])('reports only bounded original native
  try{
   process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=mode==='disabled'?'other':'srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';
   const observer=configured(),invocation=observer.prepare({...preparation(),deadline:performance.now()+5000});
-  jest.advanceTimersByTime(1001);const receipt=await observer.observeOriginal(invocation);
+  jest.advanceTimersByTime(5001);const receipt=await observer.observeOriginal(invocation);
   expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');expect(observer.hasUnsettled(invocation)).toBe(false);
   if(mode==='disabled')expect(output).not.toHaveBeenCalled();else{expect(output).toHaveBeenCalledTimes(1);expect(JSON.parse(output.mock.calls[0][0])).toEqual({kind:'DIAGNOSTIC_NATIVE_VERSION_FAILURE',command:'TIME_VERSION',code:'PROCESSING_TIMEOUT',state:'ISSUED',elapsedMs:expect.any(Number),expired:true,brokerSpawnIntent:false,commandPermitIntent:false,nativeStarted:false});}
  }finally{for(const [key,value]of Object.entries(prior))if(value===undefined)delete process.env[key];else process.env[key]=value;output.mockRestore();jest.useRealTimers();}
+});
+
+
+it('keeps unstarted preparation within the original5s deadline rather than the native1s execution cap',async()=>{
+ jest.useFakeTimers();const observer=configured(),invocation=observer.prepare({...preparation(),deadline:performance.now()+5000});
+ try{jest.advanceTimersByTime(1200);expect(observer.state(invocation)).toBe('ISSUED');jest.advanceTimersByTime(3801);const receipt=await observer.observeOriginal(invocation);expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');}
+ finally{observer.retire(invocation);jest.useRealTimers();}
+});
+it('an early timer callback cannot reject before the absolute admitted deadline',async()=>{
+ jest.useFakeTimers();const timer=jest.spyOn(global,'setTimeout'),observer=configured(),invocation=observer.prepare(preparation());
+ try{const callback=timer.mock.calls[0][0] as ()=>void;jest.advanceTimersByTime(400);callback();expect(observer.state(invocation)).toBe('ISSUED');jest.advanceTimersByTime(101);const receipt=await observer.observeOriginal(invocation);expect(observer.inspectClosure(invocation,receipt)).toBe('NO_BROKER_DISPATCH');}
+ finally{observer.retire(invocation);timer.mockRestore();jest.useRealTimers();}
 });

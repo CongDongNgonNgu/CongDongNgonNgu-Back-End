@@ -58,7 +58,7 @@ function deferred<T>() {
   void promise.catch(() => {});
   return { promise, resolve, reject };
 }
-interface Challenge { nonce: string; clockUs: number; guardUs: number }
+interface Challenge { nonce: string; clockUs: number; guardUs: number; receivedAt: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
   state: NativeTimeState;
@@ -195,14 +195,22 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (f.sealed || f.signal.aborted) throw error("PROCESSING_CANCELLED");
     if (performance.now() >= f.admittedDeadline) throw error("PROCESSING_TIMEOUT");
   }
+  function armDeadline(f: Facts): void {
+    clearTimeout(f.timer);
+    f.timer = setTimeout(() => {
+      if (f.state === "CLOSED" || f.sealed) return;
+      // Timers may fire slightly early; the original absolute limit is authoritative.
+      if (performance.now() < f.admittedDeadline) armDeadline(f);
+      else retire(f, "PROCESSING_TIMEOUT");
+    }, Math.max(1, Math.ceil(f.admittedDeadline - performance.now())));
+  }
   function checkLimit(value: unknown, f: Facts): number {
     live(f);
     if (typeof value !== "number" || !Number.isFinite(value) || value > f.admittedDeadline || performance.now() >= value) return unavailable();
     // Each original admission can only narrow this invocation, including foreground lifetime.
     if (value < f.admittedDeadline) {
       f.admittedDeadline = value;
-      clearTimeout(f.timer);
-      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(value - performance.now())));
+      armDeadline(f);
     }
     return value;
   }
@@ -234,9 +242,12 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (!(pending instanceof Promise)) return unavailable();
       let value: unknown;
       try { value = await pending; } finally { f.gatePending = false; finalize(f); }
-      const limit = checkLimit(value, f);
+      // Reject a widening raw gate before applying the separate execution cap.
+      const admitted = checkLimit(value, f);
+      const limit = checkLimit(Math.min(admitted, performance.now() + 1000), f);
       const c = f.challenge, now = performance.now();
-      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - now) * 1000 - 2000));
+      // One original receipt sample; admission delay consumes the immutable limit.
+      const mapped = Math.min(c.guardUs, Math.floor(c.clockUs + (limit - c.receivedAt) * 1000 - 2000));
       if (!Number.isSafeInteger(mapped) || mapped <= 0 || now >= limit) return unavailable();
       live(f);
       if (performance.now() >= limit || !f.control || f.control.destroyed || f.control.writableEnded) return unavailable();
@@ -264,7 +275,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (f.challenge || !Number.isSafeInteger(raw.clockUs) || !Number.isSafeInteger(raw.guardUs) ||
           (raw.clockUs as number) <= 0 || (raw.guardUs as number) <= (raw.clockUs as number) ||
           raw.uid !== process.getuid?.() || raw.gid !== process.getgid?.() || raw.parentPid !== process.pid) return unavailable();
-      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number };
+      f.challenge = { nonce: raw.nonce, clockUs: raw.clockUs as number, guardUs: raw.guardUs as number, receivedAt: performance.now() };
       void commandGate(f);
       return;
     }
@@ -456,8 +467,8 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (!(raw.signal instanceof AbortSignal) || raw.signal.aborted || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline) || raw.deadline <= now ||
           typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
       const f: Facts = {
-        state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 1000),
-        admittedDeadline: Math.min(raw.deadline, now + 1000),
+        state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000),
+        admittedDeadline: Math.min(raw.deadline, now + 15000),
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
         closure: deferred<NativeTimeClosure>(), result: deferred<Readonly<{ version: string }>>(),
         timer: undefined as unknown as ReturnType<typeof setTimeout>, abort: () => {},
@@ -468,7 +479,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
       };
       f.abort = () => retire(f, "PROCESSING_CANCELLED");
-      f.timer = setTimeout(() => retire(f, "PROCESSING_TIMEOUT"), Math.max(1, Math.ceil(f.deadline - performance.now())));
+      armDeadline(f);
       f.signal.addEventListener("abort", f.abort, { once: true });
       const invocation = Object.freeze({}) as NativeTimeInvocation;
       invocations.set(invocation, f);

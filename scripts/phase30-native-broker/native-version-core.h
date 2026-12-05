@@ -43,7 +43,7 @@ static int time_image, source_image, metric;
 static int normalized_output;
 #endif
 #else
-#define BROKER_GUARD_US UINT64_C(1000000)
+#define BROKER_GUARD_US UINT64_C(15000000)
 #endif
 #define SAFE_US UINT64_C(9007199254740991)
 static char nonce[65];
@@ -487,6 +487,10 @@ int main(int argc, char **argv) {
     no_fork();
     return 0;
   }
+#ifndef BROKER_SOURCE_COMMAND
+  /* Admission/copy/audit use the existing finite guard; version execution keeps1s. */
+  if (guard - now > UINT64_C(1000000)) guard = now + UINT64_C(1000000);
+#endif
   pid_t root = fork();
   if (root < 0) unknown("NATIVE_FORK");
   if (root == 0) exec_time(image, output, error);

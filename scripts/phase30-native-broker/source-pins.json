@@ -19,8 +19,8 @@
     },
     {
       "file": "native-version-core.h",
-      "bytes": 25908,
-      "sha256": "4ae13be148e957cb68bc6f63520e7d4cea6248c64f5015cabdced930adf8904a"
+      "bytes": 26105,
+      "sha256": "83e6e902ea8c721b1ccd24cfafed97f1f6f0c412fc64a22d5f4a51786bb3f826"
     },
     {
       "file": "owned-child-core.h",
