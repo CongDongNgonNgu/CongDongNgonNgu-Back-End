@@ -1,3 +1,4 @@
+import { verifyJobArchives } from "./job-archival-verification";
 import { strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
@@ -549,7 +550,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     return original;
   }
   async function closeImages(f: Facts) { for (const handle of f.sourceFiles) await closeOriginal(f, handle); }
-  async function execute(f: Facts) {
+  async function execute(f: Facts, invocation: NativeSourceInvocation) {
     try {
       live(f);
       const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
@@ -559,7 +560,9 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       try {
         const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
         assertMinimalNativeManifest(manifest, process.platform, process.arch);
-        for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+        await verifyJobArchives(invocation,processors,f.signal,f.admittedDeadline,async()=>{
+          for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+        });
         assertNativeTimeManifest(JSON.parse((await ownedSource(f, join(processors, "time-manifest.json"), 16384)).toString("utf8")));
         for (const pin of NATIVE_TIME_DISTRIBUTION) await ownedSource(f, join(processors, "source", "time", pin.file), pin.bytes, pin);
         nativeImage = await retainedImage(f, join(processors, "bin", tool), nativePin);
@@ -643,7 +646,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       const f = facts(invocation);
       if (f.used || f.state !== "ISSUED" || f.sealed) return Promise.reject(error());
       f.used = true;
-      void execute(f).catch(() => uncertain(f));
+      void execute(f,invocation).catch(() => uncertain(f));
       return f.result.promise;
     },
     retire(invocation) { retire(facts(invocation), "PROCESSING_CANCELLED"); },

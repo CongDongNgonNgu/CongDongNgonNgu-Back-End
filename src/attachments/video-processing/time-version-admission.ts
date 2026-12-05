@@ -1,3 +1,4 @@
+import { createJobArchivalScope, bindJobArchivalInvocation, sealJobArchivalScope } from "./job-archival-verification";
 import {createSerializedNativeResourceAccount,createSerializedNativeScratchAccount} from "./video-resource-observation";
 import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
 import type { NativeSourceResult, NativeNormalizeResult, NativeThumbnailResult } from "./native-source-observer";
@@ -141,6 +142,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline) || input.deadline <= began || typeof admitBroker !== "function" || typeof admitCommand !== "function") return unavailable();
   const deadline = Math.min(input.deadline, began + 15000), entries = new WeakMap<VideoCommandTicket, Entry<R>>(), originals: Entry<R>[] = [];
   const resourceAccount=createSerializedNativeResourceAccount(),scratchAccount=createSerializedNativeScratchAccount();
+  const archives=createJobArchivalScope(owner,input.configuration.processorsDirectory,signal,deadline);
   let sealed = false;
   const entry = (ticket: VideoCommandTicket): Entry<R> => entries.get(ticket) || unavailable();
   const protocol = createVideoCommandAdmission({
@@ -156,6 +158,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
         return callback(ticket, value.request, value.deadline);
       };
       const invocation = observer.prepare({ signal, deadline: commandDeadline, admitBroker: () => gate(admitBroker), admitCommand: () => gate(admitCommand) });
+      bindJobArchivalInvocation(archives,owner,invocation);
       const nativeOriginal = observer.observeOriginal(invocation);
       const value: Entry<R> = { observer, invocation, original: nativeOriginal, classification: classified(), classified: false, sequence, deadline: commandDeadline, succeeded: false, completed: false, nativePeakBytes:null };
       entries.set(ticket, value); originals.push(value);
@@ -172,6 +175,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
       value.classified = true;
       value.completed = kind === "COMMAND_CLOSED" && value.succeeded;
       if (!value.completed) seal();
+      else if(originals.length===observers.length&&originals.every(original=>original.completed))sealJobArchivalScope(archives,owner);
       value.classification.resolve();
       return kind;
     },
@@ -189,7 +193,7 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
       void value.foreground.catch(() => {});
     },
   });
-  function seal() { sealed = true; protocol.seal(); for (const value of originals) value.observer.retire(value.invocation); return protocol.state; }
+  function seal() { sealed = true; sealJobArchivalScope(archives,owner); protocol.seal(); for (const value of originals) value.observer.retire(value.invocation); return protocol.state; }
   return Object.freeze({
     get state() { return protocol.state; },
     resourceSnapshot:()=>Object.freeze({...resourceAccount.snapshot(),maximumScratchReservationBytes:scratchAccount.snapshot().maximumScratchReservationBytes}),

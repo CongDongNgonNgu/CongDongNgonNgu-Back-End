@@ -1,3 +1,4 @@
+import { verifyJobArchives } from "./job-archival-verification";
 import { strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
@@ -394,7 +395,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       catch { uncertain(f); throw error(); } // Retain the exact uncertain handle and original promise.
     }
   }
-  async function execute(f: Facts) {
+  async function execute(f: Facts, invocation: NativeTimeInvocation) {
     try {
       live(f);
       const glibc = (process.report.getReport() as { header: { glibcVersionRuntime?: unknown } }).header.glibcVersionRuntime;
@@ -411,7 +412,9 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         try {
           const manifest = JSON.parse((await ownedSource(f, join(processors, "manifest.json"), 16384)).toString("utf8"));
           assertMinimalNativeManifest(manifest, process.platform, process.arch);
+          await verifyJobArchives(invocation,processors,f.signal,f.admittedDeadline,async()=>{
           for (const pin of MINIMAL_NATIVE_DISTRIBUTION) await ownedSource(f, join(processors, pin.file), pin.bytes, pin);
+        });
           bytes = await ownedSource(f, join(processors, "bin", tool), nativePin.bytes, nativePin, true);
         } finally { f.preflightPending = false; }
         live(f);
@@ -489,7 +492,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       const f = facts(invocation);
       if (f.used || f.state !== "ISSUED" || f.sealed) return Promise.reject(error());
       f.used = true;
-      void execute(f).catch(() => uncertain(f));
+      void execute(f,invocation).catch(() => uncertain(f));
       return f.result.promise;
     },
     retire(invocation) { retire(facts(invocation), "PROCESSING_CANCELLED"); },
