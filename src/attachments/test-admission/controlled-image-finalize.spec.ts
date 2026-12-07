@@ -500,7 +500,32 @@ it.each(['refresh','sql'] as const)('VIDEO gate %s failure keeps original error,
    await expect(options.admitNative(Object.freeze({phase:'WORKER_BROKER',deadline:performance.now()+10000}))).rejects.toBe(error);
    const after=query.mock.calls.slice(before).map(x=>x[0]);expect(after).toEqual(mode==='refresh'?[]:['BEGIN','ROLLBACK']);
    const rows=output.mock.calls.map(x=>JSON.parse(String(x[0]))).filter(x=>x.role==='VIDEO_FORWARD_GATE');expect(rows).toHaveLength(1);expect(rows[0].outcome).toBe('FOREGROUND_FAILURE');expect(rows[0].originalClosureObserved).toBe(false);
-   expect(rows[0].phases.map((x:any)=>[x.phase,x.completed])).toEqual(mode==='refresh'?[['SESSION_BOOT_REFRESH',false]]:[['SESSION_BOOT_REFRESH',true],['TRANSACTION_STAGE_INCLUDING_REFRESH',false]]);
+   expect(rows[0].phases.map((x:any)=>[x.phase,x.completed])).toEqual(mode==='refresh'?[['SESSION_BOOT_REFRESH',false]]:[['SESSION_BOOT_REFRESH',true],['PG_CONNECTION_SETUP',false]]);
   });
  }finally{spy.mockRestore();output.mockRestore();for(const k of keys)if(env[k]===undefined)delete process.env[k];else process.env[k]=env[k];}
+});
+
+it("VIDEO successful native gate covers ordered private stage phases",async()=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,env=Object.fromEntries(keys.map(k=>[k,process.env[k]]));let options:any;
+ const proof:typeof import('../storage/processing-quiescence-proof')=require('../storage/processing-quiescence-proof'),original=proof.createVideoProcessingObservationScope;
+ const spy=jest.spyOn(proof,'createVideoProcessingObservationScope').mockImplementation(value=>{options=value;return original(value);});
+ const drafts:typeof import('../initiation/attachment-draft-repository')=require('../initiation/attachment-draft-repository');
+ const auth=jest.spyOn(drafts,'lockAuthorizedDraft').mockResolvedValue({state:'PENDING',format:'VIDEO'} as never);
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';
+  const f=fixture('VIDEO'),query=projectLedger(f),ledgerQuery=query.getMockImplementation()!;
+  // Authorization is separately covered; retain real stage, locks, freshness,
+  // lease validation and transaction settlement in this consumer regression.
+  query.mockImplementation(async(sql:string)=>sql.includes('FROM attachment_processing_lease')?{rowCount:1,rows:[{owner:f.profile.processingOwner,attachment_id:f.h.attachmentId,valid:true}]}:sql.startsWith('SELECT init_fingerprint,lease_owner')?{rowCount:1,rows:[{init_fingerprint:f.facts.initiationFingerprint,lease_owner:f.profile.processingOwner,lease_valid:true}]}:ledgerQuery(sql));
+  const ctx=f.manager.issue(f.h,f.facts,new AbortController().signal);
+  await f.manager.run(ctx,{actorId:f.facts.actorId,attachmentId:f.h.attachmentId},async()=>{},async()=>{
+   const before=query.mock.calls.length;
+   await expect(options.admitNative(Object.freeze({phase:'WORKER_BROKER',deadline:performance.now()+10000}))).resolves.toEqual(expect.any(Number));
+   const sql=query.mock.calls.slice(before).map(x=>x[0]);expect(sql[0]).toBe('BEGIN');expect(sql[sql.length-1]).toBe('COMMIT');expect(sql).not.toContain('ROLLBACK');
+   expect(auth).toHaveBeenCalledTimes(1);
+   const rows=output.mock.calls.map(x=>JSON.parse(String(x[0]))).filter(x=>x.role==='VIDEO_FORWARD_GATE');expect(rows).toHaveLength(1);
+   expect(rows[0]).toMatchObject({outcome:'GATE_CALLBACK_SUCCESS',originalClosureObserved:false,archiveObservation:'NOT_APPLICABLE',phasesTruncated:false});
+   expect(rows[0].phases.map((x:any)=>[x.phase,x.completed])).toEqual(['SESSION_BOOT_REFRESH','PG_CONNECTION_SETUP','PIN_LOCKS_ENTRIES_AND_FRESHNESS','DRAFT_AUTH_AND_LEASE','FINAL_FRESHNESS_COMMIT'].map(phase=>[phase,true]));
+  });
+ }finally{spy.mockRestore();auth.mockRestore();output.mockRestore();for(const k of keys)if(env[k]===undefined)delete process.env[k];else process.env[k]=env[k];}
 });
