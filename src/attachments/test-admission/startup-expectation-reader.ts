@@ -13,13 +13,13 @@ import {
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import { captureColdInputs } from "./cold-inputs";
-import { compileColdPinnedManifest } from "./cold-manifest-compiler";
+import { compileColdPinnedManifest, type ColdManifestCompilation } from "./cold-manifest-compiler";
 import { currentDiagnosticColdInputs } from "./diagnostic-process-inputs";
 import {
   createDiagnosticPgOwner,
   type DiagnosticPgClosure,
 } from "./diagnostic-pg-owner";
-import type { ColdActivationInputs } from "./guard";
+import { validateColdPinnedIdentity, validateEnvelopeValue, type ColdActivationInputs } from "./guard";
 const {
   validatedTestTarget,
 } = require("../../../scripts/phase30-sql-target.cjs");
@@ -200,6 +200,7 @@ export function createDiagnosticStartupExpectation(
 ) {
   if (options === undefined || options === null) return null;
   let original: ColdActivationInputs;
+  let structural: ColdManifestCompilation;
   let deadline: number;
   let identity: Readonly<StartupWaitingIdentity>;
   let connectionString: string;
@@ -222,6 +223,7 @@ export function createDiagnosticStartupExpectation(
     if (!captured) return fail();
     const cold = compileColdPinnedManifest(captured);
     if (!cold) return fail();
+    structural = cold;
     original = captured;
     const d = cold.declarations,
       env = d.envelope;
@@ -307,7 +309,9 @@ export function createDiagnosticStartupExpectation(
       )
         return fail();
       const now = currentDiagnosticColdInputs(original);
-      if (!compileColdPinnedManifest(now)) return fail();
+      const checked = validateColdPinnedIdentity(now, identity.sourceSha, identity.manifestSha256);
+      if (!checked) return fail();
+      validateEnvelopeValue(structural.declarations.envelope, checked.nowMs);
     } catch {
       stop();
       return fail();

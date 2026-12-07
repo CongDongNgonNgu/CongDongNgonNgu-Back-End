@@ -302,3 +302,19 @@ it("actual process revocation after ready denies the next health continuation an
   expect(await original).toBe(receipt);
   expect(owner.snapshot().reader.pg.state).toBe("CLOSED");
 });
+
+it("repeated genuine health capsule checks reuse only the original cold graph",async()=>{
+ const compiler:typeof import('./cold-manifest-compiler')=require('./cold-manifest-compiler'),compile=jest.spyOn(compiler,'compileColdPinnedManifest');
+ const p=await port();process.env.PORT=String(p);const runtime=await start(options());owners.push(runtime);
+ for(let n=0;n<3;n++)expect((await get(p,'/api/v1/health')).status).toBe(200);
+ expect(compile).toHaveBeenCalledTimes(1);
+});
+it.each(['source','bytes','window'] as const)('reused reader graph still rejects fresh %s drift',async(kind)=>{
+ const p=await port();process.env.PORT=String(p);const runtime=await start(options());owners.push(runtime);
+ expect((await get(p,'/api/v1/health')).status).toBe(200);
+ if(kind==='source')process.env.RENDER_GIT_COMMIT='f'.repeat(40);
+ else if(kind==='window')jest.mocked(Date.now).mockReturnValue(Date.parse(runtime.identity().expiresAt));
+ else{const inputs:typeof import('./diagnostic-process-inputs')=require('./diagnostic-process-inputs'),original=inputs.currentDiagnosticColdInputs;jest.spyOn(inputs,'currentDiagnosticColdInputs').mockImplementation(input=>{const value=original(input);return {...value,manifest:Buffer.from('wrong original bytes')};});}
+ await expect(get(p,'/api/v1/health')).rejects.toThrow();
+ expect(runtime.snapshot().reader.state).not.toBe('WAITING');
+});
