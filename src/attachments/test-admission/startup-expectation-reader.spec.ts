@@ -1094,3 +1094,10 @@ it("lost original preflight COMMIT ACK never admits Boot and retains debt throug
   expect(o.snapshot().state).toBe("DEBT");
   expect(a.raw.release).toHaveBeenCalledTimes(1);
 });
+it('ordinary absent activation never samples observer CPU',()=>{
+ const cpu=jest.spyOn(process,'cpuUsage');expect(create()).toBeNull();expect(cpu).not.toHaveBeenCalled();
+});
+it('actual live guard preserves startup failure when observer CPU throws and keeps strict reader snapshot',()=>{
+ const o=owner(),cpu=jest.spyOn(process,'cpuUsage').mockImplementation(()=>{throw Error('observer-private');});
+ const before=Object.keys(o.snapshot()).sort();expect(()=>o.claimDelivery({})).toThrow('TEST_STARTUP_EXPECTATION');expect(cpu).toHaveBeenCalledTimes(2);expect(Object.keys(o.snapshot()).sort()).toEqual(before);expect(JSON.stringify(o.snapshot())).not.toContain('observer-private');
+});

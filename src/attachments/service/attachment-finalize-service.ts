@@ -1,3 +1,5 @@
+import { beginFreshnessJobObservation, type FreshnessCostSnapshot } from "../test-admission/freshness-cost-observer";
+import { isExactDiagnosticTest } from "../video-processing/diagnostic-parent-profile";
 import {
   diagnosticServiceManagers,
   beginDiagnosticFinalization,
@@ -43,7 +45,7 @@ const originalStatusRun=ControlledFinalizeStatuses.prototype.run;
 const originalStatusOwns=ControlledFinalizeStatuses.prototype.owns;
 const originalProducerRun=ControlledTextFinalizations.prototype.run;
 const originalProducerOwns=ControlledTextFinalizations.prototype.owns;
-interface Options {diagnosticAuthority?:DiagnosticServiceAuthority;controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+interface Options {/** Internal observation only; never authorization or resource ownership. */diagnosticFreshnessCost?:()=>FreshnessCostSnapshot|undefined;diagnosticAuthority?:DiagnosticServiceAuthority;controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 interface Request {actorId:string;attachmentId:string;reauthorize:()=>Promise<void>;signal?:AbortSignal;}
 const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b.sizeBytes&&a.sha256===b.sha256&&a.version===b.version&&Object.entries(a.locator).every(([k,v])=>b.locator[k as keyof typeof a.locator]===v);
 /** Shared internal orchestration. All I/O/native work runs outside SQL locks;
@@ -150,19 +152,26 @@ export class AttachmentFinalizeService {
             wrapped.reauthorize,
             signal,
           );
-        return (await originalProducerRun.call(
-          manager as ControlledTextFinalizations,
-          context as ControlledTextFinalizationContext,
-          { actorId: request.actorId, attachmentId: request.attachmentId },
-          wrapped.reauthorize,
-          (access) =>
-            this.execute(
-              { ...wrapped, signal: AbortSignal.any([signal, access.signal]) },
-              access,
-              invocation,
-            ),
-          signal,
-        )) as AttachmentDraftStatus;
+        const finishFreshnessObservation = manager === this.options.controlledVideos && isExactDiagnosticTest()
+          ? beginFreshnessJobObservation(this.options.diagnosticFreshnessCost)
+          : undefined;
+        try {
+          return (await originalProducerRun.call(
+            manager as ControlledTextFinalizations,
+            context as ControlledTextFinalizationContext,
+            { actorId: request.actorId, attachmentId: request.attachmentId },
+            wrapped.reauthorize,
+            (access) =>
+              this.execute(
+                { ...wrapped, signal: AbortSignal.any([signal, access.signal]) },
+                access,
+                invocation,
+              ),
+            signal,
+          )) as AttachmentDraftStatus;
+        } finally {
+          finishFreshnessObservation?.();
+        }
       } finally {
         closeDiagnosticInvocation(invocation);
       }

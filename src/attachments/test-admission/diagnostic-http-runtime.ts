@@ -500,6 +500,8 @@ function buildOriginalApplication(
         controlledVideos: managers.video,
         controlledStatuses: managers.statuses,
         diagnosticAuthority: authority,
+        diagnosticFreshnessCost: () =>
+          (require("./startup-expectation-reader") as typeof import("./startup-expectation-reader")).diagnosticApplicationFreshnessCost(capsule),
       },
     );
     const initiation = new AttachmentInitiationRepository(
