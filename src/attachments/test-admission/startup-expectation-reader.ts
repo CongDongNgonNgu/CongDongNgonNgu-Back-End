@@ -1,3 +1,4 @@
+import { createFreshnessCostObserver, type FreshnessCostSnapshot } from "./freshness-cost-observer";
 import { preflightDiagnosticDatabase } from "./diagnostic-database-preflight";
 import {
   createOriginalDiagnosticHttpRuntime,
@@ -68,6 +69,7 @@ interface ReaderOriginal {
   pg: ReturnType<typeof createDiagnosticPgOwner>;
   deadline: () => number;
   applicationJoined: boolean;
+  freshnessCost: () => FreshnessCostSnapshot;
 }
 // Only the genuine factory below writes these maps; no public registration/redeemer.
 const privateReaderOriginals = new WeakMap<object, ReaderOriginal>();
@@ -289,32 +291,40 @@ export function createDiagnosticStartupExpectation(
       stop();
     }
   }
+  const freshnessCost = createFreshnessCostObserver();
   function live() {
-    latchResourceDebt();
-    if (
-      stopped ||
-      abort.signal.aborted ||
-      performance.now() >=
-        Math.min(deadline, observationDeadline ?? Infinity) ||
-      Date.now() >= Date.parse(identity.expiresAt) ||
-      Date.now() < Date.parse(identity.notBefore)
-    ) {
-      stop();
-      return fail();
-    }
+    const finishObservation = freshnessCost.begin();
+    let observationFailed = true;
     try {
+      latchResourceDebt();
       if (
-        process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
-        process.env.DATABASE_URL !== connectionString
-      )
+        stopped ||
+        abort.signal.aborted ||
+        performance.now() >=
+          Math.min(deadline, observationDeadline ?? Infinity) ||
+        Date.now() >= Date.parse(identity.expiresAt) ||
+        Date.now() < Date.parse(identity.notBefore)
+      ) {
+        stop();
         return fail();
-      const now = currentDiagnosticColdInputs(original);
-      const checked = validateColdPinnedIdentity(now, identity.sourceSha, identity.manifestSha256);
-      if (!checked) return fail();
-      validateEnvelopeValue(structural.declarations.envelope, checked.nowMs);
-    } catch {
-      stop();
-      return fail();
+      }
+      try {
+        if (
+          process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0" ||
+          process.env.DATABASE_URL !== connectionString
+        )
+          return fail();
+        const now = currentDiagnosticColdInputs(original);
+        const checked = validateColdPinnedIdentity(now, identity.sourceSha, identity.manifestSha256);
+        if (!checked) return fail();
+        validateEnvelopeValue(structural.declarations.envelope, checked.nowMs);
+      } catch {
+        stop();
+        return fail();
+      }
+      observationFailed = false;
+    } finally {
+      finishObservation(observationFailed);
     }
   }
   function parse(
@@ -611,8 +621,15 @@ export function createDiagnosticStartupExpectation(
     pg,
     deadline: () => deadline,
     applicationJoined: false,
+    freshnessCost: freshnessCost.snapshot,
   });
   return reader;
+}
+
+/** Observation-only lookup: no live/authority/SQL access or public reader shape change. */
+export function diagnosticApplicationFreshnessCost(candidate: unknown): FreshnessCostSnapshot | undefined {
+  if (!candidate || typeof candidate !== "object") return undefined;
+  return applicationCapsules.get(candidate)?.original.freshnessCost();
 }
 
 /** Fixed same-owner preflight then original Boot.start. No caller approval/resource data. */
