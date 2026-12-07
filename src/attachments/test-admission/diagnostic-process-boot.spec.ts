@@ -1348,3 +1348,13 @@ it("cleanup close denies an original ACTIVE Boot until its local forward admissi
   expect(f.query).not.toHaveBeenCalled();
   expect(f.b.state).toBe("ACTIVE");
 });
+it('compiles the private structural graph only once while every public forward inspection remains fresh',async()=>{
+ const compiler:typeof import('./cold-manifest-compiler')=require('./cold-manifest-compiler');
+ const compile=jest.spyOn(compiler,'compileColdPinnedManifest');
+ const b=create();expect(compile).toHaveBeenCalledTimes(1);await b.start();inspect.mockResolvedValue(ready(b));
+ const composition=b.claimComposition(await b.activate());
+ expect(composition.declarations.manifestSha256).toBe(b.identity().manifestSha256);
+ expect(compile).toHaveBeenCalledTimes(1);
+ process.env.ATTACHMENTS_VIDEO_ENABLED='true';expect(()=>b.claimServiceAuthority(composition)).toThrow('TEST_ADMISSION_DECLARATIONS');
+ expect(compile).toHaveBeenCalledTimes(1);
+});

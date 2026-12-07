@@ -24,7 +24,7 @@ import {
   type ColdManifestCompilation,
 } from "./cold-manifest-compiler";
 import { captureColdInputs } from "./cold-inputs";
-import type { ColdActivationInputs } from "./guard";
+import {validateColdPinnedIdentity,validateEnvelopeValue,type ColdActivationInputs} from "./guard";
 import {
   validatePinnedDeclarations,
   type PinnedDeclarations,
@@ -544,7 +544,16 @@ function observed<T>(f: Facts, work: () => Promise<T>): Promise<T> {
 function revalidate(f: Facts): ColdActivationInputs {
   live(f);
   const input = current(f.input!);
-  if (!compileColdPinnedManifest(input)) return fail();
+  const cold=f.cold;
+  if(!cold)return fail();
+  try {
+    const checked=validateColdPinnedIdentity(input,cold.declarations.sourceSha,cold.declarations.manifestSha256);
+    if(!checked)return fail();
+    validateEnvelopeValue(cold.declarations.envelope,checked.nowMs);
+  } catch {
+    // Preserve the original cold compiler rejection contract.
+    throw Error("TEST_ADMISSION_DECLARATIONS");
+  }
   live(f);
   return input;
 }
