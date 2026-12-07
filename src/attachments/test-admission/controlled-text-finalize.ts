@@ -634,13 +634,16 @@ class ControlledFinalizationContinuation<
       callback: (c: SqlClient) => Promise<R>,
       beforeCommit?: () => void,
       afterCommit?: () => void,
+      profile?: ParentObservedProfile,
     ): Promise<R> => {
+      profile?.phase("PG_CONNECTION_SETUP");
       check();
       const c = await this.pool.connect();
       try {
         await c.query("BEGIN");
         await c.query("SET LOCAL statement_timeout='3000ms'");
         await c.query("SET LOCAL lock_timeout='2000ms'");
+        profile?.phase("PIN_LOCKS_ENTRIES_AND_FRESHNESS");
         await locks(c);
         await entries(c);
         const fresh = async () => {
@@ -674,7 +677,9 @@ class ControlledFinalizationContinuation<
           check();
         };
         await fresh();
+        profile?.phase("DRAFT_AUTH_AND_LEASE");
         const result = await callback(c);
+        profile?.phase("FINAL_FRESHNESS_COMMIT");
         await fresh();
         beforeCommit?.();
         try {
@@ -718,7 +723,6 @@ class ControlledFinalizationContinuation<
       profile?.phase("SESSION_BOOT_REFRESH");
       await refresh();
       check();
-      profile?.phase("TRANSACTION_STAGE_INCLUDING_REFRESH");
       await stage(async (c) => {
         const a = await lockAuthorizedDraft(c, f.actorId, h.attachmentId);
         const row = (
@@ -748,7 +752,7 @@ class ControlledFinalizationContinuation<
           lease.valid !== true
         )
           return fail();
-      });
+      }, undefined, undefined, profile);
       check();
       if (scope.signal.aborted) return fail();
     };
