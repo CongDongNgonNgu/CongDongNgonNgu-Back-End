@@ -97,6 +97,18 @@ function localLiteral(options:LocalIdentityInputs,sha:string,hash:string):{liter
     if (createHash('sha256').update(literal).digest('hex') !== hash) return reject();
   return {literal,nowMs:nowMs!};
 }
+/** Fresh local identity/full literal hash only. Reuses the exact guard; no parse/lowering or admission grant.
+ * Original pins must come from the caller's private previously compiled graph, never the fresh input itself. */
+export function validateColdPinnedIdentity(options:ColdActivationInputs|undefined,originalSourceSha:string,originalManifestSha256:string):Readonly<{sourceSha:string;manifestSha256:string;nowMs:number}>|null{
+ try{
+  const activation=options?.activation;if(activation===undefined)return null;
+  const active=record(activation,['expectedSourceSha','expectedManifestSha256']);
+  const sha=active.expectedSourceSha,hash=active.expectedManifestSha256;
+  if(typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)||typeof hash!=='string'||!/^[a-f0-9]{64}$/.test(hash)||sha!==originalSourceSha||hash!==originalManifestSha256)return reject();
+  const checked=localLiteral(options!,sha,hash);
+  return Object.freeze({sourceSha:sha,manifestSha256:hash,nowMs:checked.nowMs});
+ }catch{return reject();}
+}
 /** Cold local identity and literal parsing only. No receipt/deployment observation,
  * envelope acceptance, DB clock, full-manifest validation or admission authority.
  * Missing activation observes no other options; external pins are never derived. */

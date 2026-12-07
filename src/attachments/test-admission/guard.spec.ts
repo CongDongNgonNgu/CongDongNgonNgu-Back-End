@@ -57,3 +57,21 @@ it('compatibility wrapper validates against the same once-read server time',()=>
  Object.defineProperty(f,'nowMs',{get(){reads++;if(reads>1)throw Error('private second time');return time;}});
  expect(validateActivationEnvelope(f)).not.toBeNull();expect(reads).toBe(1);
 });
+import {validateColdPinnedIdentity} from './guard';
+describe('fresh identity without repeating private structural compilation',()=>{
+ const cold=()=>{const f:any=fixture();delete f.activation.expectedDeploymentId;return f;};
+ it('hashes every complete literal and anchors both fresh pins to the original graph',()=>{
+  const f=cold(),hash=f.activation.expectedManifestSha256;
+  expect(validateColdPinnedIdentity(f,SHA,hash)).toMatchObject({sourceSha:SHA,manifestSha256:hash,nowMs:f.nowMs});
+  f.manifest[3]^=1;expect(()=>validateColdPinnedIdentity(f,SHA,hash)).toThrow();
+  f.activation.expectedManifestSha256=createHash('sha256').update(f.manifest).digest('hex');expect(()=>validateColdPinnedIdentity(f,SHA,hash)).toThrow();
+ });
+ it.each(['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH','RENDER_GIT_COMMIT','ATTACHMENTS_ENABLED','ATTACHMENTS_IMAGE_ENABLED','ATTACHMENTS_VIDEO_ENABLED','ATTACHMENTS_TEXT_ENABLED','NODE_OPTIONS','NODE_PATH','LD_PRELOAD','LD_LIBRARY_PATH'])('rejects fresh %s drift',key=>{
+  const f=cold();f.env[key]='changed';expect(()=>validateColdPinnedIdentity(f,SHA,f.activation.expectedManifestSha256)).toThrow();
+ });
+ it.each(['config','platform','arch','execArgv','nowMs','source'])('retains dynamic %s validation',mode=>{
+  const f=cold(),hash=f.activation.expectedManifestSha256;
+  if(mode==='config')f.config.attachments.video=true;if(mode==='platform')f.platform='win32';if(mode==='arch')f.arch='arm64';if(mode==='execArgv')f.execArgv=['--inspect'];if(mode==='nowMs')f.nowMs=NaN;if(mode==='source'){f.activation.expectedSourceSha='b'.repeat(40);f.env.RENDER_GIT_COMMIT='b'.repeat(40);}
+  expect(()=>validateColdPinnedIdentity(f,SHA,hash)).toThrow();
+ });
+});
