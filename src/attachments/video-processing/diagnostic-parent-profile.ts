@@ -3,7 +3,10 @@ import type { ArchivalVerificationObservation } from './job-archival-verificatio
 export type ProfileRole=VideoCommandKind|'VIDEO_WORKER'|'WHOLE_VIDEO_WORKER';
 export type ProfilePhase='HOST'|'MANIFEST'|'FF_ARCHIVES'|'TIME_BUNDLE_AND_EXECUTABLE'|'EXECUTABLES_TIME_BUNDLE_AND_BROKER'|'BROKER_ADMISSION'|'BROKER_PREPARATION_OBSERVED'|'COMMAND_ADMISSION'|'PERMIT_EXECUTION_ORIGINAL_CLOSE'|'NODE_FILE'|'WORKER_FILE'|'BROKER_FILE'|'WORKER_GRAPH'|'SCRATCH_SETUP'|'WORKER_ADMISSION'|'PERMIT_WORKER_SOURCE_VALIDATION';
 export type ProfileOutcome='COMMAND_SUCCESS_ORIGINAL_CLOSED'|'SOURCE_VALIDATED_ORIGINAL_RETAINED'|'FOREGROUND_FAILURE';
-interface PhaseSample {phase:ProfilePhase;observedMs:number;completed:boolean}
+type CpuSnapshot=Readonly<{user:number;system:number}>;
+interface PhaseSample {phase:ProfilePhase;observedMs:number;completed:boolean;cpuUsageMicros:CpuSnapshot|null}
+const cpuSnapshot=():CpuSnapshot|null=>{try{if(!isExactDiagnosticTest())return null;const value=process.cpuUsage();if(!value||![value.user,value.system].every(n=>Number.isSafeInteger(n)&&n>=0))return null;return{user:value.user,system:value.system};}catch{return null;}};
+const cpuDelta=(before:CpuSnapshot|null,after:CpuSnapshot|null):CpuSnapshot|null=>before&&after&&after.user>=before.user&&after.system>=before.system?{user:after.user-before.user,system:after.system-before.system}:null;
 export interface ParentObservedProfile {phase(value:ProfilePhase):void;archive(value:ArchivalVerificationObservation):void;finish(outcome:ProfileOutcome,originalClosureObserved:boolean):void}
 const roles:readonly ProfileRole[]=['TIME_VERSION','FFMPEG_VERSION','FFPROBE_VERSION','SOURCE_PROBE','SOURCE_DECODE','NORMALIZE','OUTPUT_PROBE','OUTPUT_DECODE','THUMBNAIL','THUMBNAIL_DECODE','VIDEO_WORKER','WHOLE_VIDEO_WORKER'];
 const phases:readonly ProfilePhase[]=['HOST','MANIFEST','FF_ARCHIVES','TIME_BUNDLE_AND_EXECUTABLE','EXECUTABLES_TIME_BUNDLE_AND_BROKER','BROKER_ADMISSION','BROKER_PREPARATION_OBSERVED','COMMAND_ADMISSION','PERMIT_EXECUTION_ORIGINAL_CLOSE','NODE_FILE','WORKER_FILE','BROKER_FILE','WORKER_GRAPH','SCRATCH_SETUP','WORKER_ADMISSION','PERMIT_WORKER_SOURCE_VALIDATION'];
@@ -14,15 +17,15 @@ export function isExactDiagnosticTest():boolean {try{return process.env.NODE_ENV
 export function createParentObservedProfile(role:ProfileRole):ParentObservedProfile {
  if(!isExactDiagnosticTest()||!roles.includes(role))return noop;
  let began:number;try{began=performance.now();if(!Number.isFinite(began))return noop;}catch{return noop;}
- let emitted=false,invalid=false,truncated=false,active:ProfilePhase|undefined,last=began;
+ let emitted=false,invalid=false,truncated=false,active:ProfilePhase|undefined,last=began,lastCpu:CpuSnapshot|null=null;
  let archiveObservation:ArchivalVerificationObservation|'NOT_APPLICABLE'|'NOT_REACHED'=role==='TIME_VERSION'||role.endsWith('WORKER')?'NOT_APPLICABLE':'NOT_REACHED';
  const samples:PhaseSample[]=[];
  const clock=()=>{const now=performance.now();if(!Number.isFinite(now)||now<last){invalid=true;return null;}return now;};
  return Object.freeze({
-  phase(value:ProfilePhase){try{if(emitted||invalid||!phases.includes(value))return;const now=clock();if(now===null)return;if(samples.length>=15){truncated=true;return;}if(active)samples.push({phase:active,observedMs:Math.floor(now-last),completed:true});active=value;last=now;}catch{invalid=true;}},
+  phase(value:ProfilePhase){try{if(emitted||invalid||!phases.includes(value))return;const now=clock();if(now===null)return;if(samples.length>=15){truncated=true;return;}const cpu=cpuSnapshot();if(active)samples.push({phase:active,observedMs:Math.floor(now-last),completed:true,cpuUsageMicros:cpuDelta(lastCpu,cpu)});active=value;last=now;lastCpu=cpu;}catch{invalid=true;}},
   archive(value:ArchivalVerificationObservation){if(!emitted&&['VERIFIED_NOW','REUSED','STANDALONE_VERIFIED'].includes(value))archiveObservation=value;},
-  finish(outcome:ProfileOutcome,originalClosureObserved:boolean){try{if(emitted||invalid||!outcomes.includes(outcome)||typeof originalClosureObserved!=='boolean')return;emitted=true;const now=clock();if(now===null||!isExactDiagnosticTest())return;const complete=outcome!=='FOREGROUND_FAILURE',observed=active?[...samples,{phase:active,observedMs:Math.floor(now-last),completed:complete}]:samples;
-   console.info(JSON.stringify({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role,outcome,originalClosureObserved,archiveObservation,phases:observed,totalObservedMs:Math.floor(now-began),phasesTruncated:truncated,timeBasis:'PARENT_WALL_NOT_ISOLATED_C_OR_SQL_CPU',scope:'OBSERVATION_ONLY_NOT_AUTHORIZATION_OR_JOB_ACCEPTANCE'}));
+  finish(outcome:ProfileOutcome,originalClosureObserved:boolean){try{if(emitted||invalid||!outcomes.includes(outcome)||typeof originalClosureObserved!=='boolean')return;emitted=true;const now=clock();if(now===null||!isExactDiagnosticTest())return;const cpu=cpuSnapshot(),complete=outcome!=='FOREGROUND_FAILURE',observed=active?[...samples,{phase:active,observedMs:Math.floor(now-last),completed:complete,cpuUsageMicros:cpuDelta(lastCpu,cpu)}]:samples;
+   console.info(JSON.stringify({kind:'DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT',role,outcome,originalClosureObserved,archiveObservation,phases:observed,totalObservedMs:Math.floor(now-began),phasesTruncated:truncated,timeBasis:'PARENT_WALL_NOT_ISOLATED_C_OR_SQL_CPU',cpuScope:'API_PROCESS_DURING_PARENT_PHASE_NOT_CHILD_SQL_OR_EXCLUSIVE_TASK_CPU',scope:'OBSERVATION_ONLY_NOT_AUTHORIZATION_OR_JOB_ACCEPTANCE'}));
   }catch{/* Never change original settlement or retry a failed logger. */}},
  });
 }
