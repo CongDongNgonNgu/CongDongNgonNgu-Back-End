@@ -487,3 +487,20 @@ it("memoizes the configured VIDEO factory only for original declaration, lowerin
   expect(()=>create.call(ledger,f.d,f.p,createColdVideoProcessor())).toThrow();
   expect(()=>manager.issue({...f.h},f.facts,new AbortController().signal)).toThrow();expect(f.connect).not.toHaveBeenCalled();
 });
+
+it.each(['refresh','sql'] as const)('VIDEO gate %s failure keeps original error, checks/order and unfinished phase even if logger throws',async mode=>{
+ const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,env=Object.fromEntries(keys.map(k=>[k,process.env[k]]));let options:any;
+ const proof:typeof import('../storage/processing-quiescence-proof')=require('../storage/processing-quiescence-proof'),original=proof.createVideoProcessingObservationScope;
+ const spy=jest.spyOn(proof,'createVideoProcessingObservationScope').mockImplementation(value=>{options=value;return original(value);});
+ const output=jest.spyOn(console,'info').mockImplementation(()=>{throw Error('logger failed');});
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';
+  const f=fixture('VIDEO'),query=projectLedger(f),ctx=f.manager.issue(f.h,f.facts,new AbortController().signal),error=new (require('../../auth/session/session.service').SessionFailure)('GATE_TEST');let rejectRefresh=false;
+  await f.manager.run(ctx,{actorId:f.facts.actorId,attachmentId:f.h.attachmentId},async()=>{if(rejectRefresh)throw error;},async()=>{
+   const before=query.mock.calls.length;rejectRefresh=mode==='refresh';if(mode==='sql')query.mockRejectedValueOnce(error);
+   await expect(options.admitNative(Object.freeze({phase:'WORKER_BROKER',deadline:performance.now()+10000}))).rejects.toBe(error);
+   const after=query.mock.calls.slice(before).map(x=>x[0]);expect(after).toEqual(mode==='refresh'?[]:['BEGIN','ROLLBACK']);
+   const rows=output.mock.calls.map(x=>JSON.parse(String(x[0]))).filter(x=>x.role==='VIDEO_FORWARD_GATE');expect(rows).toHaveLength(1);expect(rows[0].outcome).toBe('FOREGROUND_FAILURE');expect(rows[0].originalClosureObserved).toBe(false);
+   expect(rows[0].phases.map((x:any)=>[x.phase,x.completed])).toEqual(mode==='refresh'?[['SESSION_BOOT_REFRESH',false]]:[['SESSION_BOOT_REFRESH',true],['TRANSACTION_STAGE_INCLUDING_REFRESH',false]]);
+  });
+ }finally{spy.mockRestore();output.mockRestore();for(const k of keys)if(env[k]===undefined)delete process.env[k];else process.env[k]=env[k];}
+});

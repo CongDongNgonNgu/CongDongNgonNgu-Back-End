@@ -1,3 +1,4 @@
+import { createVideoForwardGateProfiles, type ParentObservedProfile } from '../video-processing/diagnostic-parent-profile';
 import { isDeepStrictEqual } from "node:util";
 import { parseControlTuple } from "./activation-control";
 import {
@@ -712,9 +713,12 @@ class ControlledFinalizationContinuation<
       this.sourceUploads.markFinalization(f.custody, "ROLLBACK");
       throw error;
     }
-    const admitForward = async () => {
+    const gateProfiles = media?.format === "VIDEO" ? createVideoForwardGateProfiles() : undefined;
+    const admitForward = async (profile?: ParentObservedProfile) => {
+      profile?.phase("SESSION_BOOT_REFRESH");
       await refresh();
       check();
+      profile?.phase("TRANSACTION_STAGE_INCLUDING_REFRESH");
       await stage(async (c) => {
         const a = await lockAuthorizedDraft(c, f.actorId, h.attachmentId);
         const row = (
@@ -753,11 +757,11 @@ class ControlledFinalizationContinuation<
       source: f.source,
       deadline,
       signal,
-      admit: admitForward,
+      admit: () => admitForward(),
     };
     scope = media?.format === "VIDEO"
       ? createVideoProcessingObservationScope({ ...scopeOptions, processor: (this.mediaProfiles as ResolvedVideoFinalizationProfiles).processor,
-          admitNative: async gate => { await admitForward(); return Math.min(deadline, gate.deadline); } })
+          admitNative: async gate => { const profile=gateProfiles!(gate);let success=false;try{await admitForward(profile);const limit=Math.min(deadline,gate.deadline);success=true;return limit;}finally{profile.finish(success?"GATE_CALLBACK_SUCCESS":"FOREGROUND_FAILURE",false);} } })
       : media
         ? createImageProcessingObservationScope({ ...scopeOptions, processor: (this.mediaProfiles as ResolvedImageFinalizationProfiles).processor,
             admitNative: async () => { await admitForward(); return deadline; } })
