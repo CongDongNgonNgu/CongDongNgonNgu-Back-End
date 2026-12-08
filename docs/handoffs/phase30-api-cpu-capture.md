@@ -65,9 +65,12 @@ normal completion and abort/disconnect. Existing CI Node24.18.1 jobs are unchang
 Reduction starts only after successful stop callback, while unsealed and outside
 manager timing. Raw profile references are transient and never logged, cloned,
 serialized, sorted, or retained in the ledger. Late sealed payloads are discarded.
-Caps before traversal: 20000 nodes, 4096 samples, 40000 edges, ancestry depth32,
+Caps before traversal: 20000 nodes, 4096 samples, 40000 edges,
 2048-character frame strings, 16 static categories, 32 buckets per category.
-Invalid/over-limit data yields fixed DROPPED; unsuccessful captures UNAVAILABLE.
+All-node iterative ancestry validation and memoized categories bound graph/sample
+work by these counts; valid deep stacks no longer have a separate depth32 cutoff.
+Invalid/over-limit data yields DROPPED with a fixed reason enum; unsuccessful
+captures UNAVAILABLE. See [reducer revision](phase30-api-cpu-reduction.md).
 
 Fixed labels are FINALIZE, AUTH_IDENTITY, BOOT_FRESHNESS, SQL_OWNER_ADMISSION,
 NATIVE_ARTIFACT_PROTOCOL, HTTP_TRANSPORT, PG_CLIENT_POOL, PG_PARSER, PG_SASL,

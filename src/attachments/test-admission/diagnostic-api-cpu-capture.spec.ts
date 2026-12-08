@@ -396,46 +396,208 @@ it("capsule remaining deadline caps setup observation budget", async () => {
     jest.useRealTimers();
   }
 });
-it.each([
-  () => ({ ...profile(), samples: [999, 999] }),
-  () => ({ ...profile(), timeDeltas: [-1, 20] }),
-  () => ({
-    ...profile(),
-    samples: Array(4097).fill(2),
-    timeDeltas: Array(4097).fill(1),
-  }),
-  () => ({
-    ...profile(),
-    nodes: [
-      { id: 1, callFrame: { functionName: "x", url: "" }, children: [1] },
-    ],
-  }),
-  () => ({ ...profile(), nodes: Array(20001).fill({ id: 1 }) }),
-  () => ({
-    ...profile(),
-    nodes: [
-      {
-        id: 1,
-        callFrame: { functionName: "x", url: "" },
-        children: Array(40001).fill(2),
+const invalidProfiles: readonly (readonly [string, () => unknown])[] = [
+  ["PROFILE_SHAPE", () => null],
+  ["PROFILE_TIME", () => ({ ...profile(), startTime: -1 })],
+  ["PROFILE_TIME", () => ({ ...profile(), endTime: 29.5 })],
+  ["SAMPLE_INVALID", () => ({ ...profile(), samples: [999, 999] })],
+  ["SAMPLE_TIME", () => ({ ...profile(), timeDeltas: [-1, 20] })],
+  ["SAMPLE_TIME", () => ({ ...profile(), timeDeltas: [10, 21] })],
+  [
+    "PROFILE_LIMIT",
+    () => ({
+      ...profile(),
+      samples: Array(4097).fill(2),
+      timeDeltas: Array(4097).fill(1),
+    }),
+  ],
+  [
+    "GRAPH_INVALID",
+    () => ({
+      ...profile(),
+      nodes: [
+        { id: 1, callFrame: { functionName: "x", url: "" }, children: [1] },
+      ],
+    }),
+  ],
+  [
+    "PROFILE_LIMIT",
+    () => ({ ...profile(), nodes: Array(20001).fill({ id: 1 }) }),
+  ],
+  [
+    "EDGE_LIMIT",
+    () => ({
+      ...profile(),
+      nodes: [
+        {
+          id: 1,
+          callFrame: { functionName: "x", url: "" },
+          children: Array(40001).fill(2),
+        },
+      ],
+    }),
+  ],
+  [
+    "NODE_SHAPE",
+    () => ({
+      ...profile(),
+      nodes: [
+        { id: 1, callFrame: { functionName: "x".repeat(2049), url: "" } },
+      ],
+    }),
+  ],
+  [
+    "REDUCTION_EXCEPTION",
+    () => ({
+      get nodes() {
+        throw Error("private-actor-error");
       },
-    ],
-  }),
-  () => ({
-    ...profile(),
-    nodes: [{ id: 1, callFrame: { functionName: "x".repeat(2049), url: "" } }],
-  }),
-  () => ({
-    ...profile(),
-    nodes: Array.from({ length: 33 }, (_, i) => ({
-      id: i,
-      callFrame: { functionName: "x", url: "" },
-      children: i < 32 ? [i + 1] : [],
-    })),
-  }),
-])("drops malformed or over-limit data with no partial attribution", (make) => {
-  expect(reduceApiCpuProfile(make())).toEqual({ state: "DROPPED" });
+    }),
+  ],
+];
+it.each(invalidProfiles)(
+  "drops invalid data with fixed reason %s and no partial attribution",
+  (reason, make) => {
+    const reduced = reduceApiCpuProfile(make());
+    expect(reduced).toEqual({ state: "DROPPED", reason });
+    expect(JSON.stringify(reduced)).not.toMatch(
+      /private|actor|file:|Error|stack/,
+    );
+  },
+);
+const unknownFrame = () => ({ functionName: "private-unknown", url: "" });
+const moduleFrame = (index: 0 | 1) => ({
+  functionName: "private-module",
+  url:
+    index === 0
+      ? "file:///private/dist/attachments/service/attachment-finalize-service.js"
+      : "file:///private/dist/auth/session/session.service.js",
 });
+function chainProfile(depth: number) {
+  return {
+    ...profile(),
+    nodes: Array.from({ length: depth }, (_, id) => ({
+      id,
+      callFrame: id === 0 ? moduleFrame(0) : unknownFrame(),
+      children: id < depth - 1 ? [id + 1] : [],
+    })),
+    samples: [depth - 1, depth - 1],
+  };
+}
+it.each([33, 84, 20000])(
+  "accepts valid depth %s without recursion or losing root id zero attribution",
+  (depth) => {
+    const input = chainProfile(depth),
+      forward = reduceApiCpuProfile(input);
+    expect(forward.state).toBe("COMPLETE");
+    if (forward.state !== "COMPLETE") throw Error("EXPECTED_COMPLETE");
+    expect(forward.sampleCounts[0]).toBe(2);
+    expect(forward.elapsedSamplingMicros[0]).toBe(30);
+    expect(
+      reduceApiCpuProfile({ ...input, nodes: [...input.nodes].reverse() }),
+    ).toEqual(forward);
+  },
+);
+it("resolves nearest recognized ancestor with own-label precedence regardless of input order", () => {
+  const nodes = [
+    { id: 0, callFrame: moduleFrame(0), children: [1] },
+    {
+      id: 1,
+      callFrame: {
+        functionName: "private-other",
+        url: "file:///private/other.js",
+      },
+      children: [2],
+    },
+    { id: 2, callFrame: unknownFrame(), children: [3] },
+    { id: 3, callFrame: moduleFrame(1), children: [4] },
+    {
+      id: 4,
+      callFrame: {
+        functionName: "private-other",
+        url: "file:///private/other.js",
+      },
+      children: [5],
+    },
+    { id: 5, callFrame: unknownFrame(), children: [] },
+    {
+      id: 6,
+      callFrame: {
+        functionName: "private-other",
+        url: "file:///private/other.js",
+      },
+      children: [7],
+    },
+    { id: 7, callFrame: unknownFrame(), children: [] },
+    { id: 8, callFrame: unknownFrame(), children: [] },
+  ];
+  const input = {
+    startTime: 0,
+    endTime: 45,
+    nodes,
+    samples: nodes.map((n) => n.id),
+    timeDeltas: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  };
+  const value = reduceApiCpuProfile(input);
+  expect(value.state).toBe("COMPLETE");
+  if (value.state !== "COMPLETE") throw Error("EXPECTED_COMPLETE");
+  expect(value.sampleCounts).toEqual([
+    3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1,
+  ]);
+  expect(value.elapsedSamplingMicros).toEqual([
+    6, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 9,
+  ]);
+  expect(
+    reduceApiCpuProfile({
+      ...input,
+      nodes: [
+        nodes[5],
+        nodes[8],
+        nodes[2],
+        nodes[6],
+        nodes[0],
+        nodes[7],
+        nodes[4],
+        nodes[1],
+        nodes[3],
+      ],
+    }),
+  ).toEqual(value);
+});
+it.each([
+  [
+    { id: 0, callFrame: moduleFrame(0), children: [1] },
+    { id: 1, callFrame: moduleFrame(1), children: [0] },
+  ],
+  [
+    { id: 0, callFrame: unknownFrame(), children: [] },
+    { id: 1, callFrame: moduleFrame(0), children: [2] },
+    { id: 2, callFrame: moduleFrame(1), children: [1] },
+  ],
+  [
+    { id: 0, callFrame: moduleFrame(0), children: [1, 1] },
+    { id: 1, callFrame: unknownFrame(), children: [] },
+  ],
+  [
+    { id: 0, callFrame: unknownFrame(), children: [2] },
+    { id: 1, callFrame: moduleFrame(0), children: [2] },
+    { id: 2, callFrame: unknownFrame(), children: [] },
+  ],
+  [{ id: 0, callFrame: moduleFrame(0), children: [999] }],
+])(
+  "validates every malformed graph even recognized-label disconnected cycles with zero samples",
+  (...nodes) => {
+    expect(
+      reduceApiCpuProfile({
+        startTime: 0,
+        endTime: 0,
+        nodes,
+        samples: [],
+        timeDeltas: [],
+      }),
+    ).toEqual({ state: "DROPPED", reason: "GRAPH_INVALID" });
+  },
+);
 it("private JS names remain OTHER_JS, root/program are UNATTRIBUTED, and exact auth/native suffixes classify", () => {
   for (const [url, index] of [
     ["file:///private/dist/auth/session/session.service.js", 1],
