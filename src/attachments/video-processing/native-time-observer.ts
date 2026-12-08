@@ -382,6 +382,23 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
+      if (retainBytes) {
+        const hash = createHash("sha256"), buffer = Buffer.alloc(info.size + 1);
+        let size = 0;
+        for (;;) {
+          live(f);
+          const length = Math.min(1048576, buffer.length - size, maximum + 1 - size);
+          const { bytesRead } = await handle.read(buffer, size, length, null);
+          live(f);
+          if (bytesRead < 0 || bytesRead > length) return unavailable();
+          if (!bytesRead) break;
+          const at = size; size += bytesRead;
+          if (size > info.size || size > maximum) return unavailable();
+          hash.update(buffer.subarray(at, size));
+        }
+        if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
+        return buffer.subarray(0, size);
+      }
       const hash = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, info.size + 1)), chunks: Buffer[] = [];
       let size = 0;
       for (;;) {
