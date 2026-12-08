@@ -156,6 +156,21 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
     operations.add(task);
     return task;
   }
+  /** Keep pending/rejected originals; fulfilled results need no lifetime retention. */
+  function retainOriginal<T>(task: Operation, actual: Promise<T>): void {
+    task.original = actual;
+    void actual.then(
+      () => {
+        // Some driver callbacks mark settlement before resolving actual. The
+        // direct-query wrapper marks it in its own fulfillment continuation.
+        queueMicrotask(() => {
+          if (task.state === "FULFILLED" && task.original === actual)
+            task.original = undefined;
+        });
+      },
+      () => {},
+    );
+  }
   function settled(task: Operation, error?: unknown) {
     if (task.state !== "PENDING") {
       debt = true;
@@ -299,7 +314,7 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
         reject(error);
       }
     });
-    task.original = actual;
+    retainOriginal(task, actual);
     void actual.catch(() => {});
     return originalOnly ? actual : foreground(actual, signal);
   }
@@ -364,7 +379,7 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
         reject(error);
       }
     });
-    task.original = actual;
+    retainOriginal(task, actual);
     void actual.catch(() => {});
     return foreground(actual, signal);
   }
@@ -397,7 +412,7 @@ export function createDiagnosticPgOwner(options: { connectionString: string }) {
           catch (releaseError) { if (!queryFailed) throw releaseError; }
         }
       })();
-      task.original = actual;
+      retainOriginal(task, actual);
       void actual.then(
         () => settled(task),
         (error) => settled(task, error),
