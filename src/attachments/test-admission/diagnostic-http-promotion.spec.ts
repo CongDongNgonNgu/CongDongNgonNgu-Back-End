@@ -13,7 +13,21 @@ const model = {
   source: undefined as any,
   candidates: new Map<string, any>(),
   attempts: new Map<string, string>(),
+  cpuOptions:undefined as any,
+  cpuSessions:0,
+  cpuDisconnects:0,
+  cpuMissing:false,
+  cpuDebt:false,
+  cpuCallbacks:[] as Function[],
+  cpuModuleLoads:0,
 };
+jest.mock('./diagnostic-api-cpu-capture',()=>{model.cpuModuleLoads++;return jest.requireActual('./diagnostic-api-cpu-capture');});
+jest.mock('node:inspector',()=>({Session:class {
+  constructor(){model.cpuSessions++;}
+  connect(){}
+  post(method:string,_params:any,callback:Function){if(model.cpuMissing)model.cpuCallbacks.push(callback);else callback(null,method==='Profiler.stop'?{profile:{startTime:0,endTime:0,nodes:[],samples:[],timeDeltas:[]}}:{});}
+  disconnect(){model.cpuDisconnects++;if(!model.cpuDebt)for(const cb of model.cpuCallbacks.splice(0))process.nextTick(cb,Error('CLOSED'));}
+}}));
 jest.mock("./diagnostic-database-preflight", () => ({
   preflightDiagnosticDatabase: jest.fn(async () => {}),
 }));
@@ -199,6 +213,7 @@ import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixtu
 import type { AddressInfo } from "node:net";
 const envKeys = [
   "NODE_ENV",
+  "PHASE30_API_CPU_CAPTURE",
   "RENDER_SERVICE_ID",
   "RENDER_GIT_BRANCH",
   "RENDER_GIT_COMMIT",
@@ -267,6 +282,11 @@ it.each([
   "stop-init",
   "reader-close",
   "bad-config",
+  "cpu-inert",
+  "cpu-inert-false",
+  "cpu-clean",
+  "cpu-stop-setup",
+  "cpu-native-debt",
 ] as const)(
   "original private capsule lifecycle: %s",
   async (scenario) => {
@@ -284,6 +304,7 @@ it.each([
     model.closeGate = undefined;
     model.resourceLoads = 0;
     model.resourceEnds = 0;
+    model.cpuSessions=0;model.cpuDisconnects=0;model.cpuMissing=false;model.cpuOptions=undefined;model.cpuDebt=false;model.cpuCallbacks=[];
     model.now = f.nowMs!;
     let releaseGate!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -293,10 +314,18 @@ it.each([
       scenario === "stop-load" || scenario === "flags-load" ? gate : undefined;
     let initEntered = false;
     try {
+      if(scenario.startsWith('cpu-')){
+        const module=require('../service/attachment-finalize-service'),Original=module.AttachmentFinalizeService;
+        jest.spyOn(module,'AttachmentFinalizeService').mockImplementation(((...args:any[])=>{
+          model.cpuOptions=args[3];return Reflect.construct(Original,args);
+        }) as any);
+      }
       for (const k of envKeys) {
         const value = (f.env as any)[k];
         value === undefined ? delete process.env[k] : (process.env[k] = value);
       }
+      if(scenario.startsWith('cpu-')&&!scenario.startsWith('cpu-inert'))process.env.PHASE30_API_CPU_CAPTURE='true';
+      if(scenario==='cpu-inert-false')process.env.PHASE30_API_CPU_CAPTURE='false';
       Object.assign(process.env, {
         DATABASE_URL:
           "postgresql://fixture:public-dummy@ep-crimson-grass-azmsfir8-pooler.c-3.ap-southeast-1.aws.neon.tech/neondb?sslmode=require",
@@ -404,6 +433,11 @@ it.each([
           "active-default",
           "authenticated-body-close",
           "authenticated-response-close",
+          "cpu-inert",
+          "cpu-inert-false",
+          "cpu-clean",
+          "cpu-stop-setup",
+          "cpu-native-debt",
         ].includes(scenario)
       ) {
         await until(() =>
@@ -461,6 +495,33 @@ it.each([
       expect(model.resourceLoads).toBe(1);
       expect(listen).toHaveBeenCalledTimes(1);
       expect((await get(port, "/api/v1/health")).status).toBe(200);
+      if(scenario.startsWith('cpu-')){
+        expect(model.cpuSessions).toBe(0);
+        if(scenario.startsWith('cpu-inert')){
+          process.env.PHASE30_API_CPU_CAPTURE='true'; // Assembly choice is immutable.
+          expect(model.cpuOptions.diagnosticBeginCpuCapture).toBeUndefined();
+          expect(model.cpuModuleLoads).toBe(0);
+          const receipt=await owner.stop();expect(owner.inspectClosure(receipt)).toBe('OWNED_DIAGNOSTIC_WAITING_CLOSED');return;
+        }
+        process.env.PHASE30_API_CPU_CAPTURE='false'; // Already opted in at assembly.
+        if(scenario!=='cpu-clean')model.cpuMissing=true;
+        model.cpuDebt=scenario==='cpu-native-debt';
+        const began=model.cpuOptions.diagnosticBeginCpuCapture();
+        if(scenario==='cpu-clean'){
+          const finish=await began;await finish();
+          await (await model.cpuOptions.diagnosticBeginCpuCapture())();
+          expect(model.cpuSessions).toBe(1);expect(model.cpuDisconnects).toBe(1);
+          const receipt=await owner.stop();expect(owner.inspectClosure(receipt)).toBe('OWNED_DIAGNOSTIC_WAITING_CLOSED');
+        }else{
+          const ending=owner.stop();void ending.catch(()=>{});
+          await (await began)();
+          if(scenario==='cpu-native-debt'){
+            await expect(ending).rejects.toThrow();expect(owner.snapshot().state).not.toBe('CLOSED');
+          }else{const receipt=await ending;expect(owner.inspectClosure(receipt)).toBe('OWNED_DIAGNOSTIC_WAITING_CLOSED');}
+          expect(model.cpuSessions).toBe(1);expect(model.cpuDisconnects).toBe(1);
+        }
+        return;
+      }
       const unauthorized = await new Promise<number>((resolve, reject) => {
         const req = request(
           {
@@ -607,7 +668,10 @@ it.each([
       expect(owner.snapshot().reader.pg.state).toBe("CLOSED");
     } finally {
       releaseGate();
-      if (owner) await owner.stop();
+      if (owner) {
+        if(scenario==='cpu-stop-setup'||scenario==='cpu-native-debt')await owner.stop().catch(()=>{});
+        else await owner.stop();
+      }
       jest.restoreAllMocks();
       for (const [k, d] of descriptors) Object.defineProperty(process, k, d);
       for (const [k, v] of saved)
