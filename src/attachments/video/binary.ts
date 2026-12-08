@@ -51,14 +51,14 @@ export class Bits {
 }
 export function rbsp(nal: Buffer): Buffer {
   content(nal.length >= 2 && !(nal[0] & 0x80));
-  const out: number[] = []; let zeroes = 0;
+  const out = Buffer.alloc(nal.length - 1); let zeroes = 0, size = 0;
   for (let p = 1; p < nal.length; p++) {
     const byte = nal[p];
     if (zeroes >= 2) {
       if (byte === 3) { content(p + 1 < nal.length && nal[p + 1] <= 3); zeroes = 0; continue; }
       content(byte > 2);
     }
-    out.push(byte); zeroes = byte === 0 ? zeroes + 1 : 0;
+    out[size++] = byte; zeroes = byte === 0 ? zeroes + 1 : 0;
   }
-  return Buffer.from(out);
+  return out.subarray(0, size);
 }
