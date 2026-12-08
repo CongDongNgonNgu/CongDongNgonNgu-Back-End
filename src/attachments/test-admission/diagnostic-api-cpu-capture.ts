@@ -18,8 +18,18 @@ export const API_CPU_LABELS = Object.freeze([
   "OTHER_JS",
   "UNATTRIBUTED",
 ] as const);
+type DropReason =
+  | "PROFILE_SHAPE"
+  | "PROFILE_LIMIT"
+  | "PROFILE_TIME"
+  | "NODE_SHAPE"
+  | "EDGE_LIMIT"
+  | "GRAPH_INVALID"
+  | "SAMPLE_INVALID"
+  | "SAMPLE_TIME"
+  | "REDUCTION_EXCEPTION";
 type Reduced =
-  | Readonly<{ state: "DROPPED" }>
+  | Readonly<{ state: "DROPPED"; reason: DropReason }>
   | Readonly<{
       state: "COMPLETE";
       labels: typeof API_CPU_LABELS;
@@ -27,7 +37,8 @@ type Reduced =
       sampleCounts: readonly number[];
       timeBucketsMicros: readonly (readonly number[])[];
     }>;
-const dropped = Object.freeze({ state: "DROPPED" } as const);
+const dropped = (reason: DropReason) =>
+  Object.freeze({ state: "DROPPED" as const, reason });
 const integer = (v: unknown): v is number =>
   Number.isSafeInteger(v) && (v as number) >= 0;
 // Full suffixes, never arbitrary substring/prefix grouping or dynamic output.
@@ -108,18 +119,21 @@ export function reduceApiCpuProfile(raw: unknown): Reduced {
       !Array.isArray(p.nodes) ||
       !Array.isArray(p.samples) ||
       !Array.isArray(p.timeDeltas) ||
-      p.nodes.length > 20000 ||
-      p.samples.length > 4096 ||
-      p.samples.length !== p.timeDeltas.length ||
-      !integer(p.startTime) ||
-      !integer(p.endTime) ||
-      p.endTime < p.startTime
+      p.samples.length !== p.timeDeltas.length
     )
-      return dropped;
-    const nodes = new Map<
-      number,
-      { label: number; parent?: number; children: number[] }
-    >();
+      return dropped("PROFILE_SHAPE");
+    if (p.nodes.length > 20000 || p.samples.length > 4096)
+      return dropped("PROFILE_LIMIT");
+    if (!integer(p.startTime) || !integer(p.endTime) || p.endTime < p.startTime)
+      return dropped("PROFILE_TIME");
+    type Node = {
+      label: number;
+      parent?: number;
+      children: number[];
+      visiting?: boolean;
+      category?: number;
+    };
+    const nodes = new Map<number, Node>();
     let edges = 0;
     for (const n of p.nodes) {
       if (
@@ -133,26 +147,47 @@ export function reduceApiCpuProfile(raw: unknown): Reduced {
         n.callFrame.url.length > 2048 ||
         (n.children !== undefined && !Array.isArray(n.children))
       )
-        return dropped;
+        return dropped("NODE_SHAPE");
       const children = n.children ?? [];
       edges += children.length;
-      if (edges > 40000) return dropped;
+      if (edges > 40000) return dropped("EDGE_LIMIT");
       nodes.set(n.id, { label: label(n.callFrame), children });
     }
     for (const [id, n] of nodes)
       for (const child of n.children) {
         const c = nodes.get(child);
-        if (!c || c.parent !== undefined || child === id) return dropped;
+        if (!c || c.parent !== undefined || child === id)
+          return dropped("GRAPH_INVALID");
         c.parent = id;
       }
-    // Validate every ancestry, including unsampled disconnected/cyclic nodes.
+    // Validate ancestry before resolving labels, including known/unsampled
+    // nodes. Each node enters one path and resolves once; depth is bounded by
+    // the existing node cap instead of rejecting valid deep framework stacks.
     for (const id of nodes.keys()) {
-      const seen = new Set<number>();
+      const path: Node[] = [];
       let at: number | undefined = id;
       while (at !== undefined) {
-        if (seen.has(at) || seen.size >= 32) return dropped;
-        seen.add(at);
-        at = nodes.get(at)!.parent;
+        const n: Node = nodes.get(at)!;
+        if (n.category !== undefined) break;
+        if (n.visiting || path.length >= nodes.size)
+          return dropped("GRAPH_INVALID");
+        n.visiting = true;
+        path.push(n);
+        at = n.parent;
+      }
+      while (path.length) {
+        const n = path.pop()!;
+        const ancestor =
+          n.parent === undefined ? 15 : nodes.get(n.parent)!.category!;
+        n.category =
+          n.label < 14
+            ? n.label
+            : ancestor < 14
+              ? ancestor
+              : n.label === 14
+                ? 14
+                : ancestor;
+        n.visiting = false;
       }
     }
     const counters = Array<number>(16).fill(0),
@@ -162,17 +197,13 @@ export function reduceApiCpuProfile(raw: unknown): Reduced {
     const duration = p.endTime - p.startTime;
     for (let i = 0; i < p.samples.length; i++) {
       const delta = p.timeDeltas[i];
-      let at: number | undefined = p.samples[i];
-      if (!integer(delta) || !nodes.has(at!)) return dropped;
+      const node = nodes.get(p.samples[i]);
+      if (!node) return dropped("SAMPLE_INVALID");
+      if (!integer(delta)) return dropped("SAMPLE_TIME");
       elapsed += delta;
-      if (!integer(elapsed) || elapsed > duration) return dropped;
-      let category = 15;
-      while (at !== undefined) {
-        const n = nodes.get(at)!;
-        if (category === 15 || n.label < 14) category = n.label;
-        if (category < 14) break;
-        at = n.parent;
-      }
+      if (!integer(elapsed) || elapsed > duration)
+        return dropped("SAMPLE_TIME");
+      const category = node.category!;
       counters[category] += delta;
       counts[category]++;
       buckets[category][
@@ -187,7 +218,7 @@ export function reduceApiCpuProfile(raw: unknown): Reduced {
       timeBucketsMicros: Object.freeze(buckets.map((b) => Object.freeze(b))),
     });
   } catch {
-    return dropped;
+    return dropped("REDUCTION_EXCEPTION");
   }
 }
 
