@@ -45,7 +45,7 @@ const originalStatusRun=ControlledFinalizeStatuses.prototype.run;
 const originalStatusOwns=ControlledFinalizeStatuses.prototype.owns;
 const originalProducerRun=ControlledTextFinalizations.prototype.run;
 const originalProducerOwns=ControlledTextFinalizations.prototype.owns;
-interface Options {/** Internal observation only; never authorization or resource ownership. */diagnosticFreshnessCost?:()=>FreshnessCostSnapshot|undefined;diagnosticAuthority?:DiagnosticServiceAuthority;controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+interface Options {/** Internal observation only; never authorization or resource ownership. */diagnosticBeginCpuCapture?:()=>Promise<()=>Promise<void>>;diagnosticFreshnessCost?:()=>FreshnessCostSnapshot|undefined;diagnosticAuthority?:DiagnosticServiceAuthority;controlled?:ControlledTextFinalizations;controlledImages?:ControlledImageFinalizations;controlledVideos?:ControlledVideoFinalizations;controlledStatuses?:ControlledFinalizeStatuses;imageProcessor?:Pick<ImageProcessor,'process'>;videoProcessor?:Pick<NativeVideoProcessor,'process'>;moderation?:AttachmentModerationPolicy;moderationTimeoutMs?:number;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 interface Request {actorId:string;attachmentId:string;reauthorize:()=>Promise<void>;signal?:AbortSignal;}
 const exact=(a:AttachmentStoredObject,b:AttachmentStoredObject)=>a.sizeBytes===b.sizeBytes&&a.sha256===b.sha256&&a.version===b.version&&Object.entries(a.locator).every(([k,v])=>b.locator[k as keyof typeof a.locator]===v);
 /** Shared internal orchestration. All I/O/native work runs outside SQL locks;
@@ -152,6 +152,10 @@ export class AttachmentFinalizeService {
             wrapped.reauthorize,
             signal,
           );
+        let finishCpuCapture:(()=>Promise<void>)|undefined;
+        if(manager === this.options.controlledVideos && isExactDiagnosticTest() && this.options.diagnosticBeginCpuCapture) {
+          try { finishCpuCapture=await this.options.diagnosticBeginCpuCapture(); } catch {}
+        }
         const finishFreshnessObservation = manager === this.options.controlledVideos && isExactDiagnosticTest()
           ? beginFreshnessJobObservation(this.options.diagnosticFreshnessCost)
           : undefined;
@@ -171,6 +175,7 @@ export class AttachmentFinalizeService {
           )) as AttachmentDraftStatus;
         } finally {
           finishFreshnessObservation?.();
+          if(finishCpuCapture) { try { await finishCpuCapture(); } catch {} }
         }
       } finally {
         closeDiagnosticInvocation(invocation);

@@ -258,6 +258,10 @@ function buildOriginalApplication(
     getPreview: AttachmentController.prototype.originalGetPreview,
   });
   const tasks = new Set<Promise<unknown>>();
+  // One API-isolate capture attempt per genuine application, with no public grant.
+  const cpuCaptureRequested=process.env.PHASE30_API_CPU_CAPTURE==='true';
+  let cpuCaptureAttempted=false;
+  let cpuCapture:ReturnType<typeof import('./diagnostic-api-cpu-capture').createApiCpuCapture>|undefined;
   let sealed = false,
     unknown = false,
     published = false,
@@ -502,6 +506,29 @@ function buildOriginalApplication(
         diagnosticAuthority: authority,
         diagnosticFreshnessCost: () =>
           (require("./startup-expectation-reader") as typeof import("./startup-expectation-reader")).diagnosticApplicationFreshnessCost(capsule),
+        diagnosticBeginCpuCapture: cpuCaptureRequested ? async () => {
+          const noop=async()=>{};
+          if(cpuCaptureAttempted)return noop;
+          // Consume before any Session construction/connect; never retry/reconnect.
+          cpuCaptureAttempted=true;
+          try {
+            check();
+            if(capsule.identity.service!=='srv-dahnerh594qs73fp3420'||capsule.identity.branch!=='dev'||
+              process.env.NODE_ENV!=='test'||process.env.RENDER_SERVICE_ID!==capsule.identity.service||
+              process.env.RENDER_GIT_BRANCH!=='dev'||
+              !['ATTACHMENTS_ENABLED','ATTACHMENTS_IMAGE_ENABLED','ATTACHMENTS_VIDEO_ENABLED','ATTACHMENTS_TEXT_ENABLED'].every(key=>process.env[key]==='false'))return noop;
+            // API-only late import: shared parent/worker profiling never reaches inspector.
+            const {createApiCpuCapture}=require('./diagnostic-api-cpu-capture') as typeof import('./diagnostic-api-cpu-capture');
+            cpuCapture=createApiCpuCapture({
+              signal:capsule.signal,deadline:capsule.deadline,
+              register(task){tasks.add(task);void task.then(()=>tasks.delete(task),()=>{unknown=true;tasks.delete(task);});},
+              onDebt(){unknown=true;},
+              emit(value){console.info(JSON.stringify(value));},
+            });
+            if(sealed){cpuCapture.seal();return noop;}
+            return await cpuCapture.begin();
+          }catch{return noop;}
+        } : undefined,
       },
     );
     const initiation = new AttachmentInitiationRepository(
@@ -647,6 +674,7 @@ function buildOriginalApplication(
     stop() {
       if (!stopTask) {
         sealed = true;
+        cpuCapture?.seal();
         const transport = http.transportClose();
         parser?.sealAndAbort();
         r2?.observation.sealAndAbort();
@@ -655,6 +683,7 @@ function buildOriginalApplication(
           parser?.sealAndAbort();
           r2?.observation.sealAndAbort();
           await Promise.allSettled([...tasks]);
+          if(cpuCapture){await cpuCapture.join();const captured=cpuCapture.snapshot();if(captured.debt||captured.pendingNative||captured.continuations)unknown=true;}
           if (app) await app.close();
           const httpReceipt = await transport;
           http.inspectTransport(httpReceipt);
