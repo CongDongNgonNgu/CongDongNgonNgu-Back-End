@@ -18,3 +18,32 @@ it('never reads CPU outside TEST, including after an existing profile loses exac
 
 it('bounds original VIDEO gate observations at22 and emits only closed kind/sequence metadata',()=>{const api:typeof import('./diagnostic-parent-profile')=require('./diagnostic-parent-profile');const output=jest.spyOn(console,'info').mockImplementation(()=>{});const begin=(api as any).createVideoForwardGateProfiles();for(let i=0;i<23;i++){const p=begin({phase:'NATIVE_BROKER',request:{kind:'SOURCE_PROBE',sequence:3,nonce:'secret'}});p.phase('SESSION_BOOT_REFRESH');for(const phase of ['PG_CONNECTION_SETUP','PIN_LOCKS_ENTRIES_AND_FRESHNESS','DRAFT_AUTH_AND_LEASE','FINAL_FRESHNESS_COMMIT'] as const)p.phase(phase);p.finish('GATE_CALLBACK_SUCCESS',false);}expect(output).toHaveBeenCalledTimes(22);const r=JSON.parse(output.mock.calls[0][0]);expect(r.role).toBe('VIDEO_FORWARD_GATE');expect(r.archiveObservation).toBe('NOT_APPLICABLE');expect(r.gate).toEqual({phase:'NATIVE_BROKER',kind:'SOURCE_PROBE',sequence:3});expect(r.phases.map((x:any)=>x.phase)).toEqual(['SESSION_BOOT_REFRESH','PG_CONNECTION_SETUP','PIN_LOCKS_ENTRIES_AND_FRESHNESS','DRAFT_AUTH_AND_LEASE','FINAL_FRESHNESS_COMMIT']);expect(r.originalClosureObserved).toBe(false);expect(JSON.stringify(output.mock.calls)).not.toContain('secret');});
 it('invalid gate metadata and nonTEST gates read noCPU and emit nothing',()=>{const api:typeof import('./diagnostic-parent-profile')=require('./diagnostic-parent-profile');const cpu=jest.spyOn(process,'cpuUsage'),output=jest.spyOn(console,'info').mockImplementation(()=>{});const begin=(api as any).createVideoForwardGateProfiles();const bad=begin({phase:'NATIVE_COMMAND',request:{kind:'SOURCE_PROBE',sequence:4}});bad.phase('SESSION_BOOT_REFRESH');bad.finish('FOREGROUND_FAILURE',false);process.env.NODE_ENV='production';const p=begin({phase:'WORKER_BROKER'});p.phase('SESSION_BOOT_REFRESH');p.finish('FOREGROUND_FAILURE',false);expect(cpu).not.toHaveBeenCalled();expect(output).not.toHaveBeenCalled();});
+
+const startupRoles = ['VIDEO_JOB_STARTUP', 'VIDEO_ADMISSION_CONSTRUCTION'] as const;
+const startupPhases = ['WORKER_PREPARE', 'WAIT_SOURCE_VALIDATED', 'SOURCE_RESOURCE_CHECKS', 'SOURCE_HASH', 'NATIVE_ADMISSION_CONSTRUCTION'] as const;
+it.each(startupRoles)('records bounded startup role %s without claiming original closure or archive authority', role => {
+  let now = 100; jest.spyOn(performance, 'now').mockImplementation(() => now);
+  const output = jest.spyOn(console, 'info').mockImplementation(() => {}), p = createParentObservedProfile(role as any);
+  const phases = role === 'VIDEO_JOB_STARTUP' ? startupPhases : ['OPTIONS_AND_OBSERVER_LOAD', 'NORMALIZE_CONSTRUCTOR', 'TIME_VERSION_CONSTRUCTOR', 'FFMPEG_VERSION_CONSTRUCTOR', 'FFPROBE_VERSION_CONSTRUCTOR', 'SOURCE_PROBE_CONSTRUCTOR', 'SOURCE_DECODE_CONSTRUCTOR', 'BINDING_CONSTRUCTION'];
+  for (const phase of phases) { p.phase(phase as any); now += 5; }
+  p.finish('OBSERVATION_COMPLETE' as any, false); p.finish('FOREGROUND_FAILURE', false);
+  expect(output).toHaveBeenCalledTimes(1);
+  const r = JSON.parse(output.mock.calls[0][0]);
+  expect(r).toMatchObject({ role, outcome: 'OBSERVATION_COMPLETE', originalClosureObserved: false, archiveObservation: 'NOT_APPLICABLE', phasesTruncated: false, scope: 'OBSERVATION_ONLY_NOT_AUTHORIZATION_OR_JOB_ACCEPTANCE' });
+  expect(r.phases.map((x: any) => x.phase)).toEqual(phases); expect(r.phases.every((x: any) => x.observedMs === 5 && x.completed)).toBe(true);
+});
+it.each(startupRoles)('startup role %s performs no diagnostic clock/CPU/logging outside exact TEST', role => {
+  process.env.RENDER_SERVICE_ID = 'other';
+  const output = jest.spyOn(console, 'info'), cpu = jest.spyOn(process, 'cpuUsage'), clock = jest.spyOn(performance, 'now');
+  const p = createParentObservedProfile(role as any); p.phase('WORKER_PREPARE' as any); p.finish('OBSERVATION_COMPLETE' as any, false);
+  expect(output).not.toHaveBeenCalled(); expect(cpu).not.toHaveBeenCalled(); expect(clock).not.toHaveBeenCalled();
+});
+it.each(['logger', 'clock', 'cpu'])('startup instrumentation keeps %s failure inert', failure => {
+  const output = jest.spyOn(console, 'info').mockImplementation(() => { if (failure === 'logger') throw Error('private logging detail'); });
+  const clock = jest.spyOn(performance, 'now').mockReturnValue(100), cpu = jest.spyOn(process, 'cpuUsage');
+  const p = createParentObservedProfile('VIDEO_JOB_STARTUP' as any); p.phase('WORKER_PREPARE' as any);
+  if (failure === 'clock') clock.mockImplementation(() => { throw Error('private clock detail'); });
+  if (failure === 'cpu') cpu.mockImplementation(() => { throw Error('private CPU detail'); });
+  expect(() => { p.phase('WAIT_SOURCE_VALIDATED' as any); p.finish('FOREGROUND_FAILURE', false); }).not.toThrow();
+  if (failure === 'clock') expect(output).not.toHaveBeenCalled(); else expect(output).toHaveBeenCalledTimes(1);
+});

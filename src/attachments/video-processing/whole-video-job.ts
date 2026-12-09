@@ -1,4 +1,4 @@
-import { apiParentMemorySnapshot, isExactDiagnosticTest } from "./diagnostic-parent-profile";
+import { apiParentMemorySnapshot, isExactDiagnosticTest, createParentObservedProfile } from "./diagnostic-parent-profile";
 import { createHash } from "node:crypto";
 import { createWholeVideoWorkerCustody, type ControlledWorkerStartup, type ControlledWorkerInvocation } from "./controlled-video-worker-custody";
 import { createVideoNativeChecksAdmission, type VideoNativeChecksConfiguration, type TimeVersionAdmissionOptions } from "./time-version-admission";
@@ -106,7 +106,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
   }
   async function execute(f: Facts) {
     let candidate: Readonly<WholeVideoJobResult> | undefined;
-    const began = performance.now();
+    const began = performance.now(), startup = createParentObservedProfile("VIDEO_JOB_STARTUP");
     let stage = "WORKER_PREPARATION", sequence: number | null = null;
     try {
       if (isExactDiagnosticTest()) {
@@ -118,19 +118,25 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= performance.now() || limit > f.workerDeadline) throw unavailable();
         f.workerDeadline = limit; return limit;
       };
+      startup.phase("WORKER_PREPARE");
       f.worker = worker.prepare(f.input, { owner: f.options.owner, signal: f.abort.signal, deadline: f.deadline,
         admitBroker: gate(f.options.admitWorkerBroker), admitWorker: gate(f.options.admitWorker) });
       const workerResult = worker.run(f.worker); void workerResult.catch(() => retire(f));
+      startup.phase("WAIT_SOURCE_VALIDATED");
       stage = "SOURCE_VALIDATION";
       const source = await worker.sourceValidated(f.worker); check(f);
+      startup.phase("SOURCE_RESOURCE_CHECKS");
       stage = "SOURCE_RESOURCES";
       observeMemory(f);
       observeScratch(f, true);
+      startup.phase("SOURCE_HASH");
       const sourceHash = sha(f.input);
       if (source.sha256 !== sourceHash || source.bytes !== f.input.length) throw unavailable();
       const channel = Object.freeze({});
+      startup.phase("NATIVE_ADMISSION_CONSTRUCTION");
       f.native = createVideoNativeChecksAdmission({ owner: f.options.owner, channel, signal: f.abort.signal, deadline: f.workerDeadline,
         configuration: { ...native, source: f.input, sourceSha256: sourceHash }, admitBroker: f.options.admitNativeBroker, admitCommand: f.options.admitNativeCommand });
+      startup.finish("OBSERVATION_COMPLETE", false);
       let normalization: Readonly<NativeNormalizeResult> | undefined, thumbnail: Readonly<NativeThumbnailResult> | undefined;
       for (let index = 0; index < 10; index++) {
         const commandBegan = performance.now();
@@ -187,6 +193,7 @@ export function createWholeVideoJob(startup: WholeVideoJobStartup) {
         height: normalization.structure.height, durationSeconds: normalization.structure.durationSeconds, thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height,
         resourceAcceptance: "OBSERVED_LIMITS_VERIFIED", observedPeakRssBytes: f.observedPeak, scratchReservationBytes: f.scratchPeak });
     } catch (error) {
+      startup.finish("FOREGROUND_FAILURE", false);
       // Metadata only on the exact existing TEST deployment; never error/input/config.
       if (process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
         try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_VIDEO_JOB_FAILURE", stage, sequence, elapsedMs: Math.floor(performance.now() - began), remainingOriginalBudgetMs: Math.floor(Math.min(f.deadline, f.workerDeadline) - performance.now()) })); } catch { /* Observation cannot alter retirement. */ }
