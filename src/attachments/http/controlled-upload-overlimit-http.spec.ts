@@ -1,6 +1,9 @@
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import express from "express";
+import type { Response } from "express";
+import { Readable } from "node:stream";
+import { EventEmitter } from "node:events";
 import type { ArgumentsHost, HttpException } from "@nestjs/common";
 import type { ConfigService } from "@nestjs/config";
 import type { SessionService } from "../../auth/session/session.service";
@@ -15,10 +18,9 @@ import type { ControlledSourceUploads, SourceUploadAccess } from "../test-admiss
 import type { AttachmentUploadLedger } from "../upload/attachment-upload-ledger";
 import type { AttachmentQuotaLedger } from "../attachment-quota-ledger";
 
-// Native socket/controller/service regression. Custody and authorized SQL are
-// mocked boundaries: the current declaration binder does not admit OVERLIMIT.
-// The limit error must come from the real service's TEXT preflight, never a stub.
-it("delivers TEXT overlimit preflight as wire 413 without admitting upload or opening provider PUT", async () => {
+// Native socket regression with the real controller and an installed real upload
+// service. Header denial must happen before binder, service or mocked SQL boundaries.
+it.each(["controlled", "ordinary"] as const)("delivers %s TEXT overlimit preflight as wire 413 without admitting upload or opening provider PUT", async mode => {
   const actorId = "11111111-1111-4111-8111-111111111111";
   const attachmentId = "22222222-2222-4222-8222-222222222222";
   const principal = { user: { id: actorId }, claims: { sid: "synthetic-session" } };
@@ -28,6 +30,7 @@ it("delivers TEXT overlimit preflight as wire 413 without admitting upload or op
   };
   const locked = jest.spyOn(drafts, "lockAuthorizedDraft").mockResolvedValue(draft as unknown as drafts.DraftRow);
   const query = jest.fn(async (sql: string) => {
+    if (["BEGIN ISOLATION LEVEL READ COMMITTED", "ROLLBACK", "COMMIT"].includes(sql)) return { rows: [], rowCount: 0 };
     if (sql !== "SELECT declared_mime FROM attachments WHERE id=$1") throw Error("unexpected SQL");
     return { rows: [{ declared_mime: "text/plain" }], rowCount: 1 };
   });
@@ -38,18 +41,19 @@ it("delivers TEXT overlimit preflight as wire 413 without admitting upload or op
   const controlled = { run: jest.fn(async (_context: unknown, _identity: unknown, work: (value: SourceUploadAccess) => unknown) => work(access as unknown as SourceUploadAccess)) };
   const beginUpload = jest.fn(), prepareSource = jest.fn(), consumeUploadAttempt = jest.fn(), putTemporary = jest.fn();
   const service = new AttachmentUploadService(
-    {} as SqlPool, { putTemporary } as unknown as AttachmentStorage,
+    { connect: async () => ({ query, release() {} }) } as unknown as SqlPool, { putTemporary } as unknown as AttachmentStorage,
     { enabled: true, text: true, image: false, video: false },
-    { controlled: controlled as unknown as ControlledSourceUploads },
+    mode === "controlled" ? { controlled: controlled as unknown as ControlledSourceUploads } : {},
     { beginUpload, prepareSource } as unknown as AttachmentUploadLedger,
     undefined, { consumeUploadAttempt } as unknown as AttachmentQuotaLedger,
   );
   const context = Object.freeze({});
   const policy = { bind: jest.fn(async () => context as never) };
   const sessions = { assertCsrfForCookie: jest.fn(), authenticate: jest.fn(async () => principal) };
+  const upload = jest.fn(service.upload.bind(service));
   const controller = new AttachmentController(
-    { upload: service.upload.bind(service) } as AttachmentHttpApplication,
-    sessions as unknown as SessionService, {} as ConfigService, undefined, undefined, policy,
+    { upload } as unknown as AttachmentHttpApplication,
+    sessions as unknown as SessionService, {} as ConfigService, undefined, undefined, mode === "controlled" ? policy : undefined,
   );
   let mapped: HttpException | undefined;
   let socketDestroyedBeforeResponse: boolean | undefined;
@@ -91,10 +95,12 @@ it("delivers TEXT overlimit preflight as wire 413 without admitting upload or op
       call.end(Buffer.alloc(65537, 97));
     });
     await handlerFinished;
-    expect(policy.bind).toHaveBeenCalledTimes(1);
-    expect(controlled.run).toHaveBeenCalledTimes(1);
-    expect(locked).toHaveBeenCalledWith(expect.anything(), actorId, attachmentId);
-    expect(query).toHaveBeenCalledTimes(1);
+    expect(policy.bind).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(controlled.run).not.toHaveBeenCalled();
+    expect(locked).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(sessions.authenticate).not.toHaveBeenCalled();
     expect(mapped?.getStatus()).toBe(413);
     expect(mapped?.getResponse()).toMatchObject({ code: "ATTACHMENT_LIMIT_EXCEEDED" });
     expect(consumeUploadAttempt).not.toHaveBeenCalled();
@@ -111,4 +117,26 @@ it("delivers TEXT overlimit preflight as wire 413 without admitting upload or op
     await new Promise<void>(resolve => server.close(() => resolve()));
     jest.restoreAllMocks();
   }
+});
+it("still invokes real stored MIME validation for a request within its claimed header cap", async () => {
+  const actorId = "11111111-1111-4111-8111-111111111111", attachmentId = "22222222-2222-4222-8222-222222222222";
+  const principal = { user: { id: actorId }, claims: { sid: "synthetic-session" } };
+  const locked = jest.spyOn(drafts, "lockAuthorizedDraft").mockResolvedValue({ id: attachmentId, format: "TEXT", state: "TEMPORARY", expected_bytes: "65536" } as drafts.DraftRow);
+  const query = jest.fn(async (sql: string) => ({ rows: sql.startsWith("SELECT declared_mime") ? [{ declared_mime: "text/plain" }] : [], rowCount: 1 }));
+  const consumeUploadAttempt = jest.fn(), beginUpload = jest.fn(), prepareSource = jest.fn(), putTemporary = jest.fn();
+  const service = new AttachmentUploadService({ connect: async () => ({ query, release() {} }) } as unknown as SqlPool,
+    { putTemporary } as unknown as AttachmentStorage, { enabled: true, text: true, image: true, video: false }, {},
+    { beginUpload, prepareSource } as unknown as AttachmentUploadLedger, undefined, { consumeUploadAttempt } as unknown as AttachmentQuotaLedger);
+  const upload = jest.fn(service.upload.bind(service));
+  const body = Readable.from([Buffer.alloc(65536)]) as AuthenticatedRequest;
+  Object.assign(body, { headers: { authorization: "Bearer synthetic", "content-type": "image/jpeg", "content-length": "65536" }, user: principal });
+  const controller = new AttachmentController({ upload } as unknown as AttachmentHttpApplication,
+    { assertCsrfForCookie() {}, authenticate: async () => principal } as unknown as SessionService, {} as ConfigService);
+  try {
+    await expect(controller.originalUpload(body, new EventEmitter() as unknown as Response, attachmentId, {})).rejects.toMatchObject({ status: 415 });
+    expect(upload).toHaveBeenCalledTimes(1); expect(locked).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls.some(([sql]) => sql.startsWith("SELECT declared_mime"))).toBe(true);
+    expect(consumeUploadAttempt).not.toHaveBeenCalled(); expect(beginUpload).not.toHaveBeenCalled();
+    expect(prepareSource).not.toHaveBeenCalled(); expect(putTemporary).not.toHaveBeenCalled();
+  } finally { body.destroy(); jest.restoreAllMocks(); }
 });
