@@ -172,7 +172,7 @@ export function createNormalizeObserver(configuration: NativeNormalizeConfigurat
   if (sha(source) !== raw.sourceSha256) return unavailable();
   const structure = validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
   return createFixedSourceObserver({ processorsDirectory: raw.processorsDirectory as string, brokerDirectory: raw.brokerDirectory as string,
-    brokerSha256: (structure.audioSamples > 0 ? raw.normalizeAudioBrokerSha256 : raw.normalizeBrokerSha256) as string, source, sourceSha256: raw.sourceSha256 }, "NORMALIZE") as NativeNormalizeObserver;
+    brokerSha256: (structure.audioSamples > 0 ? raw.normalizeAudioBrokerSha256 : raw.normalizeBrokerSha256) as string, source, sourceSha256: raw.sourceSha256 }, "NORMALIZE", undefined, { source, sourceHash: raw.sourceSha256, structure }) as NativeNormalizeObserver;
 }
 export function createOutputProbeObserver(configuration: NativeOutputConfiguration): NativeSourceObserver { return outputObserver(configuration, "OUTPUT_PROBE"); }
 export function createOutputDecodeObserver(configuration: NativeOutputConfiguration): NativeSourceObserver { return outputObserver(configuration, "OUTPUT_DECODE"); }
@@ -205,7 +205,7 @@ function outputObserver(configuration: NativeOutputConfiguration, kind: "OUTPUT_
   if (kind === "OUTPUT_PROBE") record.usedProbe = true; else record.usedDecode = true;
   return observer;
 }
-function createFixedSourceObserver(configuration: NativeSourceObserverConfiguration, kind: "SOURCE_PROBE" | "SOURCE_DECODE" | "NORMALIZE" | "OUTPUT_PROBE" | "OUTPUT_DECODE" | "THUMBNAIL" | "THUMBNAIL_DECODE", parentArtifact?: NormalizedRecord | ThumbnailRecord): NativeSourceObserver {
+function createFixedSourceObserver(configuration: NativeSourceObserverConfiguration, kind: "SOURCE_PROBE" | "SOURCE_DECODE" | "NORMALIZE" | "OUTPUT_PROBE" | "OUTPUT_DECODE" | "THUMBNAIL" | "THUMBNAIL_DECODE", parentArtifact?: NormalizedRecord | ThumbnailRecord, normalizeSnapshot?: { source: Buffer; sourceHash: string; structure: ReturnType<typeof validateMp4Structure> }): NativeSourceObserver {
   const tool = kind === "SOURCE_PROBE" || kind === "OUTPUT_PROBE" ? "ffprobe" : "ffmpeg", nativePin = MINIMAL_NATIVE[tool];
   const normalizing = kind === "NORMALIZE", thumbnailing = kind === "THUMBNAIL", jpegInput = kind === "THUMBNAIL_DECODE";
   const outputBound = thumbnailing ? 262144 : 3145728, writesOutput = normalizing || thumbnailing;
@@ -216,9 +216,11 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       resolve(config.processorsDirectory) !== config.processorsDirectory || resolve(config.brokerDirectory) !== config.brokerDirectory ||
       typeof config.brokerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.brokerSha256) ||
       !Buffer.isBuffer(config.source) || config.source.length < 1 || config.source.length > (jpegInput ? 262144 : 3145728) || typeof config.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(config.sourceSha256)) return unavailable();
-  const source = Buffer.from(config.source), sourceHash = config.sourceSha256;
-  if (sha(source) !== sourceHash) return unavailable();
-  const structure = jpegInput ? null : validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
+  // Only Normalize can forward the detached bytes it already hashed and parsed above.
+  const snapshot = normalizing && normalizeSnapshot?.source === config.source && normalizeSnapshot.sourceHash === config.sourceSha256 ? normalizeSnapshot : undefined;
+  const source = snapshot ? snapshot.source : Buffer.from(config.source), sourceHash = config.sourceSha256;
+  if (!snapshot && sha(source) !== sourceHash) return unavailable();
+  const structure = snapshot ? snapshot.structure : jpegInput ? null : validateMp4Structure(source, { filename: "source.mp4", mime: "video/mp4" });
   if (jpegInput) { const image = validateImageStructure(source, { filename: "thumbnail.jpg", mime: "image/jpeg" }); if (image.metadataBytes !== 0 || Math.max(image.width, image.height) > 320) return unavailable(); }
   const brokerName = normalizing ? structure!.audioSamples > 0 ? "native-normalize-audio-broker" : "native-normalize-video-broker" : "native-" + kind.toLowerCase().replace("_", "-") + "-broker";
   const processors = config.processorsDirectory, broker = join(config.brokerDirectory, brokerName), brokerHash = config.brokerSha256;
