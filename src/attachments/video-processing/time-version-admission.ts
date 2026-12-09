@@ -1,3 +1,4 @@
+import { createParentObservedProfile } from "./diagnostic-parent-profile";
 import { createJobArchivalScope, bindJobArchivalInvocation, sealJobArchivalScope } from "./job-archival-verification";
 import {createSerializedNativeResourceAccount,createSerializedNativeScratchAccount} from "./video-resource-observation";
 import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
@@ -106,20 +107,35 @@ export function createVideoNativeChecksAdmission(input: VideoNativeChecksOptions
     request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
 }
 function normalizedAdmission(input: VideoNormalizedChecksOptions | VideoNativeChecksOptions, complete: boolean) {
-  const originalBegan = performance.now(), own = options(input);
+  const originalBegan = performance.now();
+  const construction = createParentObservedProfile("VIDEO_ADMISSION_CONSTRUCTION");
+  construction.phase("OPTIONS_AND_OBSERVER_LOAD");
+  try {
+  const own = options(input);
   if (typeof own.deadline !== "number" || !Number.isFinite(own.deadline) || own.deadline <= originalBegan) return unavailable();
   const config = record(own.configuration, ["processorsDirectory", "brokerDirectory", "timeBrokerSha256", "ffmpegVersionBrokerSha256", "ffprobeVersionBrokerSha256", "sourceProbeBrokerSha256", "sourceDecodeBrokerSha256", "source", "sourceSha256", "normalizeBrokerSha256", "normalizeAudioBrokerSha256", "outputProbeBrokerSha256", "outputDecodeBrokerSha256", ...(complete ? ["thumbnailBrokerSha256", "thumbnailDecodeBrokerSha256"] : [])]);
   const { createSourceProbeObserver, createSourceDecodeObserver, createNormalizeObserver, createOutputProbeObserver, createOutputDecodeObserver, createThumbnailObserver, createThumbnailDecodeObserver } = require("./native-source-observer") as typeof import("./native-source-observer");
   const version = (hash: unknown) => ({ processorsDirectory: config.processorsDirectory, brokerDirectory: config.brokerDirectory, brokerSha256: hash }) as NativeTimeObserverConfiguration;
   const source = (hash: unknown) => ({ ...version(hash), source: config.source as Buffer, sourceSha256: config.sourceSha256 as string });
+  construction.phase("NORMALIZE_CONSTRUCTOR");
   const normalize = createNormalizeObserver({ processorsDirectory: config.processorsDirectory as string, brokerDirectory: config.brokerDirectory as string,
     source: config.source as Buffer, sourceSha256: config.sourceSha256 as string, normalizeBrokerSha256: config.normalizeBrokerSha256 as string, normalizeAudioBrokerSha256: config.normalizeAudioBrokerSha256 as string });
   let normalization: Readonly<NativeNormalizeResult> | undefined, thumbnail: Readonly<NativeThumbnailResult> | undefined;
   const normalizationObserver: BoundObserver<VideoNativeChecksResult> = { ...normalize, run(invocation) { return normalize.run(invocation).then(result => { normalization = result; return result; }); } };
   const artifact = (): Readonly<NativeNormalizeResult> => normalization || unavailable();
+  construction.phase("TIME_VERSION_CONSTRUCTOR");
+  const timeObserver = createNativeTimeObserver(version(config.timeBrokerSha256));
+  construction.phase("FFMPEG_VERSION_CONSTRUCTOR");
+  const ffmpegObserver = createFfmpegVersionObserver(version(config.ffmpegVersionBrokerSha256));
+  construction.phase("FFPROBE_VERSION_CONSTRUCTOR");
+  const ffprobeObserver = createFfprobeVersionObserver(version(config.ffprobeVersionBrokerSha256));
+  construction.phase("SOURCE_PROBE_CONSTRUCTOR");
+  const sourceProbeObserver = createSourceProbeObserver(source(config.sourceProbeBrokerSha256));
+  construction.phase("SOURCE_DECODE_CONSTRUCTOR");
+  const sourceDecodeObserver = createSourceDecodeObserver(source(config.sourceDecodeBrokerSha256));
+  construction.phase("BINDING_CONSTRUCTION");
   const binding = bindVersions<VideoNativeChecksResult>({ ...own, deadline: Math.min(own.deadline, originalBegan + 15000) }, [
-    createNativeTimeObserver(version(config.timeBrokerSha256)), createFfmpegVersionObserver(version(config.ffmpegVersionBrokerSha256)), createFfprobeVersionObserver(version(config.ffprobeVersionBrokerSha256)),
-    createSourceProbeObserver(source(config.sourceProbeBrokerSha256)), createSourceDecodeObserver(source(config.sourceDecodeBrokerSha256)), normalizationObserver,
+    timeObserver, ffmpegObserver, ffprobeObserver, sourceProbeObserver, sourceDecodeObserver, normalizationObserver,
     () => createOutputProbeObserver({ ...version(config.outputProbeBrokerSha256), normalization: artifact() }),
     () => createOutputDecodeObserver({ ...version(config.outputDecodeBrokerSha256), normalization: artifact() }),
     ...(complete ? [
@@ -128,8 +144,13 @@ function normalizedAdmission(input: VideoNormalizedChecksOptions | VideoNativeCh
       () => createThumbnailDecodeObserver({ ...version(config.thumbnailDecodeBrokerSha256), thumbnail: thumbnail || unavailable() }),
     ] : []),
   ], ["TIME_VERSION", "FFMPEG_VERSION", "FFPROBE_VERSION", "SOURCE_PROBE", "SOURCE_DECODE", "NORMALIZE", "OUTPUT_PROBE", "OUTPUT_DECODE", ...(complete ? ["THUMBNAIL", "THUMBNAIL_DECODE"] : [])], [15000, 15000, 15000, 15000, 15000, 15000, 15000, 15000, ...(complete ? [15000, 15000] : [])]);
+  construction.finish("OBSERVATION_COMPLETE", false);
   return Object.freeze({ resourceSnapshot:binding.resourceSnapshot, get state() { return binding.state; }, get normalizedChecksComplete() { return binding.versionsComplete; }, offerNextCommand: binding.offerNextVersion,
     request: binding.request, result: binding.result, observeOriginal: binding.observeOriginal, inspectClosure: binding.inspectClosure, hasUnsettled: binding.hasUnsettled, seal: binding.seal });
+  } catch (error) {
+    construction.finish("FOREGROUND_FAILURE", false);
+    throw error;
+  }
 }
 /** Preserve the one-Time API; use the same result-and-original-closure sequencing boundary. */
 export function createTimeVersionAdmission(input: TimeVersionAdmissionOptions) {

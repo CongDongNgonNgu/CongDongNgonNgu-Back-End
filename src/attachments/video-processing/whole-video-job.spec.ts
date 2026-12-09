@@ -105,7 +105,7 @@ it.each([true,false])('reports bounded TEST-only failure stage without serializi
   process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=enabled?'srv-dahnerh594qs73fp3420':'other';process.env.RENDER_GIT_BRANCH='dev';
   const f=fixture();f.worker.sourceValidated.mockRejectedValueOnce(Error('credential-secret-and-private-file-content'));
   const h=f.manager.prepare(f.source,f.options);await expect(f.manager.run(h)).rejects.toThrow('CONTROLLED_VIDEO_JOB_UNAVAILABLE');await f.manager.observeOriginal(h);
-  if(enabled){expect(output).toHaveBeenCalledTimes(2);const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records[0].kind).toBe('DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');const record=records[1];expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_JOB_FAILURE',stage:'SOURCE_VALIDATION',sequence:null,elapsedMs:expect.any(Number),remainingOriginalBudgetMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('credential');}else expect(output).not.toHaveBeenCalled();
+  if(enabled){expect(output).toHaveBeenCalledTimes(3);const records=output.mock.calls.map(call=>JSON.parse(call[0]));expect(records[0].kind).toBe('DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');const record=records.find(r=>r.kind==='DIAGNOSTIC_VIDEO_JOB_FAILURE');expect(record).toEqual({kind:'DIAGNOSTIC_VIDEO_JOB_FAILURE',stage:'SOURCE_VALIDATION',sequence:null,elapsedMs:expect.any(Number),remainingOriginalBudgetMs:expect.any(Number)});expect(JSON.stringify(record)).not.toContain('credential');}else expect(output).not.toHaveBeenCalled();
   expect(f.manager.hasUnsettled(h)).toBe(false);expect(f.native.offerNextCommand).not.toHaveBeenCalled();
  }finally{for(const [key,value]of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;output.mockRestore();}
 });
@@ -114,13 +114,13 @@ it.each(['enabled','disabled','logger-throws'])('reports at most ten verified or
  const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
  const output=jest.spyOn(console,'info').mockImplementation(()=>{if(mode==='logger-throws')throw Error('private logger detail');});
  try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID=mode==='disabled'?'other':'srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(),h=f.manager.prepare(f.source,f.options);await f.manager.run(h);await f.manager.observeOriginal(h);
-  const all=output.mock.calls.map(call=>JSON.parse(call[0]));expect(all).toHaveLength(mode==='disabled'?0:11);if(mode!=='disabled')expect(all[0].kind).toBe('DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');const records=all.filter(record=>record.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED');expect(records).toHaveLength(mode==='disabled'?0:10);
+  const all=output.mock.calls.map(call=>JSON.parse(call[0]));expect(all).toHaveLength(mode==='disabled'?0:12);if(mode!=='disabled')expect(all[0].kind).toBe('DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');const records=all.filter(record=>record.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED');expect(records).toHaveLength(mode==='disabled'?0:10);
   records.forEach((record,sequence)=>{expect(record).toEqual({apiCurrentRssBytes:expect.any(Number),apiProcessLifetimeMaxRssBytes:process.platform==='linux'?expect.any(Number):null,apiResourceScope:'API_PARENT_SAMPLES_LIFETIME_MAX_NOT_PER_JOB_PEAK_OR_CONTAINER_USAGE',remainingOriginalBudgetMs:expect.any(Number),kind:'DIAGNOSTIC_VIDEO_COMMAND_CLOSED',sequence,elapsedMs:expect.any(Number),commandElapsedMs:expect.any(Number),combinedObservedJobPeakBytes:49*1048576,scratchReservationBytes:expect.any(Number),resourceScope:'WORKER_AND_SERIAL_NATIVE_NOT_API'});expect(record.scratchReservationBytes).toBeGreaterThan(0);expect(record.scratchReservationBytes).toBeLessThanOrEqual(67108864);});
  }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
 });
 it('does not report command closure while its original receipt is pending or after cancellation',async()=>{
  const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]])),output=jest.spyOn(console,'info').mockImplementation(()=>{});
- try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(true),h=f.manager.prepare(f.source,f.options),outcome=f.manager.run(h);await new Promise<void>(resolve=>setImmediate(resolve));expect(output.mock.calls.map(call=>JSON.parse(call[0]).kind)).toEqual(['DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT']);f.controller.abort();await expect(outcome).rejects.toThrow();f.commandOriginal.resolve({});await f.manager.observeOriginal(h);expect(output.mock.calls.map(call=>JSON.parse(call[0])).filter(record=>record.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED')).toHaveLength(0);
+ try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(true),h=f.manager.prepare(f.source,f.options),outcome=f.manager.run(h);await new Promise<void>(resolve=>setImmediate(resolve));expect(output.mock.calls.map(call=>JSON.parse(call[0]).kind)).toEqual(['DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT','DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT']);f.controller.abort();await expect(outcome).rejects.toThrow();f.commandOriginal.resolve({});await f.manager.observeOriginal(h);expect(output.mock.calls.map(call=>JSON.parse(call[0])).filter(record=>record.kind==='DIAGNOSTIC_VIDEO_COMMAND_CLOSED')).toHaveLength(0);
  }finally{for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
 });
 
@@ -136,4 +136,58 @@ it('observes the remaining original budget after preparation without resetting i
  const keys=['NODE_ENV','RENDER_SERVICE_ID','RENDER_GIT_BRANCH'] as const,prior=Object.fromEntries(keys.map(k=>[k,process.env[k]])),output=jest.spyOn(console,'info').mockImplementation(()=>{});
  jest.useFakeTimers();try{process.env.NODE_ENV='test';process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';process.env.RENDER_GIT_BRANCH='dev';const f=fixture(),h=f.manager.prepare(f.source,f.options);jest.advanceTimersByTime(750);await f.manager.run(h);await f.manager.observeOriginal(h);const record=output.mock.calls.map(c=>JSON.parse(c[0])).find(r=>r.kind==='DIAGNOSTIC_VIDEO_API_RESOURCE_SNAPSHOT');expect(record.remainingOriginalBudgetMs).toBe(4250);expect(f.options.deadline).toBe(5000);
  }finally{jest.useRealTimers();for(const key of keys)if(prior[key]===undefined)delete process.env[key];else process.env[key]=prior[key];output.mockRestore();}
+});
+
+it.each(['success', 'prepare', 'run', 'await-source', 'constructor'] as const)('profiles bounded startup through %s without changing original custody', async failure => {
+  const keys = ['NODE_ENV', 'RENDER_SERVICE_ID', 'RENDER_GIT_BRANCH'] as const, prior = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  const output = jest.spyOn(console, 'info').mockImplementation(() => {});
+  try {
+    process.env.NODE_ENV = 'test'; process.env.RENDER_SERVICE_ID = 'srv-dahnerh594qs73fp3420'; process.env.RENDER_GIT_BRANCH = 'dev';
+    const f = fixture(), secret = Error('private source-and-credential');
+    if (failure === 'prepare') f.worker.prepare.mockImplementationOnce(() => { throw secret; });
+    if (failure === 'run') f.worker.run.mockImplementationOnce(() => { throw secret; });
+    if (failure === 'await-source') f.worker.sourceValidated.mockRejectedValueOnce(secret);
+    if (failure === 'constructor') jest.mocked(natives.createVideoNativeChecksAdmission).mockImplementationOnce(() => { throw secret; });
+    const h = f.manager.prepare(f.source, f.options), outcome = f.manager.run(h);
+    if (failure === 'success') await outcome; else await expect(outcome).rejects.toThrow('CONTROLLED_VIDEO_JOB_UNAVAILABLE');
+    await f.manager.observeOriginal(h);
+    const records = output.mock.calls.map(call => JSON.parse(call[0])), startup = records.filter(r => r.role === 'VIDEO_JOB_STARTUP');
+    expect(startup).toHaveLength(1);
+    const r = startup[0], phases = ['WORKER_PREPARE', 'WAIT_SOURCE_VALIDATED', 'SOURCE_RESOURCE_CHECKS', 'SOURCE_HASH', 'NATIVE_ADMISSION_CONSTRUCTION'];
+    const active = failure === 'prepare' || failure === 'run' ? 0 : failure === 'await-source' ? 1 : 4;
+    expect(r.phases.map((p: any) => p.phase)).toEqual(phases.slice(0, failure === 'success' ? 5 : active + 1));
+    expect(r).toMatchObject({ outcome: failure === 'success' ? 'OBSERVATION_COMPLETE' : 'FOREGROUND_FAILURE', originalClosureObserved: false, archiveObservation: 'NOT_APPLICABLE', phasesTruncated: false });
+    expect(r.phases.at(-1).completed).toBe(failure === 'success'); expect(JSON.stringify(r)).not.toMatch(/private|credential|sourceSha256|deadline/);
+    expect(f.manager.hasUnsettled(h)).toBe(false);
+    if (failure === 'success') {
+      expect(records.indexOf(r)).toBeLessThan(records.findIndex(r => r.kind === 'DIAGNOSTIC_VIDEO_COMMAND_CLOSED'));
+      expect(f.worker.prepare).toHaveBeenCalledWith(expect.any(Buffer), expect.objectContaining({ deadline: f.options.deadline }));
+      expect(f.nativeOptions().deadline).toBe(f.options.deadline);
+      expect(f.nativeOptions().admitBroker).toBe(f.options.admitNativeBroker); expect(f.nativeOptions().admitCommand).toBe(f.options.admitNativeCommand);
+      expect(f.native.offerNextCommand).toHaveBeenCalledTimes(10);
+    } else expect(f.native.offerNextCommand).not.toHaveBeenCalled();
+  } finally { for (const k of keys) if (prior[k] === undefined) delete process.env[k]; else process.env[k] = prior[k]; output.mockRestore(); }
+});
+
+it.each(['disabled', 'clock', 'cpu', 'logger-expiry'] as const)('startup observer remains inert and uses the original budget: %s', mode => {
+  // Return the async body so the original joins always complete before environment restoration.
+  return (async () => {
+    const keys = ['NODE_ENV', 'RENDER_SERVICE_ID', 'RENDER_GIT_BRANCH'] as const, prior = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+    const output = jest.spyOn(console, 'info').mockImplementation(() => {}), cpu = jest.spyOn(process, 'cpuUsage');
+    try {
+      process.env.NODE_ENV = 'test'; process.env.RENDER_SERVICE_ID = mode === 'disabled' ? 'other' : 'srv-dahnerh594qs73fp3420'; process.env.RENDER_GIT_BRANCH = 'dev';
+      const f = fixture(), h = f.manager.prepare(f.source, f.options);
+      if (mode === 'cpu') cpu.mockImplementation(() => { throw Error('private CPU detail'); });
+      if (mode === 'clock') { const now = performance.now.bind(performance); let calls = 0; jest.spyOn(performance, 'now').mockImplementation(() => ++calls === 2 ? NaN : now()); }
+      if (mode === 'logger-expiry') output.mockImplementation(raw => { if (JSON.parse(raw).role === 'VIDEO_JOB_STARTUP') jest.spyOn(performance, 'now').mockReturnValue(f.options.deadline + 1); });
+      if (mode === 'logger-expiry') await expect(f.manager.run(h)).rejects.toThrow('CONTROLLED_VIDEO_JOB_UNAVAILABLE'); else await f.manager.run(h);
+      await f.manager.observeOriginal(h);
+      const startup = output.mock.calls.map(c => JSON.parse(c[0])).filter(r => r.role === 'VIDEO_JOB_STARTUP');
+      expect(startup).toHaveLength(mode === 'disabled' || mode === 'clock' ? 0 : 1);
+      if (mode === 'disabled') { expect(output).not.toHaveBeenCalled(); expect(cpu).not.toHaveBeenCalled(); }
+      if (mode === 'cpu') expect(startup[0].phases.every((p: any) => p.cpuUsageMicros === null)).toBe(true);
+      if (mode === 'logger-expiry') expect(f.native.offerNextCommand).not.toHaveBeenCalled();
+      expect(f.nativeOptions().deadline).toBe(f.options.deadline); expect(f.manager.hasUnsettled(h)).toBe(false);
+    } finally { jest.restoreAllMocks(); for (const k of keys) if (prior[k] === undefined) delete process.env[k]; else process.env[k] = prior[k]; }
+  })();
 });
