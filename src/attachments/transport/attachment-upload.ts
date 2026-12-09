@@ -4,7 +4,7 @@ import { mkdtemp, chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished, pipeline } from "node:stream/promises";
 export class AttachmentUploadError extends Error {
   constructor(
     readonly code:
@@ -168,3 +168,63 @@ export async function withAttachmentUpload<T>(
   }
 }
 function ignore(): void {}
+/** Discard only an already-denied, pre-admission body. Exact natural EOF keeps
+ * the HTTP socket usable for its denial; this grants no upload or receipt. */
+export async function discardRejectedAttachmentUpload(
+  source: Readable,
+  expectedBytes: number,
+  options: Pick<Options, "signal" | "idleMs" | "totalMs"> = {},
+): Promise<void> {
+  if (!(source instanceof Readable)) throw new AttachmentUploadError("INTEGRITY");
+  const closed = finished(source, { cleanup: true });
+  void closed.catch(ignore);
+  let count = 0, naturalEof = false, failure: AttachmentUploadError | undefined;
+  let idle: NodeJS.Timeout | undefined, total: NodeJS.Timeout | undefined;
+  const stop = (code: AttachmentUploadError["code"]) => {
+    failure ??= new AttachmentUploadError(code);
+    source.destroy(failure);
+  };
+  const cancel = () => stop("CANCELLED");
+  const idleMs = options.idleMs ?? 10000, totalMs = options.totalMs ?? 30000;
+  const resetIdle = () => {
+    if (idle) clearTimeout(idle);
+    idle = setTimeout(() => stop("TIMEOUT"), idleMs);
+  };
+  const consume = (chunk: Buffer) => {
+    if (!Buffer.isBuffer(chunk) || count + chunk.length > expectedBytes) {
+      stop("INTEGRITY"); return;
+    }
+    count += chunk.length;
+    resetIdle();
+  };
+  try {
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 1 || expectedBytes > 4194304 ||
+        !Number.isSafeInteger(idleMs) || idleMs < 1 || idleMs > 10000 ||
+        !Number.isSafeInteger(totalMs) || totalMs < 1 || totalMs > 30000 || source.destroyed || source.readableEnded)
+      throw new AttachmentUploadError("INTEGRITY");
+    if (options.signal?.aborted) throw new AttachmentUploadError("CANCELLED");
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    resetIdle(); total = setTimeout(() => stop("TIMEOUT"), totalMs);
+    source.on("data", consume);
+    await closed;
+    if (failure) throw failure;
+    if (options.signal?.aborted) throw new AttachmentUploadError("CANCELLED");
+    if (!source.readableEnded || count !== expectedBytes) throw new AttachmentUploadError("INTEGRITY");
+    naturalEof = true;
+  } catch (error) {
+    if (failure) throw failure;
+    if (error instanceof AttachmentUploadError) throw error;
+    throw new AttachmentUploadError("UNAVAILABLE");
+  } finally {
+    if (idle) clearTimeout(idle);
+    if (total) clearTimeout(total);
+    source.removeListener("data", consume);
+    options.signal?.removeEventListener("abort", cancel);
+    if (!naturalEof) {
+      const originalClose = source.closed ? undefined : new Promise<void>(resolve => source.once("close", resolve));
+      source.destroy();
+      await originalClose;
+    }
+    await closed.catch(ignore);
+  }
+}

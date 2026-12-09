@@ -24,7 +24,7 @@ import {lockAuthorizedDraft} from '../initiation/attachment-draft-repository';
 import {AttachmentInitiationUnavailable} from '../initiation/attachment-initiation-repository';
 import {AttachmentUploadLedger,type AttachmentUploadFence,type AttachmentReplayFence} from '../upload/attachment-upload-ledger';
 import {AttachmentLifecycleLedger} from '../lifecycle/attachment-lifecycle-ledger';
-import {withAttachmentUpload,AttachmentUploadError} from '../transport/attachment-upload';
+import {withAttachmentUpload,discardRejectedAttachmentUpload,AttachmentUploadError} from '../transport/attachment-upload';
 import {sourceByteLimit,type parseAttachmentCapabilities} from '../attachment-policy';
 import type {AttachmentStorage,AttachmentPutSupervision} from '../storage/attachment-storage.port';
 import type {AttachmentPutClaim} from '../attachment-object-ledger';
@@ -208,7 +208,8 @@ export class AttachmentUploadService {
   const writes=new AttachmentPutSession(this.storage);
   let terminalized=false;
   let controlledClaim:AttachmentPutClaim|undefined,observedResult:Awaited<ReturnType<AttachmentStorage['putTemporary']>>|undefined;
-  const inputClosed=async()=>{const stopped=finished(request.body,{cleanup:true}).catch(()=>undefined);request.body.destroy();await stopped;};
+  let deniedInputNaturalEof=false;
+  const inputClosed=async()=>{if(deniedInputNaturalEof)return;const stopped=finished(request.body,{cleanup:true}).catch(()=>undefined);request.body.destroy();await stopped;};
   let inputFailed=false;const onInputError=()=>{inputFailed=true;};
   const live=()=>{controlled?.assertForward();if(inputFailed)throw new AttachmentUploadError('UNAVAILABLE');if(request.signal?.aborted)throw new AttachmentUploadError('CANCELLED');};
   try{
@@ -228,7 +229,13 @@ export class AttachmentUploadService {
     if(request.contentLength!==Number(row.expected_bytes))throw new AttachmentUploadError('INTEGRITY');
     return row;
    };
-   const initial=await tx(preflight);
+   const initial=await tx(preflight).catch(async error=>{
+    if(controlled&&error instanceof AttachmentValidationError&&error.code==='ATTACHMENT_LIMIT_EXCEEDED'){
+     await discardRejectedAttachmentUpload(request.body,request.contentLength,{signal:request.signal});
+     deniedInputNaturalEof=true;
+    }
+    throw error;
+   });
    // Independent rate-only transaction commits the conservative full-body charge.
    // Domain locks are released first; no rate lock survives into domain admission.
    await tx(client=>this.quotas.consumeUploadAttempt(client,request.actorId,Number(initial.expected_bytes)));
