@@ -102,6 +102,24 @@ jobs:
         env:
           PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/dist/attachments/processors
 
+      - name: Isolated audit-only write-first experiment and complete fault proof
+        id: audit_write_first
+        timeout-minutes: 2
+        run: |
+          node --test scripts/phase30-native-broker/audit-write-first-cost.test.cjs
+          node scripts/phase30-native-broker/audit-write-first-cost.cjs
+        env:
+          PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/dist/attachments/processors
+
+      - name: Preserve isolated audit-write-first evidence
+        if: ${{ always() && steps.audit_write_first.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: isolated-audit-write-first-evidence
+          if-no-files-found: error
+          retention-days: 30
+          path: ${{ runner.temp }}/phase30-audit-write-first-evidence.json
+
       - name: Explicit source-pinned broker package and ABI inspection
         timeout-minutes: 3
         shell: bash
