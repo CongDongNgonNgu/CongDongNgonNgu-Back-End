@@ -21,3 +21,9 @@ Expiry fixtures only shorten the test wrapper guard. UNKNOWN remains uncertainty
 ## Validation state
 
 Windows syntax and focused receipt/transform tests are run before review. Linux C compilation, ABBA samples and real fault observations remain NOT_RUN until actual PR CI executes. This uncommitted batch is reviewable preparation, not an accepted C optimization or VIDEO15s fix. Adoption needs actual Linux evidence, independent review, separate production-source/pin changes and the existing full native custody/package gates. Runner performance does not establish Render throughput, headroom or whole-pipeline acceptance.
+
+## First Linux run and closure-order regression
+
+PR191 head f7d66ca, CI48704246889/job149711254279 compiled both variants using the exact production flags. The first canonical and candidate samples had correct complete bytes/hash/EOF and exit0; the candidate failed because the harness sampled its per-stream close Set inside child.close before the final stream listener ran. Artifact16481589296 (ZIP SHA256 3b83d7a3e5d2a8a13cb3b684e54129710ece26cae987529548c66369dd6271f6) retains the failed two-sample/zero-fault receipt.
+
+The targeted correction joins the actual child close and every original stream close before producing a receipt; it does not infer FD closure from child.close. Two deterministic event-order regressions fail with the old snapshot and pass with the explicit join. Closure requirements, 16/28 matrix, guards, candidate C and production source remain unchanged. A new complete Linux run is still required.

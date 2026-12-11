@@ -113,11 +113,20 @@ int main(int argc,char **argv) {
  return fflush(stdout)==0?0:11;
 }
 `;
+function observeOriginalClosure(child,ports){
+ const closed=new Set();
+ const portClosures=ports.map((port,index)=>new Promise(resolve=>port.once('close',()=>{closed.add(index);resolve();})));
+ const processClosure=new Promise(resolve=>child.once('close',(code,signal)=>resolve({code,signal})));
+ // Node's internal final-port listener can emit child.close before our listener.
+ // Join the original events; never infer an individual FD close from child.close.
+ return Promise.all([processClosure,...portClosures]).then(([exit])=>({...exit,originalProcessClosed:true,allOriginalFdsClosed:closed.size===ports.length,closedPortIndices:[...closed].sort((a,b)=>a-b)}));
+}
 function measure(executable,input,branch,scenario){return new Promise(resolve=>{
  const child=spawn(executable,[input.file,branch,scenario],{env:environment,shell:false,stdio:['ignore','pipe','pipe','pipe','pipe','pipe']});
  const audit=child.stdio[3],intake=child.stdio[4],eventsPort=child.stdio[5],digest=crypto.createHash('sha256');
  let stdout='',stderr='',auditBytes=0,auditEof=false,prefixValid=true,inputEofSent=false,unknown=null,beforeTermination=null,metrics=null,failure=null,terminationPending=false,slowTimer;
- const events=[],inputErrors=[],closed=new Set(),originalPorts=[child.stdout,child.stderr,audit,intake,eventsPort];
+ const events=[],inputErrors=[],originalPorts=[child.stdout,child.stderr,audit,intake,eventsPort];
+ const originalClosure=observeOriginalClosure(child,originalPorts);
  const stop=reason=>{failure??=reason;child.kill('SIGKILL');for(const stream of [audit,intake])stream.destroy();};
  const timer=setTimeout(()=>stop('EXPERIMENT_CHILD_TIMEOUT'),5000);
  function terminateUnknown(){
@@ -132,7 +141,6 @@ function measure(executable,input,branch,scenario){return new Promise(resolve=>{
   }
   setImmediate(settle);
  }
- for(let i=0;i<originalPorts.length;i++)originalPorts[i].once('close',()=>closed.add(i));
  child.once('error',()=>stop('EXPERIMENT_SPAWN'));
  child.stdout.on('error',()=>stop('EXPERIMENT_STDOUT'));
  child.stderr.on('error',()=>stop('EXPERIMENT_STDERR'));
@@ -158,9 +166,9 @@ function measure(executable,input,branch,scenario){return new Promise(resolve=>{
  if(scenario==='input-short')body=input.bytes.subarray(0,input.bytes.length-1);
  if(scenario==='input-extra')body=Buffer.concat([input.bytes,Buffer.from([0])]);
  if(scenario==='input-no-eof')intake.write(body);else {inputEofSent=true;intake.end(body);}
- child.once('close',(code,signal)=>{
+ originalClosure.then(({code,signal,originalProcessClosed,allOriginalFdsClosed,closedPortIndices})=>{
   clearTimeout(timer);clearTimeout(slowTimer);
-  resolve({code,signal,stderr,unknown,metrics,auditBytes,auditSha256:digest.digest('hex'),auditEof,auditPrefixValid:prefixValid,inputEofSent,inputErrors,events,beforeTermination,originalProcessClosed:true,allOriginalFdsClosed:closed.size===originalPorts.length,harnessFailure:failure});
+  resolve({code,signal,stderr,unknown,metrics,auditBytes,auditSha256:digest.digest('hex'),auditEof,auditPrefixValid:prefixValid,inputEofSent,inputErrors,events,beforeTermination,originalProcessClosed,allOriginalFdsClosed,closedPortIndices,harnessFailure:failure});
  });
 });}
 function runTool(file,args){const out=spawnSync(file,args,{env:environment,shell:false,encoding:'utf8',timeout:10000,maxBuffer:8192,killSignal:'SIGKILL'});check(!out.error&&out.status===0&&!out.signal,'EXPERIMENT_TOOL_FAILURE'+(out.stderr?':'+out.stderr.slice(0,4096):''));return out.stdout.trim();}
@@ -210,4 +218,4 @@ async function main(){
  }
 }
 if(require.main===module)main().catch(error=>{console.error(error.message);process.exitCode=1;});
-module.exports=Object.freeze({candidateSource,validateSuccess,validateFailure,scenarioNames});
+module.exports=Object.freeze({candidateSource,validateSuccess,validateFailure,scenarioNames,observeOriginalClosure});
