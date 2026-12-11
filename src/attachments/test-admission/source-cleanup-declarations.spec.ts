@@ -1,3 +1,4 @@
+import { validateSourceCleanupDeclarations } from "./source-cleanup-declarations";
 import {
   createPinnedPlanRoot,
   createPinnedPlanOptions,
@@ -108,4 +109,50 @@ it("defaults internal cleanup only when absent and rejects explicit null", () =>
       }),
     ),
   ).toThrow("TEST_ADMISSION_DECLARATIONS");
+});
+it("lowers an interrupted source with full reserved bytes and exact prelisted cleanup", () => {
+  const root = raw();
+  Object.assign(root.inventory.attachments[0].initiation, {
+    filename: "a.txt",
+    mime: "text/plain",
+  });
+  const thumb = root.objectIdentities.find((o) => o.variant === "thumbnail")!;
+  const removed = new Set([
+    thumb.objectId,
+    thumb.putClaimId,
+    thumb.supervisionId,
+  ]);
+  root.objectIdentities = root.objectIdentities.filter(
+    (o) => o.variant !== "thumbnail",
+  );
+  root.allocationSlots = root.allocationSlots.filter(
+    (s) => !removed.has(s.id) && s.key !== "thumb-job",
+  );
+  for (const op of root.operations) {
+    op.slotKeys = (op.slotKeys as string[]).filter((k) =>
+      root.allocationSlots.some((s) => s.key === k),
+    );
+    if (op.kind === "UPLOAD") op.contentType = "text/plain";
+  }
+
+  Object.assign(
+    root.operations.find((o) => o.kind === "UPLOAD")!,
+    { case: "INTERRUPTED", transmittedBytes: 50, assertion: "EXPECTED_DENIAL" },
+  );
+  const d = validatePinnedDeclarations(createPinnedPlanOptions(root))!;
+  const p = lowerPinnedRequestPlan(d);
+  expect((p.prepared as any).internalCleanup[0]).toMatchObject({
+    byteCount: 100,
+    sha256: "b".repeat(64),
+  });
+  expect(
+    p.prepared.bindings!.operations.find((o) => o.policyKey === "upload")!
+      .slotKeys,
+  ).toHaveLength(5);
+});
+
+it("keeps interrupted IMAGE cleanup outside the supported TEXT profile", () => {
+  const root = raw(), d = validatePinnedDeclarations(createPinnedPlanOptions(root))!;
+  const operations = d.operations.map(op => op.kind === "UPLOAD" ? {...op, case:"INTERRUPTED" as const, assertion:"EXPECTED_DENIAL" as const, transmittedBytes:50} : op);
+  expect(() => validateSourceCleanupDeclarations(root.internalCleanup, d.inventory, operations)).toThrow("TEST_ADMISSION_SOURCE_CLEANUP");
 });

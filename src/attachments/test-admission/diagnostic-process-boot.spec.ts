@@ -28,8 +28,8 @@ let prepare: jest.SpyInstance,
   activate: jest.SpyInstance,
   inspect: jest.SpyInstance;
 const owners: any[] = [];
-function options() {
-  const f = createPinnedPlanOptions(createControlledImagePlanRoot(true));
+function options(root = createControlledImagePlanRoot(true)) {
+  const f = createPinnedPlanOptions(root);
   return {
     pool: { connect: jest.fn() },
     manifest: f.manifest,
@@ -522,8 +522,8 @@ import {
 } from "../processing/image-processor";
 const authorityAPI: typeof import("./diagnostic-process-boot") &
   Record<string, any> = require("./diagnostic-process-boot");
-async function realComposition() {
-  const o = options(),
+async function realComposition(root = createControlledImagePlanRoot(true)) {
+  const o = options(root),
     query = jest.fn(async () => ({ rowCount: 1, rows: [{}] }));
   o.pool.connect.mockResolvedValue({ query, release: jest.fn() });
   activate.mockRestore();
@@ -1358,3 +1358,71 @@ it('compiles the private structural graph only once while every public forward i
  process.env.ATTACHMENTS_VIDEO_ENABLED='true';expect(()=>b.claimServiceAuthority(composition)).toThrow('TEST_ADMISSION_DECLARATIONS');
  expect(compile).toHaveBeenCalledTimes(1);
 });
+it.each(["COMPLETE", "INTERRUPTED"])(
+  "publication eligibility is pinned to original %s declaration",
+  async (which) => {
+    const root = createControlledImagePlanRoot(true);
+    Object.assign(root.inventory.attachments[0].initiation, {
+      filename: "a.txt",
+      mime: "text/plain",
+    });
+    const thumb = root.objectIdentities.find((o) => o.variant === "thumbnail")!;
+    const removed = new Set([
+      thumb.objectId,
+      thumb.putClaimId,
+      thumb.supervisionId,
+    ]);
+    root.objectIdentities = root.objectIdentities.filter(
+      (o) => o.variant !== "thumbnail",
+    );
+    root.allocationSlots = root.allocationSlots.filter(
+      (s) => !removed.has(s.id) && s.key !== "thumb-job",
+    );
+    for (const op of root.operations) {
+      op.slotKeys = (op.slotKeys as string[]).filter((k) =>
+        root.allocationSlots.some((s) => s.key === k),
+      );
+      if (op.kind === "UPLOAD") op.contentType = "text/plain";
+      if (op.kind === "INITIATE")
+        op.body = root.inventory.attachments[0].initiation;
+    }
+
+    root.thumbnailCleanup = [];
+    if (which === "INTERRUPTED")
+      Object.assign(
+        root.operations.find((o) => o.kind === "UPLOAD")!,
+        { case: which, transmittedBytes: 50, assertion: "EXPECTED_DENIAL" },
+      );
+    const f = await realComposition(root);
+    {
+      const authority = f.b.claimServiceAuthority(f.composition, {}),
+        manager = authorityAPI.diagnosticServiceManagers(authority).source;
+      const { ctx } = await sourceContext(f, manager);
+      const invocation = authorityAPI.beginDiagnosticSourceUpload(
+        authority,
+        manager,
+        ctx,
+      );
+      expect(typeof authorityAPI.assertDiagnosticSourcePublication).toBe(
+        "function",
+      );
+      for (const forged of [{}, { ...invocation }, new Proxy(invocation, {})])
+        expect(() =>
+          authorityAPI.assertDiagnosticSourcePublication(forged as any),
+        ).toThrow();
+      authorityAPI.assertDiagnosticUploadForward(invocation);
+      if (which === "COMPLETE")
+        authorityAPI.assertDiagnosticSourcePublication(invocation);
+      else
+        expect(() =>
+          authorityAPI.assertDiagnosticSourcePublication(invocation),
+        ).toThrow();
+      // The negative publication gate must not fabricate cancellation of raw intake.
+      authorityAPI.assertDiagnosticUploadForward(invocation);
+      authorityAPI.closeDiagnosticInvocation(invocation);
+      expect(() =>
+        authorityAPI.assertDiagnosticSourcePublication(invocation),
+      ).toThrow();
+    }
+  },
+);

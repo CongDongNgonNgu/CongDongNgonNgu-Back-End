@@ -107,7 +107,12 @@ export class SourceUploadPolicyBinding {
       const matches = this.declarations.operations.filter(
         (o) =>
           o.kind === "UPLOAD" &&
-          o.case === "COMPLETE" &&
+          (o.case === "COMPLETE" ||
+            (o.case === "INTERRUPTED" &&
+              o.assertion === "EXPECTED_DENIAL" &&
+              o.attemptKeys.length === 1 &&
+              o.creatorAttemptKey === undefined &&
+              this.declarations.inventory.attachments.find(a => a.id === o.attachmentId)?.initiation.format === "TEXT")) &&
           (o.attemptKeys.length === 1 || o.creatorAttemptKey !== undefined) &&
           o.attachmentId === attachmentId &&
           o.principal.kind === "ACTOR" &&

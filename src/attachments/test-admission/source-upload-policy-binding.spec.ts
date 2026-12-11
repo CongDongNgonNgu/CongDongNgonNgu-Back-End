@@ -13,10 +13,19 @@ import type {
   ControlledSourceUploadContext,
 } from "./controlled-source-upload";
 import type { MatchedBoundOperation } from "./run-ledger";
-function fixture() {
+function fixture(interrupted = false) {
   const root = createPinnedPlanRoot(),
     source = root.objectIdentities.find((o) => o.variant === "source")!,
     upload = root.operations.find((o) => o.kind === "UPLOAD")!;
+  if (interrupted) {
+    Object.assign(root.inventory.attachments[0].initiation, {filename:"a.txt",mime:"text/plain"});
+    const thumb = root.objectIdentities.find(o => o.variant === "thumbnail")!;
+    const removed = new Set([thumb.objectId,thumb.putClaimId,thumb.supervisionId]);
+    root.objectIdentities = root.objectIdentities.filter(o => o.variant !== "thumbnail");
+    root.allocationSlots = root.allocationSlots.filter(s => !removed.has(s.id));
+    for (const op of root.operations) op.slotKeys = (op.slotKeys as string[]).filter(k => root.allocationSlots.some(s => s.key === k));
+    Object.assign(upload, {case:"INTERRUPTED",assertion:"EXPECTED_DENIAL",transmittedBytes:50,contentType:"text/plain"});
+  }
   (upload.slotKeys as string[]).push("upload-owner");
   root.allocationSlots.push(
     {
@@ -61,8 +70,8 @@ function fixture() {
       user: { id: root.inventory.actors[0].id },
       claims: { sid: root.inventory.actors[0].sessionIds[0] },
     },
-    headers: { "content-type": "image/jpeg", "content-length": "100" },
-    rawHeaders: ["Content-Type", "image/jpeg", "Content-Length", "100"],
+    headers: { "content-type": String(upload.contentType), "content-length": "100" },
+    rawHeaders: ["Content-Type", String(upload.contentType), "Content-Length", "100"],
     aborted: false,
   }) as AuthenticatedRequest;
   Object.defineProperty(req, "body", {
@@ -148,3 +157,9 @@ it.each(["method", "alias", "length", "duplicate", "actor"])(
     expect(f.issue).not.toHaveBeenCalled();
   },
 );
+
+it("binds declared interrupted TEXT to its exact owner without consuming or fabricating body bytes", async () => {
+  const f = fixture(true);
+  await expect(f.binder.bind(f.req, f.attachmentId, f.res)).resolves.toBe(f.context);
+  expect(f.issue).toHaveBeenCalledWith(f.handle, expect.objectContaining({contentType:"text/plain",contentLength:100,inputSha256:"b".repeat(64)}), expect.any(AbortSignal));
+});
