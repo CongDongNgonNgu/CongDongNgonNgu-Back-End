@@ -45,8 +45,9 @@ describe("complete RBSP emulation-prevention scan", () => {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
     }).outputText;
     const count = { allocCalls: 0, allocBytes: 0, fromArrayCalls: 0, fromBytes: 0 };
+    let allocation: Buffer = Buffer.alloc(0);
     const privateBuffer = {
-      alloc(size: number) { count.allocCalls++; count.allocBytes += size; return Buffer.alloc(size); },
+      alloc(size: number) { count.allocCalls++; count.allocBytes += size; allocation = Buffer.alloc(size); return allocation; },
       from(value: number[]) { if (Array.isArray(value)) count.fromArrayCalls++; const bytes = Buffer.from(value); count.fromBytes += bytes.length; return bytes; },
     };
     const actual = runInNewContext(javascript + ";rbsp", { Buffer: privateBuffer, content }) as typeof rbsp;
@@ -55,5 +56,110 @@ describe("complete RBSP emulation-prevention scan", () => {
     expect(count.fromArrayCalls).toBe(0);
     expect(count.allocCalls).toBe(1);
     expect(count.allocBytes + count.fromBytes).toBeLessThanOrEqual(nal.length - 1);
+    const dense = Buffer.alloc(65537); dense[0] = 0x61;
+    for (let p = 1; p < dense.length; p += 4) { dense[p] = 0; dense[p + 1] = 0; dense[p + 2] = 3; dense[p + 3] = 1; }
+    for (const input of [dense, Buffer.concat([nal.subarray(0, 65537), dense.subarray(1)])]) {
+      count.allocCalls = 0; count.allocBytes = 0;
+      const expected = referenceRbsp(input), output = actual(input);
+      expect(output).toEqual(expected);
+      expect(count.allocCalls).toBe(1);
+      expect(count.allocBytes).toBe(input.length - 1);
+      expect(count.fromArrayCalls + count.fromBytes).toBe(0);
+      expect(allocation.subarray(output.length).every(byte => byte === 0)).toBe(true);
+      input.fill(255); expect(output).toEqual(expected);
+    }
+
   });
+});
+
+// Frozen pre-experiment grammar oracle: independent of the bulk scanner.
+function referenceRbsp(nal: Buffer): Buffer {
+  content(nal.length >= 2 && !(nal[0] & 0x80));
+  const out = Buffer.alloc(nal.length - 1); let zeroes = 0, size = 0;
+  for (let p = 1; p < nal.length; p++) {
+    const byte = nal[p];
+    if (zeroes >= 2) {
+      if (byte === 3) { content(p + 1 < nal.length && nal[p + 1] <= 3); zeroes = 0; continue; }
+      content(byte > 2);
+    }
+    out[size++] = byte; zeroes = byte === 0 ? zeroes + 1 : 0;
+  }
+  return out.subarray(0, size);
+}
+function compareRbsp(nal: Buffer): void {
+  const outcome = (fn: typeof rbsp) => { try { return fn(nal); } catch (error) {
+    if (!(error instanceof AttachmentValidationError)) throw error;
+    return null;
+  } };
+  const expected = outcome(referenceRbsp), actual = outcome(rbsp);
+  if (expected === null ? actual !== null : actual === null || !actual.equals(expected))
+    throw Error('RBSP differential mismatch: ' + nal.subarray(0, 32).toString('hex'));
+}
+describe('RBSP bulk-scan equivalence and bounded copying', () => {
+  it('matches the frozen grammar for every short payload over boundary byte classes', () => {
+    const alphabet = [0, 1, 2, 3, 4, 255];
+    for (let length = 0; length <= 6; length++) {
+      const nal = Buffer.alloc(length + 1); nal[0] = 0x61;
+      for (let code = 0; code < alphabet.length ** length; code++) {
+        let value = code;
+        for (let p = 1; p < nal.length; p++) { nal[p] = alphabet[value % alphabet.length]; value = Math.floor(value / alphabet.length); }
+        compareRbsp(nal);
+      }
+    }
+  });
+  it('matches long dense escapes, zero-pair runs, malformed tails and deterministic data', () => {
+    const dense = Buffer.alloc(1048577); dense[0] = 0x61;
+    for (let p = 1; p < dense.length; p += 4) { dense[p] = 0; dense[p + 1] = 0; dense[p + 2] = 3; dense[p + 3] = 1; }
+    compareRbsp(dense);
+    for (const tail of [[0], [0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 2], [0, 0, 3], [0, 0, 3, 4], [0, 0, 3, 255], [0, 0, 3, 0, 0], [0, 0, 3, 0, 0, 1]]) {
+      compareRbsp(Buffer.concat([dense, Buffer.from(tail)]));
+      compareRbsp(Buffer.concat([Buffer.alloc(65537, 0x55), Buffer.from(tail)]));
+    }
+    let seed = 0x12345678;
+    for (let n = 0; n < 1024; n++) {
+      const nal = Buffer.alloc(257); nal[0] = n % 2 ? 0x61 : 0xe1;
+      for (let p = 1; p < nal.length; p++) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; nal[p] = seed >>> 24; }
+      compareRbsp(nal);
+    }
+  });
+  it('bulk-copies a sparse payload without overlapping or repeated source runs', () => {
+    const nal = Buffer.alloc(1048577, 0x55); nal[0] = 0x61;
+    const original = nal.copy.bind(nal), ranges: { start: number; end: number }[] = [];
+    nal.copy = (target, targetStart = 0, sourceStart = 0, sourceEnd = nal.length) => {
+      ranges.push({ start: sourceStart, end: sourceEnd });
+      return original(target, targetStart, sourceStart, sourceEnd);
+    };
+    expect(rbsp(nal)).toEqual(nal.subarray(1));
+    // A long sparse payload must use native bulk transfer, with each byte copied once.
+    expect(ranges).toEqual([{ start: 1, end: nal.length }]);
+  });
+});
+
+it('bounds native-search work on dense and late-dense input before scalar completion', () => {
+  for (const prefix of [0, 1048576]) {
+    const nal = Buffer.alloc(prefix + 1048577, 0x55); nal[0] = 0x61;
+    for (let p = prefix + 1; p + 3 < nal.length; p += 4) { nal[p] = 0; nal[p + 1] = 0; nal[p + 2] = 3; nal[p + 3] = 1; }
+    const find = nal.indexOf.bind(nal), copy = nal.copy.bind(nal); let searches = 0, copied = 0;
+    nal.indexOf = ((value: number, offset?: number) => { searches++; return find(value, offset); }) as typeof nal.indexOf;
+    nal.copy = (target, targetStart = 0, sourceStart = 0, sourceEnd = nal.length) => { copied += sourceEnd - sourceStart; return copy(target, targetStart, sourceStart, sourceEnd); };
+    expect(rbsp(nal)).toEqual(referenceRbsp(nal));
+    // Native work must stay finite after entering dense data; repeated restarts
+    // or continuing native search for every dense escape violate this budget.
+    expect(searches).toBeLessThanOrEqual(64);
+    expect(copied).toBeLessThanOrEqual(nal.length - 1);
+  }
+});
+it('matches the oracle across crossover densities and repeated sparse/dense transitions', () => {
+  for (const gap of [7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33]) {
+    const singleton = Buffer.alloc(65537, 0x55); singleton[0] = 0x61;
+    for (let p = 1; p < singleton.length; p += gap) singleton[p] = 0;
+    compareRbsp(singleton);
+    const dense = Buffer.alloc(65536); for (let p = 0; p < dense.length; p += 4) { dense[p] = 0; dense[p + 1] = 0; dense[p + 2] = 3; dense[p + 3] = 1; }
+    const sparse = singleton.subarray(1), header = Buffer.from([0x61]);
+    for (const parts of [[sparse, dense], [dense, sparse], [sparse, dense, sparse, dense], [sparse, sparse, dense]]) {
+      const nal = Buffer.concat([header, ...parts.flatMap(part => [part, Buffer.from([0x55])])]); compareRbsp(nal);
+      compareRbsp(Buffer.concat([nal, Buffer.from([0, 0, 3, 4])]));
+      const expected = referenceRbsp(nal), output = rbsp(nal); nal.fill(255); expect(output).toEqual(expected);
+    }
+  }
 });

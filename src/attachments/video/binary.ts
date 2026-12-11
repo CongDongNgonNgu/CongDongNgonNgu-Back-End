@@ -51,14 +51,40 @@ export class Bits {
 }
 export function rbsp(nal: Buffer): Buffer {
   content(nal.length >= 2 && !(nal[0] & 0x80));
-  const out = Buffer.alloc(nal.length - 1); let zeroes = 0, size = 0;
-  for (let p = 1; p < nal.length; p++) {
-    const byte = nal[p];
-    if (zeroes >= 2) {
-      if (byte === 3) { content(p + 1 < nal.length && nal[p + 1] <= 3); zeroes = 0; continue; }
-      content(byte > 2);
+  const out = Buffer.alloc(nal.length - 1); let start = 1, cursor = 1, size = 0, windowStart = 1, searches = 0;
+  for (;;) {
+    const zero = nal.indexOf(0, cursor);
+    if (zero < 0 || zero + 1 >= nal.length) break;
+    if (nal[zero + 1] !== 0) cursor = zero + 2;
+    else {
+      if (zero + 2 >= nal.length) break; // A terminal pair is valid payload.
+      const byte = nal[zero + 2];
+      content(byte >= 3);
+      if (byte === 3) {
+        content(zero + 3 < nal.length && nal[zero + 3] <= 3);
+        size += nal.copy(out, size, start, zero + 2);
+        start = zero + 3; // Reset zero tracking after the removed escape.
+      }
+      cursor = zero + 3;
     }
-    out[size++] = byte; zeroes = byte === 0 ? zeroes + 1 : 0;
+    if (++searches === 16) {
+      // Native-call overhead loses to scalar decoding on dense zeroes. Local
+      // windows also catch a dense tail after an arbitrarily sparse prefix.
+      if (cursor - windowStart < 256) {
+        let zeroes = 0; size = 0;
+        for (let p = 1; p < nal.length; p++) {
+          const byte = nal[p];
+          if (zeroes >= 2) {
+            if (byte === 3) { content(p + 1 < nal.length && nal[p + 1] <= 3); zeroes = 0; continue; }
+            content(byte > 2);
+          }
+          out[size++] = byte; zeroes = byte === 0 ? zeroes + 1 : 0;
+        }
+        return out.subarray(0, size); // One restart, same private allocation.
+      }
+      windowStart = cursor; searches = 0;
+    }
   }
+  size += nal.copy(out, size, start, nal.length);
   return out.subarray(0, size);
 }
