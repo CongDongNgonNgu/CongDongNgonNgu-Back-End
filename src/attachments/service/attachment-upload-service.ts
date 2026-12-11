@@ -5,6 +5,7 @@ import {
   diagnosticInvocationSignal,
   assertDiagnosticUploadForward,
   assertDiagnosticUploadFormat,
+  assertDiagnosticSourcePublication,
   closeDiagnosticInvocation,
   type DiagnosticServiceAuthority,
   type DiagnosticServiceInvocation,
@@ -257,6 +258,7 @@ export class AttachmentUploadService {
    const objectId=await withAttachmentUpload(request.body,admitted.expectedBytes,async file=>{
     live();await request.reauthorize();live();
     if(controlled&&(file.sha256!==controlled.sha256||file.sizeBytes!==request.contentLength))throw new AttachmentUploadError('INTEGRITY');
+    if(invocation)assertDiagnosticSourcePublication(invocation);
     const prepare=async(client:UploadClient)=>{const claim=await writes.bind(client,await this.uploads.prepareSource(client,request.actorId,admitted,{sizeBytes:file.sizeBytes,sha256:file.sha256},controlled?{objectId:controlled.ids.objectId,attemptId:controlled.ids.attemptId,claimId:controlled.ids.claimId}:undefined),controlled?.supervisionIdentity);if(controlled){controlledClaim=claim;controlled.registerClaim(claim,writes.originalHandle(claim));}return claim;};
     const claim=controlled?await controlled.stage(client=>prepare(client),()=>writes.markCommitAttempt()):await transaction(this.pool,prepare);
     writes.committed();

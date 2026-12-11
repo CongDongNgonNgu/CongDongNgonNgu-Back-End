@@ -149,6 +149,7 @@ export interface DiagnosticServiceInvocation {
 }
 type Route = "INITIATE" | "UPLOAD" | "FINALIZE" | "STATUS";
 interface InvocationFacts {
+  readonly sourceCase?: "COMPLETE" | "INTERRUPTED" | "OVERLIMIT";
   readonly authority: AuthorityFacts;
   readonly manager: object;
   readonly context: object;
@@ -252,6 +253,7 @@ function begin(
     context,
     route,
     format: attachment.initiation.format,
+    sourceCase: operation.kind === "UPLOAD" ? operation.case : undefined,
     open: true,
   });
   return invocation;
@@ -370,6 +372,12 @@ export function assertDiagnosticUploadForward(
   i: DiagnosticServiceInvocation,
 ): void {
   forward(i, "UPLOAD");
+}
+/** A negative intake declaration cannot acquire a source claim, even after a full-body substitution. */
+export function assertDiagnosticSourcePublication(
+  i: DiagnosticServiceInvocation,
+): void {
+  if (forward(i, "UPLOAD").sourceCase !== "COMPLETE") return serviceFail();
 }
 export function assertDiagnosticFinalizationForward(
   i: DiagnosticServiceInvocation,

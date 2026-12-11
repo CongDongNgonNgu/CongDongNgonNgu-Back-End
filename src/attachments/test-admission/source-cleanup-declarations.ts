@@ -121,7 +121,15 @@ export function validateSourceCleanupDeclarations(
       if (
         !op ||
         op.kind !== "UPLOAD" ||
-        op.case !== "COMPLETE" ||
+        (op.case !== "COMPLETE" &&
+          !(
+            op.case === "INTERRUPTED" &&
+            inventory.attachments.find((a) => a.id === op.attachmentId)
+              ?.initiation.format === "TEXT" &&
+            op.assertion === "EXPECTED_DENIAL" &&
+            op.attemptKeys.length === 1 &&
+            op.creatorAttemptKey === undefined
+          )) ||
         (op.attemptKeys.length !== 1 && op.creatorAttemptKey === undefined) ||
         op.attachmentId !== r.attachmentId
       )

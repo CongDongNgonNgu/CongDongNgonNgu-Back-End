@@ -1,3 +1,9 @@
+import { request as nativeRequest } from "node:http";
+import {
+  DiagnosticProcessBoot,
+  diagnosticServiceManagers,
+  type DiagnosticServiceAuthority,
+} from "../../src/attachments/test-admission/diagnostic-process-boot";
 import * as uploadTransport from "../../src/attachments/transport/attachment-upload";
 import type { Readable } from "node:stream";
 import { randomUUID, createHash } from "node:crypto";
@@ -53,9 +59,9 @@ import { InMemoryIdentityRepository } from "../../src/identity/identity.reposito
 import { configureApp } from "../../src/app.setup";
 
 /** Real native HTTP/auth/parser and owned PostgreSQL, with a supervised fake
- * transport only. TEXT is explicitly enabled in this proof service; the actual
- * ordinary runtime/config stay four-false. Synthetic control is not boot or
- * deployment evidence, and no provider, worker or fixed schema is activated. */
+ * transport only. Legacy cases explicitly enable TEXT; diagnostic cases use
+ * the original boot authority with four-false capabilities and synthetic local
+ * identity/control. None is deployment/provider evidence; no fixed schema is used. */
 describe("native controlled source upload with exact planned ownership", () => {
   const db = new SqlHarness();
   const capabilities = {
@@ -120,7 +126,13 @@ describe("native controlled source upload with exact planned ownership", () => {
   ) => Promise<any>;
   async function fixture(
     ordinary = false,
-    proofOptions: { send?: Send; expiresInMs?: number; replay?: boolean } = {},
+    proofOptions: {
+      send?: Send;
+      expiresInMs?: number;
+      replay?: boolean;
+      interrupted?: boolean;
+      diagnostic?: boolean;
+    } = {},
   ) {
     const temporaryRoot = await mkdtemp(
       path.join(tmpdir(), "phase30-source-http-"),
@@ -145,9 +157,19 @@ describe("native controlled source upload with exact planned ownership", () => {
         };
       },
     } as unknown as Pool;
-    const ledger = new RunLedger(pool),
-      controls = new ActivationControlRepository(pool),
+    let ledger = new RunLedger(pool),
       executor = ledger.controlledSourceUploads();
+    const controls = new ActivationControlRepository(pool);
+    let boot: DiagnosticProcessBoot | undefined,
+      restoreIdentity: (() => void) | undefined;
+    const payload = Buffer.alloc(
+      proofOptions.interrupted ? 65536 : 3,
+      proofOptions.interrupted ? 97 : 0,
+    );
+    if (!proofOptions.interrupted) Buffer.from("abc").copy(payload);
+    const proofCapabilities = proofOptions.diagnostic
+      ? { enabled: false, text: false, image: false, video: false }
+      : capabilities;
     const config = new ConfigService({
       app: { environment: "test", corsOrigins: ["http://localhost:5173"] },
       auth: {
@@ -200,7 +222,7 @@ describe("native controlled source upload with exact planned ownership", () => {
             const chunks: Buffer[] = [];
             for await (const chunk of input.body)
               chunks.push(Buffer.from(chunk));
-            expect(Buffer.concat(chunks)).toEqual(Buffer.from("abc"));
+            expect(Buffer.concat(chunks)).toEqual(payload);
             const observed = {
               locator: { ...input.locator },
               sha256: input.sha256,
@@ -218,7 +240,7 @@ describe("native controlled source upload with exact planned ownership", () => {
     let service = new AttachmentUploadService(
       pool,
       transport as unknown as AttachmentStorage,
-      capabilities,
+      proofCapabilities,
       { temporaryRoot, controlled: executor },
     );
     let accounting: RequestAccounting | undefined,
@@ -276,8 +298,15 @@ describe("native controlled source upload with exact planned ownership", () => {
     const helper = jest.spyOn(uploadTransport, "withAttachmentUpload");
     const close = async () => {
       try {
+        boot?.stop();
         await app.close();
+        if (boot) {
+          if ((await service.retryControlledRetirements()).remaining !== 0)
+            throw Error("ORIGINAL_SOURCE_RETIREMENT_RETAINED");
+          await boot.closeRunForShutdown();
+        }
       } finally {
+        restoreIdentity?.();
         helper.mockRestore();
         if (
           !temporaryRoot.startsWith(path.join(tmpdir(), "phase30-source-http-"))
@@ -321,7 +350,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         },
         filename: "source.txt",
         mime: "text/plain",
-        bytes: 3,
+        bytes: payload.length,
       };
       const draft = await new AttachmentInitiationRepository(
         pool,
@@ -330,7 +359,7 @@ describe("native controlled source upload with exact planned ownership", () => {
       if (!("id" in draft)) throw Error("unexpected bound fixture");
       raw = raw.split(root.inventory.attachments[0].id).join(draft.id);
       root = JSON.parse(raw) as typeof root;
-      const sha256 = createHash("sha256").update("abc").digest("hex");
+      const sha256 = createHash("sha256").update(payload).digest("hex");
       Object.assign(root.inventory.attachments[0].initiation, body);
       root.inventory.attachments[0].ownerId = user.id;
       root.inventory.attachments[0].sourceSha256 = sha256;
@@ -366,10 +395,17 @@ describe("native controlled source upload with exact planned ownership", () => {
         if (operation.kind === "UPLOAD")
           Object.assign(operation, {
             contentType: "text/plain",
-            contentLength: 3,
+            contentLength: payload.length,
             inputSha256: sha256,
-            transmittedBytes: 3,
-            charges: { ...(operation.charges as object), ingressBytes: 3 },
+            transmittedBytes: proofOptions.interrupted ? 32768 : payload.length,
+            case: proofOptions.interrupted ? "INTERRUPTED" : "COMPLETE",
+            assertion: proofOptions.interrupted
+              ? "EXPECTED_DENIAL"
+              : "NORMAL_AUTHORIZATION",
+            charges: {
+              ...(operation.charges as object),
+              ingressBytes: payload.length,
+            },
           });
       }
       const source = root.objectIdentities.find((o) => o.variant === "source")!,
@@ -439,42 +475,135 @@ describe("native controlled source upload with exact planned ownership", () => {
         options = createPinnedPlanOptions(literal);
       options.nowMs = now;
       options.receipt.observedAt = new Date(now).toISOString();
-      const declarations = validatePinnedDeclarations(options)!,
+      let declarations = validatePinnedDeclarations(options)!,
         lowered = lowerPinnedRequestPlan(declarations),
         p = lowered.prepared;
-      await ledger.prepare(p);
-      const tuple: ControlTuple = {
-        runId: p.runId,
-        activationId: p.activationId,
-        sourceSha: p.sourceSha,
-        manifestSha256: p.manifestSha256,
-        service: "srv-dahnerh594qs73fp3420",
-        branch: "dev",
-        deploymentId: declarations.deploymentId,
-        bootId: randomUUID(),
-        notBefore: p.notBefore,
-        expiresAt: p.expiresAt,
-      };
-      await controls.arm(tuple);
-      await controls.storeReceipt(tuple, {
-        service: tuple.service,
-        branch: tuple.branch,
-        sha: tuple.sourceSha,
-        manifestSha256: tuple.manifestSha256,
-        deploymentId: tuple.deploymentId,
-        bootId: tuple.bootId,
-        observedAt: (
-          (await db.pool.query("SELECT clock_timestamp() t")).rows[0].t as Date
-        ).toISOString(),
-        liveObserved: true,
-        originalDisabledCommandObserved: true,
-        allFourFlagsFalseObserved: true,
-      });
-      accounting = new RequestAccounting(
-        ledger,
-        await ledger.activateControlled(tuple),
-        lowered.coarse,
-      );
+      let authority: DiagnosticServiceAuthority | undefined;
+      if (proofOptions.diagnostic) {
+        // Original boot/authority with synthetic local process identity and operator receipt,
+        // matching the existing diagnostic service fixture; never deployment evidence.
+        const keys = [
+          "NODE_ENV",
+          "RENDER_SERVICE_ID",
+          "RENDER_GIT_BRANCH",
+          "RENDER_GIT_COMMIT",
+          "NODE_OPTIONS",
+          "NODE_PATH",
+          "LD_PRELOAD",
+          "LD_LIBRARY_PATH",
+          "ATTACHMENTS_ENABLED",
+          "ATTACHMENTS_IMAGE_ENABLED",
+          "ATTACHMENTS_VIDEO_ENABLED",
+          "ATTACHMENTS_TEXT_ENABLED",
+        ];
+        const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]])),
+          platform = Object.getOwnPropertyDescriptor(process, "platform")!,
+          arch = Object.getOwnPropertyDescriptor(process, "arch")!,
+          argv = Object.getOwnPropertyDescriptor(process, "execArgv")!;
+        restoreIdentity = () => {
+          Object.defineProperty(process, "platform", platform);
+          Object.defineProperty(process, "arch", arch);
+          Object.defineProperty(process, "execArgv", argv);
+          for (const k of keys) {
+            if (saved[k] === undefined) delete process.env[k];
+            else process.env[k] = saved[k];
+          }
+        };
+        for (const k of keys) {
+          const v = (options.env as Record<string, string | undefined>)[k];
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "linux",
+        });
+        Object.defineProperty(process, "arch", { ...arch, value: "x64" });
+        Object.defineProperty(process, "execArgv", { ...argv, value: [] });
+        boot = new DiagnosticProcessBoot({
+          pool,
+          manifest: options.manifest,
+          activation: options.activation,
+          config: options.config,
+        });
+        await boot.start();
+        const originalTuple = boot.identity()!;
+        await controls.arm(originalTuple);
+        await controls.storeReceipt(originalTuple, {
+          service: originalTuple.service,
+          branch: originalTuple.branch,
+          sha: originalTuple.sourceSha,
+          manifestSha256: originalTuple.manifestSha256,
+          deploymentId: originalTuple.deploymentId,
+          bootId: originalTuple.bootId,
+          observedAt: (
+            (await db.pool.query("SELECT clock_timestamp() t")).rows[0]
+              .t as Date
+          ).toISOString(),
+          liveObserved: true,
+          originalDisabledCommandObserved: true,
+          allFourFlagsFalseObserved: true,
+        });
+        const ticket = await boot.activate();
+        if (!ticket) throw Error("ORIGINAL_DIAGNOSTIC_ACTIVATION_REQUIRED");
+        const composition = boot.claimComposition(ticket);
+        authority = boot.claimServiceAuthority(composition, {});
+        ledger = composition.ledger;
+        declarations = composition.declarations;
+        lowered = composition.lowered;
+        p = lowered.prepared;
+        executor = diagnosticServiceManagers(authority).source;
+        accounting = new RequestAccounting(
+          ledger,
+          composition.active,
+          lowered.coarse,
+        );
+        service = new AttachmentUploadService(
+          pool,
+          transport as unknown as AttachmentStorage,
+          proofCapabilities,
+          {
+            temporaryRoot,
+            controlled: executor,
+            diagnosticAuthority: authority,
+          },
+        );
+      } else {
+        await ledger.prepare(p);
+        const tuple: ControlTuple = {
+          runId: p.runId,
+          activationId: p.activationId,
+          sourceSha: p.sourceSha,
+          manifestSha256: p.manifestSha256,
+          service: "srv-dahnerh594qs73fp3420",
+          branch: "dev",
+          deploymentId: declarations.deploymentId,
+          bootId: randomUUID(),
+          notBefore: p.notBefore,
+          expiresAt: p.expiresAt,
+        };
+        await controls.arm(tuple);
+        await controls.storeReceipt(tuple, {
+          service: tuple.service,
+          branch: tuple.branch,
+          sha: tuple.sourceSha,
+          manifestSha256: tuple.manifestSha256,
+          deploymentId: tuple.deploymentId,
+          bootId: tuple.bootId,
+          observedAt: (
+            (await db.pool.query("SELECT clock_timestamp() t")).rows[0]
+              .t as Date
+          ).toISOString(),
+          liveObserved: true,
+          originalDisabledCommandObserved: true,
+          allFourFlagsFalseObserved: true,
+        });
+        accounting = new RequestAccounting(
+          ledger,
+          await ledger.activateControlled(tuple),
+          lowered.coarse,
+        );
+      }
       const replays = proofOptions.replay
         ? ledger.controlledCompletedUploadReplays(declarations, lowered)
         : undefined;
@@ -532,6 +661,10 @@ describe("native controlled source upload with exact planned ownership", () => {
       return {
         app,
         close,
+        payload,
+        proofCapabilities,
+        diagnosticAuthority: authority,
+        temporaryRoot,
         expiresAt: p.expiresAt,
         retry: () => service.retryControlledRetirements(),
         originalReleased: () =>
@@ -558,6 +691,192 @@ describe("native controlled source upload with exact planned ownership", () => {
       throw error;
     }
   }
+  it("tombstones a genuine diagnostic interrupted prefix with original native input closure", async () => {
+    const f = await fixture(false, { interrupted: true, diagnostic: true });
+    expect(f.proofCapabilities).toEqual({
+      enabled: false,
+      text: false,
+      image: false,
+      video: false,
+    });
+    expect(f.diagnosticAuthority).toBeDefined();
+    let req: ReturnType<typeof nativeRequest> | undefined;
+    let closed: Promise<void> | undefined;
+    try {
+      await f.app.listen(0, "127.0.0.1");
+      const address = f.app.getHttpServer().address();
+      if (!address || typeof address === "string")
+        throw Error("NATIVE_LISTEN_REQUIRED");
+      let requestClosed = false,
+        socketSeen = false,
+        socketClosed = false,
+        intentional = false,
+        earlyFailure: Error | undefined;
+      req = nativeRequest({
+        hostname: "127.0.0.1",
+        port: address.port,
+        path: f.url,
+        method: "PUT",
+        agent: false,
+        headers: {
+          Authorization: "Bearer " + f.credentials.accessToken,
+          "Content-Type": "text/plain",
+          "Content-Length": "65536",
+        },
+      });
+      closed = new Promise<void>((resolve) => {
+        const done = () => {
+          if (requestClosed && (!socketSeen || socketClosed)) resolve();
+        };
+        req!.on("close", () => {
+          requestClosed = true;
+          done();
+        });
+        req!.on("socket", (socket) => {
+          socketSeen = true;
+          socket.on("close", () => {
+            socketClosed = true;
+            done();
+          });
+        });
+      });
+      req.on("response", (res) => {
+        earlyFailure = Error("UNEXPECTED_RESPONSE_BEFORE_INTENTIONAL_ABORT");
+        res.resume();
+      });
+      req.on("error", (error) => {
+        if (!intentional) earlyFailure = error;
+      });
+      req.setTimeout(10000, () => req!.destroy(Error("NATIVE_INPUT_TIMEOUT")));
+      req.flushHeaders();
+      await new Promise<void>((resolve, reject) =>
+        req!.write(Buffer.from(f.payload.subarray(0, 32768)), (error) =>
+          error ? reject(error) : resolve(),
+        ),
+      );
+      const deadline = performance.now() + 10000;
+      let uploading = false;
+      while (performance.now() < deadline) {
+        const row = (
+          await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
+            f.attachmentId,
+          ])
+        ).rows[0];
+        if (row.state === "UPLOADING") {
+          uploading = true;
+          break;
+        }
+        if (earlyFailure) throw earlyFailure;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(uploading).toBe(true);
+      expect(earlyFailure).toBeUndefined();
+      intentional = true;
+      req.destroy();
+      await closed;
+      expect(requestClosed && socketClosed).toBe(true);
+      const until = performance.now() + 10000;
+      let row: any;
+      do {
+        row = (
+          await db.pool.query(
+            "SELECT state,source_object_id,upload_slot_held,pending_slot_held,lease_owner FROM attachments WHERE id=$1",
+            [f.attachmentId],
+          )
+        ).rows[0];
+        if (
+          row.state === "DELETED" &&
+          !row.upload_slot_held &&
+          row.lease_owner === null
+        )
+          break;
+        await new Promise((r) => setTimeout(r, 10));
+      } while (performance.now() < until);
+      expect(row).toEqual({
+        state: "DELETED",
+        source_object_id: null,
+        upload_slot_held: false,
+        pending_slot_held: false,
+        lease_owner: null,
+      });
+      expect(await drained(f)).toEqual({ remaining: 0 });
+      expect(f.originalBodies).toHaveLength(1);
+      expect(f.originalBodies[0].closed).toBe(true);
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();
+      expect(f.transport.supervisePut).not.toHaveBeenCalled();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT id FROM attachment_objects WHERE attachment_id=$1",
+            [f.attachmentId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 1,
+        ingressBytes: 65536,
+      });
+      expect(await readdir(f.temporaryRoot)).toEqual([]);
+    } finally {
+      req?.destroy();
+      if (closed) await closed;
+      await f.close();
+    }
+  }, 60000);
+  it("rejects a full body lying under INTERRUPTED before source claim or SDK PUT with original diagnostic authority", async () => {
+    const f = await fixture(false, { interrupted: true, diagnostic: true });
+    try {
+      expect(f.proofCapabilities).toEqual({
+        enabled: false,
+        text: false,
+        image: false,
+        video: false,
+      });
+      expect(f.diagnosticAuthority).toBeDefined();
+      const response = await request(f.app.getHttpServer())
+        .put(f.url)
+        .set("Authorization", "Bearer " + f.credentials.accessToken)
+        .set("Content-Type", "text/plain")
+        .send(f.payload);
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(response.body.data).toBeUndefined();
+      expect(f.helper).toHaveBeenCalledTimes(1);
+      expect(f.originalBodies).toHaveLength(1);
+      expect(f.originalBodies[0].closed).toBe(true);
+      expect(f.transport.supervisePut).not.toHaveBeenCalled();
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT id FROM attachment_objects WHERE attachment_id=$1",
+            [f.attachmentId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(
+        (
+          await db.pool.query(
+            "SELECT state,source_object_id,upload_slot_held,pending_slot_held,lease_owner FROM attachments WHERE id=$1",
+            [f.attachmentId],
+          )
+        ).rows[0],
+      ).toEqual({
+        state: "DELETED",
+        source_object_id: null,
+        upload_slot_held: false,
+        pending_slot_held: false,
+        lease_owner: null,
+      });
+      expect(await drained(f)).toEqual({ remaining: 0 });
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 1,
+        ingressBytes: 65536,
+      });
+      expect(await readdir(f.temporaryRoot)).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  }, 60000);
   it.each(["complete", "wrong-bytes"] as const)(
     "replays an acknowledged source through native auth and exact owner without another PUT: %s",
     async (mode) => {
