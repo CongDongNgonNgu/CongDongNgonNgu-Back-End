@@ -206,6 +206,10 @@ function buildOriginalApplication(
     require("../../common/http/diagnostic-http-hooks") as typeof import("../../common/http/diagnostic-http-hooks");
   const { createDiagnosticProcessorResources } =
     require("./diagnostic-processor-resources") as typeof import("./diagnostic-processor-resources");
+  const { createDiagnosticUploadObservation } =
+    require("./diagnostic-upload-observation") as typeof import("./diagnostic-upload-observation");
+  const inspectSourceContext = (require("./controlled-source-upload") as typeof import("./controlled-source-upload")).ControlledSourceUploads.prototype.inspectDiagnosticContext,
+    inspectReplayContext = (require("./controlled-completed-upload-replay") as typeof import("./controlled-completed-upload-replay")).ControlledCompletedUploadReplays.prototype.inspectDiagnosticContext;
   const { createDiagnosticR2AttachmentStorage } =
     require("../storage/diagnostic-r2-storage") as typeof import("../storage/diagnostic-r2-storage");
   const { AttachmentReadService } =
@@ -270,6 +274,7 @@ function buildOriginalApplication(
   let resourceOwner:
     ReturnType<typeof createDiagnosticProcessorResources> | undefined;
   let r2: ReturnType<typeof createDiagnosticR2AttachmentStorage> | undefined;
+  let uploadObservation: ReturnType<typeof createDiagnosticUploadObservation> | undefined;
   let parser: ReturnType<typeof createOwnedDiagnosticBodyParser> | undefined;
   let uploads:
     | import("../service/attachment-upload-service").AttachmentUploadService
@@ -476,6 +481,20 @@ function buildOriginalApplication(
         processors,
       ),
       managers = diagnosticServiceManagers(authority);
+    // Read-only diagnostics only for explicit replay families; never an execution grant.
+    if (d.operations.some(op => op.kind === "UPLOAD" && op.creatorAttemptKey !== undefined)) {
+      const originalProvider = r2.observation, originalActive = composition.active;
+      uploadObservation = createDiagnosticUploadObservation({
+        identity: { ...capsule.identity, deploymentId: d.deploymentId },
+        identify(context) {
+          try { return inspectReplayContext.call(managers.replays, context, originalActive); }
+          catch { return inspectSourceContext.call(managers.source, context, originalActive); }
+        },
+        snapshot: originalProvider.snapshot,
+        inspectClosure: receipt => originalProvider.inspectReceipt(receipt as import("../storage/diagnostic-r2-storage").DiagnosticR2Closure),
+        emit: frame => console.info(JSON.stringify(frame)),
+      });
+    }
     reads = ledger.controlledAttachmentReads(d, p);
     const readService = new AttachmentReadService(
       capsule.sql,
@@ -554,12 +573,16 @@ function buildOriginalApplication(
         ),
       read: (...args: any[]) =>
         readService.read(...(args as Parameters<typeof readService.read>)),
-      upload: (...args: any[]) =>
-        uploads!.upload(
+      upload: (...args: any[]) => {
+        const execute = () => uploads!.upload(
           ...(args as Parameters<
             import("../service/attachment-upload-service").AttachmentUploadService["upload"]
           >),
-        ),
+        );
+        return uploadObservation
+          ? uploadObservation.run(args[1], args[0].attachmentId, execute)
+          : execute();
+      },
       finalize: (...args: any[]) =>
         finalizer!.finalize(
           ...(args as Parameters<
@@ -694,6 +717,7 @@ function buildOriginalApplication(
           if (r2) {
             const r = await r2.observation.observeOriginalSettlement();
             r2.observation.inspectReceipt(r);
+            uploadObservation?.confirmClosure(r);
           }
           if (uploads || finalizer) {
             let remaining = 1;

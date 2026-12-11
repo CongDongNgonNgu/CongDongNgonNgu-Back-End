@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { createDiagnosticSdkCounter } from "./diagnostic-sdk-counter";
 import { S3Client } from "@aws-sdk/client-s3";
 import {
   R2AttachmentStorage,
@@ -74,7 +75,12 @@ export function createDiagnosticR2AttachmentStorage(
     },
     requestHandler: transport.handler,
   });
-  const send = originalSend.bind(client) as AttachmentStorageTransport["send"];
+  const original = originalSend.bind(client) as AttachmentStorageTransport["send"],
+    sdk = createDiagnosticSdkCounter();
+  const send: AttachmentStorageTransport["send"] = (command, options) => {
+    sdk.record(command);
+    return original(command, options);
+  };
   const storage = new ConstructStorage(
     {
       classification: "approved-test",
@@ -129,6 +135,7 @@ export function createDiagnosticR2AttachmentStorage(
             : sealed
               ? "SEALED"
               : "OPEN",
+        sdk: sdk.snapshot(),
         operations: operations.snapshot(),
         transport: transport.observation.snapshot(),
       }),
