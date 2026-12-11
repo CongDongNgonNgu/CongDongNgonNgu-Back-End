@@ -1,3 +1,4 @@
+import { createDiagnosticUploadObservation } from "./diagnostic-upload-observation";
 import { AttachmentLifecycleLedger } from "../lifecycle/attachment-lifecycle-ledger";
 beforeEach(() => {
   jest
@@ -854,5 +855,23 @@ it("diagnostic replay inspection retains ORIGINAL active identity independently 
   ).rejects.toThrow();
   expect(f.manager.owns(ctx)).toBe(true);
   expect(() => inspect(ctx, f.active)).toThrow();
+  expect(f.pool.connect).not.toHaveBeenCalled();
+});
+it("observes only the exact manager-issued replay context and strips private context metadata", async () => {
+  const f = fixture(), ctx = f.manager.issue(f.h as any, f.value, new AbortController().signal), frames: any[] = [];
+  const inspect = ControlledCompletedUploadReplays.prototype.inspectDiagnosticContext;
+  const observer = createDiagnosticUploadObservation({
+    identity: { runId: f.active.runId, sourceSha: f.d.sourceSha, manifestSha256: f.d.manifestSha256, deploymentId: f.d.deploymentId },
+    identify: context => inspect.call(f.manager, context, f.active as Parameters<typeof inspect>[1]),
+    snapshot: () => ({ state: "OPEN", sdk: { total: 0, put: 0, head: 0, get: 0, delete: 0, other: 0, overflow: false, unknown: false }, operations: { state: "OPEN", pendingTasks: 0, pendingBodies: 0 }, transport: { state: "OPEN", pendingOriginalTasks: 0, requestsCreated: 0, socketsCreated: 0, liveRequests: 0, liveSockets: 0 } }),
+    inspectClosure: () => { throw Error("UNSETTLED"); }, emit: frame => frames.push(frame),
+  });
+  const value = { state: "PENDING" };
+  expect(await observer.run(ctx, f.h.attachmentId, async () => value)).toBe(value);
+  expect(frames[0]).toMatchObject({ mode: "COMPLETED_REPLAY", policyKey: f.h.policyKey, policyAttemptKey: f.h.policyAttemptKey, candidateNoAdditionalProviderCalls: true });
+  expect(JSON.stringify(frames)).not.toContain(f.value.sessionId);
+  expect(JSON.stringify(frames)).not.toContain(f.value.actorId);
+  await observer.run({ ...ctx }, f.h.attachmentId, async () => value);
+  expect(frames[1]).toMatchObject({ mode: "UNRECOGNIZED", proof: "NOT_PROVEN" });
   expect(f.pool.connect).not.toHaveBeenCalled();
 });
