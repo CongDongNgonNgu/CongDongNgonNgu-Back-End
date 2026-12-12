@@ -73,7 +73,12 @@ static void reap(void) {
       struct rusage usage;
       memset(&usage, 0, sizeof usage);
       r = (int)syscall(SYS_waitid, PIDFD_KIND, (id_t)children[i].fd, &info, WEXITED | WNOHANG | __WALL, &usage);
-      if (r == 0 && info.si_pid && i == 0) root_peak_rss_bytes = resource_bytes(usage.ru_maxrss);
+      if (r == 0 && info.si_pid && i == 0) {
+        root_peak_rss_bytes = resource_bytes(usage.ru_maxrss);
+#ifdef PHASE30_ROOT_CPU_OBSERVATION
+        capture_root_cpu_usage(&usage);
+#endif
+      }
 #else
       r = waitid(PIDFD_KIND, (id_t)children[i].fd, &info, WEXITED | WNOHANG | __WALL);
 #endif

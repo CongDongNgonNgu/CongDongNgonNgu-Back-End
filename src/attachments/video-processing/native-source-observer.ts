@@ -1,6 +1,6 @@
 import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { verifyJobArchives } from "./job-archival-verification";
-import { strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
+import { strictNativeRootCpuObservation, type NativeRootCpuObservation, strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
@@ -135,6 +135,7 @@ interface Facts {
   nativeLimit?: number;
   terminal?: Terminal;
   resources?:Readonly<NativeResourceObservation>;
+  rootCpu?:Readonly<NativeRootCpuObservation>;
   scratch?:Readonly<NativeScratchObservation>;
   childClosed: boolean;
   inputClosed: boolean;
@@ -253,15 +254,18 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     }, () => { f.brokerClosing = false; uncertain(f); throw error(); });
     return f.brokerClose;
   }
-  function known(f: Facts, kind: NativeSourceClosureKind) {
+  function known(f: Facts, closureKind: NativeSourceClosureKind) {
     if (f.state === "CLOSED") return true;
     if (f.state === "UNKNOWN") return false;
     if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
     const receipt = Object.freeze({}) as NativeSourceClosure;
-    receipts.set(receipt, { facts: f, kind });
+    receipts.set(receipt, { facts: f, kind: closureKind });
     f.state = "CLOSED";
     clearTimeout(f.timer);
     f.signal.removeEventListener("abort", f.abort);
+    if (closureKind === "COMMAND_CLOSED" && f.rootCpu && process.env.NODE_ENV === "test" && process.env.RENDER_SERVICE_ID === "srv-dahnerh594qs73fp3420" && process.env.RENDER_GIT_BRANCH === "dev") {
+      try { console.info(JSON.stringify({ kind: "DIAGNOSTIC_NATIVE_ROOT_CPU", command: kind, ...f.rootCpu, scope: "DIRECT_WAITED_ROOT_INCLUDING_REAPED_DESCENDANTS_NOT_FFMPEG_EXCLUSIVE", originalClosureObserved: true })); } catch { /* Observation cannot alter original closure. */ }
+    }
     f.closure.resolve(receipt);
     return true;
   }
@@ -395,7 +399,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     if (!value || typeof value !== "object") return unavailable();
     const type = Object.getOwnPropertyDescriptor(value, "status")?.value;
     const keys = type === "CHALLENGE" ? ["clockUs", "guardUs", "uid", "gid", "parentPid"] :
-      type === "SCRATCH" ? ["nativeBytes","timeBytes","sourceBytes","outputCapBytes","metricCapBytes"] : type === "RESOURCES" ? ["selfPeakBytes","rootPeakBytes"] : type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
+      type === "SCRATCH" ? ["nativeBytes","timeBytes","sourceBytes","outputCapBytes","metricCapBytes"] : type === "RESOURCES" ? ["selfPeakBytes","rootPeakBytes","rootUserCpuMicros","rootSystemCpuMicros"] : type === "STARTED" ? [] : type === "NO_COMMAND_FORK" ? ["forked"] :
       type === "COMMAND_CLOSED" ? ["commandOk", "rootCode", "rootSignal", "rootResult", "stdoutEof", "stderrEof", "records"] :
       type === "UNKNOWN" ? ["reason", "forked"] : undefined;
     if (!keys) return unavailable();
@@ -428,7 +432,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (f.sealed) endControl(f);
       return;
     }
-    if(type==="RESOURCES"){if(!f.nativeStarted||f.resources)return unavailable();f.resources=strictNativeResourceObservation({selfPeakBytes:raw.selfPeakBytes,rootPeakBytes:raw.rootPeakBytes},true);return;}
+    if(type==="RESOURCES"){if(!f.nativeStarted||f.resources)return unavailable();f.rootCpu=strictNativeRootCpuObservation({rootUserCpuMicros:raw.rootUserCpuMicros,rootSystemCpuMicros:raw.rootSystemCpuMicros});f.resources=strictNativeResourceObservation({selfPeakBytes:raw.selfPeakBytes,rootPeakBytes:raw.rootPeakBytes},true);return;}
     if (type === "NO_COMMAND_FORK") {
       if (f.nativeStarted || raw.forked !== false) return unavailable();
       f.terminal = { kind: "NO_COMMAND_FORK", ok: false };

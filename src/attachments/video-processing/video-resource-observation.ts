@@ -161,3 +161,20 @@ export function createSerializedNativeScratchAccount() {
     },
   });
 }
+
+/** Original waited-root CPU, including its already-reaped descendants; not FFmpeg-exclusive. */
+export interface NativeRootCpuObservation {
+  readonly rootUserCpuMicros: number;
+  readonly rootSystemCpuMicros: number;
+}
+export function strictNativeRootCpuObservation(raw: unknown): Readonly<NativeRootCpuObservation> {
+  if (!raw || typeof raw !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(raw)) || Reflect.ownKeys(raw).length !== 2) return unavailable();
+  const out: Record<string, number> = {};
+  for (const key of ["rootUserCpuMicros", "rootSystemCpuMicros"]) {
+    const d = Object.getOwnPropertyDescriptor(raw, key);
+    if (!d?.enumerable || !("value" in d) || !Number.isSafeInteger(d.value) || d.value < 0) return unavailable();
+    out[key] = d.value;
+  }
+  if (!Number.isSafeInteger(out.rootUserCpuMicros + out.rootSystemCpuMicros)) return unavailable();
+  return Object.freeze(out) as unknown as Readonly<NativeRootCpuObservation>;
+}

@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #define PHASE30_RESOURCE_OBSERVATION 1
+#define PHASE30_ROOT_CPU_OBSERVATION 1
 #include "owned-child-core.h"
 #ifndef MFD_EXEC
 #define MFD_EXEC 0x0010U
@@ -558,9 +559,9 @@ int main(int argc, char **argv) {
 #ifdef NATIVE_RESOURCE_TEST_ZERO_ROOT
       root_peak_rss_bytes = 0;
 #endif
-      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 ",\"rootUserCpuMicros\":%" PRIu64 ",\"rootSystemCpuMicros\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes, root_user_cpu_micros, root_system_cpu_micros);
 #ifdef NATIVE_RESOURCE_TEST_DUPLICATE
-      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes);
+      printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"RESOURCES\",\"selfPeakBytes\":%" PRIu64 ",\"rootPeakBytes\":%" PRIu64 ",\"rootUserCpuMicros\":%" PRIu64 ",\"rootSystemCpuMicros\":%" PRIu64 "}\n", nonce, self_peak, root_peak_rss_bytes, root_user_cpu_micros, root_system_cpu_micros);
 #endif
       printf("{\"kind\":\"" BROKER_KIND "\",\"sequence\":0,\"nonce\":\"%s\",\"status\":\"COMMAND_CLOSED\",\"commandOk\":%s,\"rootCode\":%d,\"rootSignal\":%d,\"rootResult\":\"%s\",\"stdoutEof\":true,\"stderrEof\":true,\"records\":%zu}\n", nonce, ok ? "true" : "false", root_code, root_signal, root_class, count);
       fflush(stdout);

@@ -24,7 +24,12 @@ type Scenario =
   | "missing-resources"
   | "duplicate-resources"
   | "foreign-resources"
-  | "zero-resources";
+  | "zero-resources"
+  | "cpu-negative"
+  | "cpu-overflow"
+  | "cpu-missing"
+  | "cpu-logger-throws"
+  | "cpu-log-disabled";
 /** Mock callbacks exercise the REAL exported observer APIs; no kernel/OS proof. */
 async function fixture(sourceMode: boolean, scenario: Scenario) {
   jest.useFakeTimers();
@@ -51,11 +56,15 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
   broker.writeUInt16LE(3, 16);
   broker.writeUInt16LE(62, 18);
   const restores: (() => void)[] = [],
+    diagnostics: any[] = [],
     mock = (o: any, k: string, fn: any) => {
       const s = jest.spyOn(o, k).mockImplementation(fn);
       restores.push(() => s.mockRestore());
       return s;
     };
+  for(const key of ["NODE_ENV","RENDER_SERVICE_ID","RENDER_GIT_BRANCH"]){const prior=process.env[key];restores.push(()=>{if(prior===undefined)delete process.env[key];else process.env[key]=prior;});}
+  process.env.NODE_ENV="test";process.env.RENDER_SERVICE_ID=scenario==="cpu-log-disabled"?"other":"srv-dahnerh594qs73fp3420";process.env.RENDER_GIT_BRANCH="dev";
+  mock(console,"info",(line:string)=>{const value=JSON.parse(line);diagnostics.push(value);if(scenario==="cpu-logger-throws"&&value.kind==="DIAGNOSTIC_NATIVE_ROOT_CPU")throw Error("LOGGER_FAILURE");});
   const replace = (o: any, k: string, value: any) => {
     const d = Object.getOwnPropertyDescriptor(o, k)!;
     Object.defineProperty(o, k, { ...d, value });
@@ -157,7 +166,10 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       if (sourceMode) ports[12].end(started ? "PHASE30_RSS_KIB=2048\n" : "");
       errors.end();
       if(started && scenario!=="missing-resources"){
-        const resourceFrame={kind,sequence:0,nonce:scenario==="foreign-resources"?"b".repeat(64):"a".repeat(64),status:"RESOURCES",selfPeakBytes:scenario==="zero-resources"?0:1024,rootPeakBytes:2048};
+        const resourceFrame={kind,sequence:0,nonce:scenario==="foreign-resources"?"b".repeat(64):"a".repeat(64),status:"RESOURCES",selfPeakBytes:scenario==="zero-resources"?0:1024,rootPeakBytes:2048,rootUserCpuMicros:1200,rootSystemCpuMicros:300};
+        if(scenario==="cpu-negative")resourceFrame.rootUserCpuMicros=-1;
+        if(scenario==="cpu-overflow")resourceFrame.rootSystemCpuMicros=Number.MAX_SAFE_INTEGER;
+        if(scenario==="cpu-missing")delete (resourceFrame as any).rootUserCpuMicros;
         status.write(JSON.stringify(resourceFrame)+"\n");
         if(scenario==="duplicate-resources")status.write(JSON.stringify(resourceFrame)+"\n");
       }
@@ -320,7 +332,7 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       await flush();
     }
     await foreground;
-    if(scenario==="duplicate-resources"||scenario==="foreign-resources"||scenario==="bad-scratch"||scenario==="duplicate-scratch"||scenario==="bad-scratch-output"||scenario==="bad-scratch-metric"||scenario==="foreign-scratch"){expect(observer.hasUnsettled(h)).toBe(true);return {result,permits,commandCalls:command.mock.calls.length,closure:"UNKNOWN"};}
+    if(scenario.startsWith("cpu-")&&scenario!=="cpu-logger-throws"&&scenario!=="cpu-log-disabled"||scenario==="duplicate-resources"||scenario==="foreign-resources"||scenario==="bad-scratch"||scenario==="duplicate-scratch"||scenario==="bad-scratch-output"||scenario==="bad-scratch-metric"||scenario==="foreign-scratch"){expect(observer.hasUnsettled(h)).toBe(true);expect(diagnostics.filter(x=>x.kind==="DIAGNOSTIC_NATIVE_ROOT_CPU")).toEqual([]);return {result,permits,commandCalls:command.mock.calls.length,closure:"UNKNOWN",diagnostics};}
     const receipt = await observer.observeOriginal(h);
     expect(observer.hasUnsettled(h)).toBe(false);
     if(scenario!=="missing-resources"&&scenario!=="zero-resources"&&observer.inspectClosure(h,receipt)==="COMMAND_CLOSED"){expect(observer.scratchObservation(h,receipt).nativeBytes).toBe(image.length);expect(()=>observer.scratchObservation(h,{...receipt})).toThrow();expect(observer.resourceObservation(h,receipt)).toEqual({selfPeakBytes:1024,rootPeakBytes:2048});expect(()=>observer.resourceObservation(h,{...receipt})).toThrow();}
@@ -329,6 +341,7 @@ async function fixture(sourceMode: boolean, scenario: Scenario) {
       permits,
       commandCalls: command.mock.calls.length,
       closure: observer.inspectClosure(h, receipt),
+      diagnostics,
     };
   } finally {
     releaseGate?.(250);
@@ -393,3 +406,13 @@ for(const sourceMode of [false,true])for(const scenario of ["bad-scratch","dupli
 
 for(const sourceMode of [false,true])for(const scenario of ["bad-scratch-output","bad-scratch-metric","foreign-scratch"] as const)it(`scratch exact role capacities/provenance ${scenario} ${sourceMode}`,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.commandCalls).toBe(0);expect(r.permits).toBe(0);expect(r.closure).toBe("UNKNOWN");});
 for(const sourceMode of [false,true])it(`missing scratch frame cannot invoke command admission ${sourceMode}`,async()=>{const r=await fixture(sourceMode,"missing-scratch");expect(r.result.ok).toBe(false);expect(r.commandCalls).toBe(0);expect(r.permits).toBe(0);expect(r.closure).toBe("NO_COMMAND_FORK");});
+
+for (const sourceMode of [false,true]) {
+  it("logs original-root CPU only after genuine "+(sourceMode?"source":"version")+" closure",async()=>{
+    const r=await fixture(sourceMode,"positive");expect(r.result.ok).toBe(true);
+    expect(r.diagnostics.filter(x=>x.kind==="DIAGNOSTIC_NATIVE_ROOT_CPU")).toEqual([{kind:"DIAGNOSTIC_NATIVE_ROOT_CPU",command:sourceMode?"SOURCE_PROBE":"FFPROBE_VERSION",rootUserCpuMicros:1200,rootSystemCpuMicros:300,scope:"DIRECT_WAITED_ROOT_INCLUDING_REAPED_DESCENDANTS_NOT_FFMPEG_EXCLUSIVE",originalClosureObserved:true}]);
+  });
+  it("does not emit CPU diagnostics outside the exact TEST service "+sourceMode,async()=>{const r=await fixture(sourceMode,"cpu-log-disabled");expect(r.result.ok).toBe(true);expect(r.diagnostics).toEqual([]);});
+  it("retains original closure if the CPU diagnostic logger throws "+sourceMode,async()=>{const r=await fixture(sourceMode,"cpu-logger-throws");expect(r.result.ok).toBe(true);expect(r.closure).toBe("COMMAND_CLOSED");});
+  for(const scenario of ["cpu-negative","cpu-overflow","cpu-missing"] as const)it("fails closed on "+scenario+" "+sourceMode,async()=>{const r=await fixture(sourceMode,scenario);expect(r.result.ok).toBe(false);expect(r.closure).toBe("UNKNOWN");});
+}

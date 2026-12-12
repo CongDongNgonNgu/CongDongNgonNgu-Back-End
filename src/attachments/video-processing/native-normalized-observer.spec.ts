@@ -107,7 +107,7 @@ it.each(["videoOnly", "withAudio"] as const)("streams detached original %s bytes
   }) as any);
   control.on("data", () => {
     frame("STARTED"); child.stdio[5].end(); child.stdio[6].end(); child.stdio[12].end("PHASE30_RSS_KIB=1\n"); child.stdio[13].end(original);
-    frame("RESOURCES", { selfPeakBytes: 1024, rootPeakBytes: 2048 });
+    frame("RESOURCES", { selfPeakBytes: 1024, rootPeakBytes: 2048, rootUserCpuMicros:100, rootSystemCpuMicros:50 });
     frame("COMMAND_CLOSED", { commandOk: true, rootCode: 0, rootSignal: 0, rootResult: "EXITED", stdoutEof: true, stderrEof: true, records: 1 });
     child.stdio[1].end(); child.stdio[2].end(); control.end(); setImmediate(() => child.emit("close", 0, null));
   });
