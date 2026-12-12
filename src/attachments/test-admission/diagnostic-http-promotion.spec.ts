@@ -273,6 +273,8 @@ async function until(check: () => boolean) {
 }
 it.each([
   "active",
+  "routed-delete",
+  "routed-delete-unowned",
   "active-memory",
   "active-default",
   "authenticated-body-close",
@@ -290,7 +292,12 @@ it.each([
 ] as const)(
   "original private capsule lifecycle: %s",
   async (scenario) => {
-    const f = createPinnedPlanOptions(createControlledImagePlanRoot(true)),
+    const root=createControlledImagePlanRoot(true);
+    if(scenario.startsWith("routed-delete")){
+      (root.inventory.attachments[0] as any).parent=null;
+      root.operations.push({kind:"DELETE",key:"owner-delete",attachmentId:root.inventory.attachments[0].id,principal:{kind:"ACTOR",actorId:root.inventory.actors[0].id,sessionId:root.inventory.actors[0].sessionIds[0]},assertion:"NORMAL_AUTHORIZATION",attemptKeys:["owner-delete-attempt"],charges:{authenticatedRequests:1,anonymousRequests:0,ingressBytes:0,authenticatedEgressBytes:0,anonymousEgressBytes:0,processingAttempts:0},slotKeys:[]});
+    }
+    const f = createPinnedPlanOptions(root),
       saved = new Map(envKeys.map((k) => [k, process.env[k]])),
       descriptors = ["platform", "arch", "execArgv"].map(
         (k) => [k, Object.getOwnPropertyDescriptor(process, k)!] as const,
@@ -431,6 +438,8 @@ it.each([
           "active",
           "active-memory",
           "active-default",
+          "routed-delete",
+          "routed-delete-unowned",
           "authenticated-body-close",
           "authenticated-response-close",
           "cpu-inert",
@@ -495,6 +504,24 @@ it.each([
       expect(model.resourceLoads).toBe(1);
       expect(listen).toHaveBeenCalledTimes(1);
       expect((await get(port, "/api/v1/health")).status).toBe(200);
+      if(scenario.startsWith("routed-delete")){
+        // Fixed application composition is real; native identity/SQL/context are
+        // modeled here. Real PG/domain/race coverage lives in the SQL fixture.
+        const actor=root.inventory.actors[0],context=Object.freeze({});
+        const {SessionService}=require("../../auth/session/session.service"),{ReadPolicyBinding}=require("./read-policy-binding"),{ControlledAttachmentReads}=require("./controlled-attachment-reads"),{AttachmentReadService}=require("../service/attachment-read-service");
+        jest.spyOn(SessionService.prototype,"authenticate").mockResolvedValue({user:{id:actor.id},claims:{sid:actor.sessionIds[0]}} as any);
+        const binding=jest.spyOn(ReadPolicyBinding.prototype,"bind").mockResolvedValue({deleteContext:context} as any);
+        jest.spyOn(ControlledAttachmentReads.prototype,"ownsDelete").mockReturnValue(scenario==="routed-delete");
+        const remove=jest.spyOn(AttachmentReadService.prototype,"delete").mockImplementation(async(...args:any[])=>{expect(args[1]).toBe(root.inventory.attachments[0].id);expect(args[2]).toBe(context);return {state:"DELETED"};});
+        const outcome=await new Promise<{status:number;body:any}>((resolve,reject)=>{
+          const req=request({host:"127.0.0.1",port,path:"/api/v1/attachments/"+root.inventory.attachments[0].id,method:"DELETE",agent:false,headers:{Authorization:"Bearer model-only"}},res=>{const chunks:Buffer[]=[];res.on("data",chunk=>chunks.push(Buffer.from(chunk)));res.on("end",()=>resolve({status:res.statusCode!,body:JSON.parse(Buffer.concat(chunks).toString())}));});req.on("error",reject);req.end();
+        });
+        expect(outcome.status).toBe(scenario==="routed-delete"?200:503);
+        if(scenario==="routed-delete")expect(outcome.body.data).toEqual({state:"DELETED"});
+        expect(binding).toHaveBeenCalledWith(expect.anything(),{kind:"DELETE",attachmentId:root.inventory.attachments[0].id});expect(remove).toHaveBeenCalledTimes(scenario==="routed-delete"?1:0);
+        for(const key of ["ATTACHMENTS_ENABLED","ATTACHMENTS_IMAGE_ENABLED","ATTACHMENTS_VIDEO_ENABLED","ATTACHMENTS_TEXT_ENABLED"])expect(process.env[key]).toBe("false");
+        const receipt=await owner.stop();expect(owner.inspectClosure(receipt)).toBe("OWNED_DIAGNOSTIC_WAITING_CLOSED");return;
+      }
       if(scenario.startsWith('cpu-')){
         expect(model.cpuSessions).toBe(0);
         if(scenario.startsWith('cpu-inert')){

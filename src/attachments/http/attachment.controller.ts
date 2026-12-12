@@ -187,7 +187,7 @@ export class AttachmentController {
   async originalMetadataPatch(req:AuthenticatedRequest,id:string,input:unknown,query:Record<string,unknown>){try{this.query(query);this.sessions.assertCsrfForCookie(req);return success(await this.application.patchMetadata(this.identity(req),id,input));}catch(e){throw attachmentHttpError(e);}}
 
   /** Internal native body; the private diagnostic factory captures this delegate. */
-  async originalRemove(req:AuthenticatedRequest,id:string,query:Record<string,unknown>){try{this.query(query);this.sessions.assertCsrfForCookie(req);return success(await this.application.delete(this.identity(req),id));}catch(e){throw attachmentHttpError(e);}}
+  async originalRemove(req:AuthenticatedRequest,id:string,query:Record<string,unknown>){try{this.query(query);this.sessions.assertCsrfForCookie(req);if(this.requestPolicy){const bound=await this.requestPolicy.bind(req,{kind:"DELETE",attachmentId:id});if(!bound.deleteContext)throw new AttachmentInitiationUnavailable();return success(await this.application.delete(this.identity(req),id,bound.deleteContext));}return success(await this.application.delete(this.identity(req),id));}catch(e){throw attachmentHttpError(e);}}
 
   /** Internal native body; the private diagnostic factory captures this delegate. */
   async originalUpload(req:AuthenticatedRequest,response:Response,id:string,query:Record<string,unknown>){

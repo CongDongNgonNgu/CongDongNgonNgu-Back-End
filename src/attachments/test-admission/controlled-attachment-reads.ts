@@ -30,19 +30,23 @@ declare const brand: unique symbol;
 export type ControlledReadContext = Readonly<{ [brand]: true }>;
 declare const metadataBrand: unique symbol;
 export type ControlledMetadataContext = Readonly<{ [metadataBrand]: true }>;
-type AnyReadContext = ControlledReadContext | ControlledMetadataContext;
+declare const deleteBrand: unique symbol;
+export type ControlledDeleteContext = Readonly<{ [deleteBrand]: true }>;
+export interface ControlledDeleteSource { readonly sourceObjectId: string; readonly uploadOwnerId?: string; }
+type AnyReadContext = ControlledReadContext | ControlledMetadataContext | ControlledDeleteContext;
 type Selection = {
   format: "TEXT" | "IMAGE" | "VIDEO";
   object: AttachmentStoredObject;
 };
 interface Entry {
-  kind: "READ" | "METADATA";
+  deleteSource?: ControlledDeleteSource;
+  kind: "READ" | "METADATA" | "DELETE";
   schemaOutputLimit?: number;
   operationKey: string;
   policyKey: string;
   policyAttemptKey: string;
   attachmentId: string;
-  method: "GET" | "HEAD";
+  method: "GET" | "HEAD" | "DELETE";
   variant: "normalized" | "thumbnail" | undefined;
   range: string | null;
   format: Selection["format"];
@@ -194,7 +198,7 @@ export class ControlledAttachmentReads {
       expiresAt: d.envelope.expiresAt,
     });
     for (const operation of d.operations) {
-      if (operation.kind === "METADATA") {
+      if (operation.kind === "METADATA" || operation.kind === "DELETE") {
         const fixture = d.inventory.attachments.find(
             (a) => a.id === operation.attachmentId,
           ),
@@ -205,12 +209,16 @@ export class ControlledAttachmentReads {
           (format !== "TEXT" && format !== "IMAGE" && format !== "VIDEO")
         )
           return fail();
+        const deleteSources = operation.kind === "DELETE" ? d.objectIdentities.filter(o=>o.attachmentId===operation.attachmentId && o.variant==="source") : [];
+        const deleteOwners = operation.kind === "DELETE" ? d.allocations.slots.filter(o=>o.attachmentId===operation.attachmentId && o.role==="UPLOAD_OWNER") : [];
+        if(operation.kind === "DELETE" && (deleteSources.length!==1 || deleteOwners.length!==1 || deleteOwners[0].operationKey!==deleteSources[0].operationKey || !d.operations.some(o=>o.kind==="UPLOAD" && o.key===deleteSources[0].operationKey && o.slotKeys.includes(deleteOwners[0].key))))return fail();
+        if (operation.kind === "DELETE" && (fixture!.parent !== null || fixture!.ownerId !== (operation.principal.kind === "ACTOR" ? operation.principal.actorId : null) || operation.assertion !== "NORMAL_AUTHORIZATION")) return fail();
         const candidate = p.prepared.requests!.candidates.find(
           (c) => c.key === policy.candidateKey,
         );
         if (
           !candidate ||
-          candidate.method !== "GET" ||
+          candidate.method !== (operation.kind === "DELETE" ? "DELETE" : "GET") ||
           candidate.path !== "/api/v1/attachments/" + operation.attachmentId ||
           candidate.authClass !== "AUTH" ||
           candidate.ingressBytes !== 0 ||
@@ -232,13 +240,14 @@ export class ControlledAttachmentReads {
           this.entries.set(
             op.key,
             Object.freeze({
-              kind: "METADATA",
+              kind: operation.kind,
+              ...(operation.kind === "DELETE" ? {deleteSource: Object.freeze({sourceObjectId: deleteSources[0].objectId,uploadOwnerId: deleteOwners[0].id})} : {}),
               schemaOutputLimit: METADATA_PROJECTION_BYTES,
               operationKey: op.key,
               policyKey: operation.key,
               policyAttemptKey: instance.policyAttemptKey,
               attachmentId: operation.attachmentId,
-              method: "GET",
+              method: operation.kind === "DELETE" ? "DELETE" : "GET",
               variant: undefined,
               range: null,
               format,
@@ -339,12 +348,28 @@ export class ControlledAttachmentReads {
       signal,
     ) as ControlledMetadataContext;
   }
+  issueDelete(input: BoundOperation, principal: {actorId: string | null; sessionId?: string}, signal: AbortSignal): ControlledDeleteContext {
+    return this.issueOriginal(input, principal, {kind:"DELETE",method:"DELETE",variant:undefined,range:undefined}, signal) as ControlledDeleteContext;
+  }
+  ownsDelete(context: unknown): context is ControlledDeleteContext {
+    return !!context && typeof context === "object" && this.contexts.get(context)?.entry.kind === "DELETE";
+  }
+  runDelete(context: ControlledDeleteContext, attachmentId: string, domain: {refresh:()=>Promise<string|null>; remove:(c:SqlClient,actor:string,source:ControlledDeleteSource)=>Promise<{state:"DELETED"}>}): Promise<{state:"DELETED"}> {
+    const f=this.contexts.get(context);
+    if(!f || f.entry.kind!=="DELETE" || !f.entry.deleteSource || f.entry.attachmentId!==attachmentId || f.actor===null || f.used || this.live.size>=this.entries.size) return Promise.reject(new AttachmentInitiationUnavailable());
+    f.used=true; f.handoffSettled=true; this.live.add(f);
+    f.signal.addEventListener("abort",()=>this.stop(f),{once:true});
+    const actual=this.stage(f,domain,c=>domain.remove(c,f.actor!,f.entry.deleteSource!));
+    const result=foreground(f,actual);
+    void actual.then(()=>{f.workSettled=true;this.stop(f);},()=>{f.workSettled=true;this.stop(f);});
+    return result;
+  }
   private issueOriginal(
     input: BoundOperation,
     principal: { actorId: string | null; sessionId?: string },
     action: {
-      kind: "READ" | "METADATA";
-      method: "GET" | "HEAD";
+      kind: "READ" | "METADATA" | "DELETE";
+      method: "GET" | "HEAD" | "DELETE";
       variant: "normalized" | "thumbnail" | undefined;
       range: string | undefined;
     },
@@ -537,6 +562,11 @@ export class ControlledAttachmentReads {
       await fresh();
       const result = await work(c);
       await fresh();
+      // DELETE mutates under awaited domain locks; reject revoked identity before commit.
+      if (f.entry.kind === "DELETE") {
+        if ((await domain.refresh()) !== f.actor) return fail();
+        this.check(f);
+      }
       await c.query("COMMIT");
       if ((await domain.refresh()) !== f.actor) return fail();
       this.check(f);

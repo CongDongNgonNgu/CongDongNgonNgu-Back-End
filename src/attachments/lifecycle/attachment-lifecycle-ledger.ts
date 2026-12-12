@@ -8,7 +8,7 @@ import {draftIntent,type DraftRow} from '../initiation/attachment-draft-reposito
 import {AttachmentQuotaLedger} from '../attachment-quota-ledger';
 import {lockExchangeUsers} from '../../exchange/exchange-pair-authorization';
 import {lockExchangePair} from '../../exchange/exchange-safety.repository';
-interface Row extends DraftRow {source_object_id:string|null;version:string;reserved_bytes:string;lease_owner:string|null;upload_slot_held:boolean;pending_slot_held:boolean;physical_cleanup_at:Date|null;expired:boolean;}
+interface Row extends DraftRow {source_object_id:string|null;normalized_object_id:string|null;thumbnail_object_id:string|null;version:string;reserved_bytes:string;lease_owner:string|null;upload_slot_held:boolean;pending_slot_held:boolean;physical_cleanup_at:Date|null;expired:boolean;}
 interface Binding {attachment_id:string;scope:DraftRow['scope'];scope_id:string;community_post_id:string|null;group_text_id:string|null;direct_message_id:string|null;removed_at:Date|null;}
 export class AttachmentLifecycleError extends Error {constructor(){super('ATTACHMENT_LIFECYCLE_CONFLICT');this.name='AttachmentLifecycleError';}}
 const conflict=():never=>{throw new AttachmentLifecycleError();};
@@ -94,6 +94,17 @@ export class AttachmentLifecycleLedger {
  async deleteOwned(client:SqlClient,actor:string,id:string):Promise<{state:'DELETED'}>{
   try{const {row,binding}=await this.locked(client,id,actor);return await this.tombstone(client,row,binding,'REMOVED');}
   catch(error){if(error instanceof AttachmentLifecycleError)throw opaqueAttachmentAuthorizationError();throw error;}
+ }
+ /** Diagnostic unbound draft cancellation only. No provider/cleanup allocation;
+  * original intake retains its lease and exact source cleanup after settlement. */
+ async deleteOwnedUnbound(client:SqlClient,actor:string,id:string,source:{sourceObjectId:string;uploadOwnerId?:string}):Promise<{state:'DELETED'}>{
+  try{uuid(source.sourceObjectId);if(source.uploadOwnerId!==undefined)uuid(source.uploadOwnerId);
+  const {row,binding}=await this.locked(client,id,actor);
+  if(binding||row.first_bound_at||row.pending_slot_held||row.normalized_object_id!==null||row.thumbnail_object_id!==null||!['TEMPORARY','UPLOADING'].includes(row.state))throw opaqueAttachmentAuthorizationError();
+  const objects=(await client.query<{id:string}>("SELECT id FROM attachment_objects WHERE attachment_id=$1 ORDER BY id FOR UPDATE",[id])).rows;
+  if(row.state==='TEMPORARY'?(row.source_object_id!==null||row.upload_slot_held||row.lease_owner!==null||objects.length!==0):(!row.upload_slot_held||!source.uploadOwnerId||row.lease_owner!==source.uploadOwnerId||row.source_object_id!==null&&row.source_object_id!==source.sourceObjectId||row.source_object_id!==null&&!objects.some(o=>o.id===row.source_object_id)||objects.length>1||objects.some(o=>o.id!==source.sourceObjectId)))throw opaqueAttachmentAuthorizationError();
+  return await this.tombstone(client,row,undefined,'REMOVED',source.sourceObjectId);
+  }catch(error){if(error instanceof AttachmentLifecycleError)throw opaqueAttachmentAuthorizationError();throw error;}
  }
  async expireDraft(client:SqlClient,id:string):Promise<{state:'DELETED'}>{const {row,binding}=await this.locked(client,id);if(binding||row.first_bound_at||!row.expired)return conflict();return this.tombstone(client,row,binding,'EXPIRED');}
  async interruptUpload(client:SqlClient,id:string,leaseOwner:string,deferSourceObject?:string):Promise<{state:'DELETED'}>{uuid(leaseOwner);const {row,binding}=await this.locked(client,id);if(row.state!=='UPLOADING'||row.lease_owner!==leaseOwner||!row.upload_slot_held)return conflict();return this.tombstone(client,row,binding,'INTERRUPTED',deferSourceObject);}

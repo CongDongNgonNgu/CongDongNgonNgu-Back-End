@@ -1,3 +1,6 @@
+import {AttachmentReadService} from "../../src/attachments/service/attachment-read-service";
+import {ReadPolicyBinding} from "../../src/attachments/test-admission/read-policy-binding";
+import {ATTACHMENT_REQUEST_POLICY} from "../../src/attachments/http/attachment-request-policy.port";
 import { request as nativeRequest } from "node:http";
 import {
   DiagnosticProcessBoot,
@@ -56,6 +59,7 @@ import { AccessTokenService } from "../../src/auth/crypto/access-token";
 import { OptionalAccessTokenGuard } from "../../src/community/optional-access-token.guard";
 import { IDENTITY_REPOSITORY } from "../../src/identity/identity.module";
 import { InMemoryIdentityRepository } from "../../src/identity/identity.repository";
+import { PostgresIdentityRepository } from "../../src/identity/postgres-identity.repository";
 import { configureApp } from "../../src/app.setup";
 
 /** Real native HTTP/auth/parser and owned PostgreSQL, with a supervised fake
@@ -132,12 +136,17 @@ describe("native controlled source upload with exact planned ownership", () => {
       replay?: boolean;
       interrupted?: boolean;
       diagnostic?: boolean;
+      controlledDelete?: boolean;
+      missingDraft?: boolean;
+      beforeProviderReceipt?: () => Promise<void>;
     } = {},
   ) {
     const temporaryRoot = await mkdtemp(
       path.join(tmpdir(), "phase30-source-http-"),
     );
-    const identity = new InMemoryIdentityRepository();
+    const identity = proofOptions.controlledDelete
+      ? new PostgresIdentityRepository(db.pool)
+      : new InMemoryIdentityRepository();
     const pool = {
       connect: async () => {
         const c = await db.pool.connect();
@@ -229,6 +238,7 @@ describe("native controlled source upload with exact planned ownership", () => {
               sizeBytes: input.sizeBytes,
               version: '"synthetic-source-http"',
             };
+            await proofOptions.beforeProviderReceipt?.();
             authority.recordReceipt(observed);
             return observed;
           } finally {
@@ -246,7 +256,9 @@ describe("native controlled source upload with exact planned ownership", () => {
     let accounting: RequestAccounting | undefined,
       binder: SourceUploadPolicyBinding | undefined;
     const originalBodies: Readable[] = [];
+    let deleteService: AttachmentReadService | undefined, deletePolicy: ReadPolicyBinding | undefined;
     const adapter = {
+      delete: (refresh:Parameters<AttachmentReadService["delete"]>[0],id:string,context:Parameters<AttachmentReadService["delete"]>[2])=>{if(!deleteService)throw Error("DELETE_PROOF_NOT_READY");return deleteService.delete(refresh,id,context);},
       upload: (
         input: Parameters<AttachmentUploadService["upload"]>[0],
         context: ControlledSourceUploadContext,
@@ -266,6 +278,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         AccessTokenService,
         OptionalAccessTokenGuard,
         { provide: ATTACHMENT_HTTP_APPLICATION, useValue: adapter },
+        ...(proofOptions.controlledDelete ? [{provide:ATTACHMENT_REQUEST_POLICY,useValue:{bind:(req:any,action:any)=>{if(!deletePolicy)throw Error("DELETE_PROOF_NOT_READY");return deletePolicy.bind(req,action);}}}] : []),
         {
           provide: ATTACHMENT_UPLOAD_POLICY,
           useValue: {
@@ -323,7 +336,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         status: "ACTIVE",
         emailVerifiedAt: new Date(),
       });
-      await db.pool.query(
+      if (!proofOptions.controlledDelete) await db.pool.query(
         "INSERT INTO users(id,email,normalized_email,display_name,status,email_verified_at) VALUES($1,$2,$2,'Synthetic native source','ACTIVE',clock_timestamp())",
         [user.id, user.email],
       );
@@ -352,7 +365,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         mime: "text/plain",
         bytes: payload.length,
       };
-      const draft = await new AttachmentInitiationRepository(
+      const draft = proofOptions.missingDraft ? {id:randomUUID()} : await new AttachmentInitiationRepository(
         pool,
         capabilities,
       ).initiate(user.id, body);
@@ -362,6 +375,7 @@ describe("native controlled source upload with exact planned ownership", () => {
       const sha256 = createHash("sha256").update(payload).digest("hex");
       Object.assign(root.inventory.attachments[0].initiation, body);
       root.inventory.attachments[0].ownerId = user.id;
+      if(proofOptions.controlledDelete)Object.assign(root.inventory.attachments[0],{parent:null,generation:null});
       root.inventory.attachments[0].sourceSha256 = sha256;
       root.inventory.actors[0] = {
         id: user.id,
@@ -460,6 +474,7 @@ describe("native controlled source upload with exact planned ownership", () => {
       root.envelope.expiresAt = new Date(
         now + (proofOptions.expiresInMs ?? 60000),
       ).toISOString();
+      if(proofOptions.controlledDelete)root.operations.push({kind:"DELETE",key:"owner-delete",attachmentId:draft.id,principal:{kind:"ACTOR",actorId:user.id,sessionId:credentials.sessionId},assertion:"NORMAL_AUTHORIZATION",attemptKeys:["owner-delete-attempt"],charges:{authenticatedRequests:1,anonymousRequests:0,ingressBytes:0,authenticatedEgressBytes:0,anonymousEgressBytes:0,processingAttempts:0},slotKeys:[]});
       const literal = {
           ...root,
           internalCleanup: [
@@ -622,6 +637,7 @@ describe("native controlled source upload with exact planned ownership", () => {
         executor,
         replays,
       );
+      if(proofOptions.controlledDelete){const reads=ledger.controlledAttachmentReads(declarations,lowered);deleteService=new AttachmentReadService(pool,transport as unknown as AttachmentStorage,undefined,undefined,reads);deletePolicy=new ReadPolicyBinding(declarations,lowered,accounting,ledger,reads);}
       const issue = jest.spyOn(executor, "issue"),
         authenticate = jest.spyOn(sessions, "authenticate");
       const state = async () => ({
@@ -691,6 +707,213 @@ describe("native controlled source upload with exact planned ownership", () => {
       throw error;
     }
   }
+  it("owner DELETE tombstones declared unbound raced intake while preserving lease until actual native closure", async () => {
+    const f = await fixture(false, { interrupted: true, diagnostic: true, controlledDelete: true });
+    expect(f.proofCapabilities).toEqual({
+      enabled: false,
+      text: false,
+      image: false,
+      video: false,
+    });
+    expect(f.diagnosticAuthority).toBeDefined();
+    let req: ReturnType<typeof nativeRequest> | undefined;
+    let closed: Promise<void> | undefined;
+    try {
+      await f.app.listen(0, "127.0.0.1");
+      const address = f.app.getHttpServer().address();
+      if (!address || typeof address === "string")
+        throw Error("NATIVE_LISTEN_REQUIRED");
+      let requestClosed = false,
+        socketSeen = false,
+        socketClosed = false,
+        intentional = false,
+        earlyFailure: Error | undefined;
+      req = nativeRequest({
+        hostname: "127.0.0.1",
+        port: address.port,
+        path: f.url,
+        method: "PUT",
+        agent: false,
+        headers: {
+          Authorization: "Bearer " + f.credentials.accessToken,
+          "Content-Type": "text/plain",
+          "Content-Length": "65536",
+        },
+      });
+      closed = new Promise<void>((resolve) => {
+        const done = () => {
+          if (requestClosed && (!socketSeen || socketClosed)) resolve();
+        };
+        req!.on("close", () => {
+          requestClosed = true;
+          done();
+        });
+        req!.on("socket", (socket) => {
+          socketSeen = true;
+          socket.on("close", () => {
+            socketClosed = true;
+            done();
+          });
+        });
+      });
+      req.on("response", (res) => {
+        earlyFailure = Error("UNEXPECTED_RESPONSE_BEFORE_INTENTIONAL_ABORT");
+        res.resume();
+      });
+      req.on("error", (error) => {
+        if (!intentional) earlyFailure = error;
+      });
+      req.setTimeout(10000, () => req!.destroy(Error("NATIVE_INPUT_TIMEOUT")));
+      req.flushHeaders();
+      await new Promise<void>((resolve, reject) =>
+        req!.write(Buffer.from(f.payload.subarray(0, 32768)), (error) =>
+          error ? reject(error) : resolve(),
+        ),
+      );
+      const deadline = performance.now() + 10000;
+      let uploading = false;
+      while (performance.now() < deadline) {
+        const row = (
+          await db.pool.query("SELECT state FROM attachments WHERE id=$1", [
+            f.attachmentId,
+          ])
+        ).rows[0];
+        if (row.state === "UPLOADING") {
+          uploading = true;
+          break;
+        }
+        if (earlyFailure) throw earlyFailure;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(uploading).toBe(true);
+      expect(earlyFailure).toBeUndefined();
+      const removed=await request(f.app.getHttpServer()).delete("/api/v1/attachments/"+f.attachmentId).set("Authorization","Bearer "+f.credentials.accessToken).expect(200);
+      expect(removed.body.data).toEqual({state:"DELETED"});
+      expect((await db.pool.query("SELECT state,upload_slot_held,lease_owner FROM attachments WHERE id=$1",[f.attachmentId])).rows[0]).toEqual({state:"DELETED",upload_slot_held:true,lease_owner:f.owner});
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();
+      intentional = true;
+      req.destroy();
+      await closed;
+      expect(requestClosed && socketClosed).toBe(true);
+      const until = performance.now() + 10000;
+      let row: any;
+      do {
+        row = (
+          await db.pool.query(
+            "SELECT state,source_object_id,upload_slot_held,pending_slot_held,lease_owner FROM attachments WHERE id=$1",
+            [f.attachmentId],
+          )
+        ).rows[0];
+        if (
+          row.state === "DELETED" &&
+          !row.upload_slot_held &&
+          row.lease_owner === null
+        )
+          break;
+        await new Promise((r) => setTimeout(r, 10));
+      } while (performance.now() < until);
+      expect(row).toEqual({
+        state: "DELETED",
+        source_object_id: null,
+        upload_slot_held: false,
+        pending_slot_held: false,
+        lease_owner: null,
+      });
+      expect(await drained(f)).toEqual({ remaining: 0 });
+      expect(f.originalBodies).toHaveLength(1);
+      expect(f.originalBodies[0].closed).toBe(true);
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();
+      expect(f.transport.supervisePut).not.toHaveBeenCalled();
+      expect(
+        (
+          await db.pool.query(
+            "SELECT id FROM attachment_objects WHERE attachment_id=$1",
+            [f.attachmentId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect((await f.state()).counters).toMatchObject({
+        authenticatedRequests: 2,
+        ingressBytes: 65536,
+      });
+      expect(await readdir(f.temporaryRoot)).toEqual([]);
+    } finally {
+      req?.destroy();
+      if (closed) await closed;
+      await f.close();
+    }
+  }, 60000);
+  it("rolls back owner DELETE when the canonical session is revoked while waiting on the attachment lock",async()=>{
+    let watching=false,entered!:()=>void;
+    const waiting=new Promise<void>(resolve=>{entered=resolve;});
+    const f=await fixture(false,{interrupted:true,diagnostic:true,controlledDelete:true,send:async(client,sql,values)=>{
+      if(watching && sql.includes("FROM attachments WHERE id=$1 FOR UPDATE"))entered();
+      return client.query(sql,values);
+    }});
+    const blocker=await db.pool.connect();let held=false,pending:Promise<any>|undefined;
+    const snapshot=async()=>({
+      attachment:(await db.pool.query("SELECT row_to_json(a) AS value FROM attachments a WHERE id=$1",[f.attachmentId])).rows,
+      objects:(await db.pool.query("SELECT row_to_json(o) AS value FROM attachment_objects o WHERE attachment_id=$1 ORDER BY id",[f.attachmentId])).rows,
+      jobs:(await db.pool.query("SELECT row_to_json(j) AS value FROM attachment_cleanup_jobs j WHERE attachment_id=$1 ORDER BY id",[f.attachmentId])).rows,
+      quota:(await db.pool.query("SELECT row_to_json(q) AS value FROM attachment_quota_counters q ORDER BY row_to_json(q)::text")).rows,
+    });
+    try{
+      const before=await snapshot();await blocker.query("BEGIN");held=true;
+      await blocker.query("SELECT id FROM attachments WHERE id=$1 FOR UPDATE",[f.attachmentId]);watching=true;
+      pending=request(f.app.getHttpServer()).delete("/api/v1/attachments/"+f.attachmentId).set("Authorization","Bearer "+f.credentials.accessToken).then(r=>r);
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{await Promise.race([waiting,pending.then(()=>{throw Error("DELETE_RETURNED_BEFORE_LOCK");}),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error("DELETE_LOCK_NOT_OBSERVED")),10000);})]);}finally{if(timer)clearTimeout(timer);}
+      expect(f.authenticate).toHaveBeenCalled();
+      await f.identity.revokeSession(f.credentials.sessionId,new Date());
+      expect((await db.pool.query("SELECT revoked_at IS NOT NULL AS revoked FROM auth_sessions WHERE id=$1",[f.credentials.sessionId])).rows).toEqual([{revoked:true}]);
+      await blocker.query("COMMIT");held=false;
+      const response=await pending;expect(response.status).toBe(401);
+      expect(await snapshot()).toEqual(before);
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();expect(f.transport.supervisePut).not.toHaveBeenCalled();
+    }finally{if(held)await blocker.query("ROLLBACK");blocker.release();if(pending)await pending.catch(()=>{});await f.close();}
+  },60000);
+  it("owner DELETE defers source cleanup until the original in-flight PUT actually settles",async()=>{
+    let entered!:()=>void,release!:()=>void;
+    const started=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
+    const f=await fixture(false,{diagnostic:true,controlledDelete:true,beforeProviderReceipt:async()=>{entered();await gate;}});
+    let pending:Promise<any>|undefined;
+    try{
+      pending=request(f.app.getHttpServer()).put(f.url).set("Authorization","Bearer "+f.credentials.accessToken).set("Content-Type","text/plain").send("abc").then(r=>r);
+      let timer:ReturnType<typeof setTimeout>|undefined;try{await Promise.race([started,pending.then(()=>{throw Error("PUT_COMPLETED_BEFORE_GATE");}),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error("PUT_NOT_STARTED")),15000);})]);}finally{if(timer)clearTimeout(timer);}
+      const deleted=await request(f.app.getHttpServer()).delete("/api/v1/attachments/"+f.attachmentId).set("Authorization","Bearer "+f.credentials.accessToken);
+      expect(deleted.status).toBe(200);expect(deleted.body.data).toEqual({state:"DELETED"});
+      expect((await db.pool.query("SELECT state,upload_slot_held,lease_owner,pending_slot_held FROM attachments WHERE id=$1",[f.attachmentId])).rows).toEqual([{state:"DELETED",upload_slot_held:true,lease_owner:f.owner,pending_slot_held:false}]);
+      expect((await f.state()).jobs).toEqual([]);expect(f.originalReleased()).toBe(false);
+      expect((await db.pool.query("SELECT id,status FROM attachment_objects WHERE attachment_id=$1",[f.attachmentId])).rows).toEqual([{id:f.source.objectId,status:"DELETE_PENDING"}]);
+      release();const response=await pending;expect({status:response.status,code:response.body.error?.code}).toEqual({status:400,code:"ATTACHMENT_UPLOAD_CANCELLED"});expect(response.body.data).toBeUndefined();expect(await drained(f)).toEqual({remaining:0});
+      expect(f.originalReleased()).toBe(true);expect(f.transport.putSupervised).toHaveBeenCalledTimes(1);
+      expect((await f.state()).jobs).toEqual([{id:f.job}]);
+      expect((await db.pool.query("SELECT state,upload_slot_held,lease_owner,pending_slot_held FROM attachments WHERE id=$1",[f.attachmentId])).rows).toEqual([{state:"DELETED",upload_slot_held:false,lease_owner:null,pending_slot_held:false}]);
+    }finally{release();if(pending)await pending.catch(()=>{});await f.close();}
+  },60000);
+  it("owner DELETE cancels exact TEMPORARY draft without admitting an upload or provider operation",async()=>{
+    const f=await fixture(false,{interrupted:true,diagnostic:true,controlledDelete:true});
+    try{
+      expect(f.proofCapabilities).toEqual({enabled:false,text:false,image:false,video:false});
+      const response=await request(f.app.getHttpServer()).delete("/api/v1/attachments/"+f.attachmentId).set("Authorization","Bearer "+f.credentials.accessToken).expect(200);
+      expect(response.body.data).toEqual({state:"DELETED"});
+      expect((await db.pool.query("SELECT state,lease_owner,upload_slot_held,pending_slot_held FROM attachments WHERE id=$1",[f.attachmentId])).rows[0]).toEqual({state:"DELETED",lease_owner:null,upload_slot_held:false,pending_slot_held:false});
+      expect((await f.state()).operation).toEqual([{state:"AVAILABLE"}]);
+      expect((await f.state()).jobs).toEqual([]);expect(f.transport.putSupervised).not.toHaveBeenCalled();expect(f.transport.supervisePut).not.toHaveBeenCalled();
+      await request(f.app.getHttpServer()).delete("/api/v1/attachments/"+f.attachmentId).set("Authorization","Bearer "+f.credentials.accessToken).expect(503);
+    }finally{await f.close();}
+  },60000);
+  it.each(["undeclared","session-revoked","run-closed","missing-draft"] as const)("owner DELETE denies %s without provider dispatch",async mode=>{
+    const f=await fixture(false,{interrupted:true,diagnostic:true,controlledDelete:true,missingDraft:mode==="missing-draft"});
+    try{
+      if(mode==="session-revoked")await f.identity.revokeAllSessions(f.userId,new Date());
+      if(mode==="run-closed")await db.pool.query("UPDATE "+table("runs")+" SET state='CLOSED' WHERE run_id=$1",[f.runId]);
+      const id=mode==="undeclared"?randomUUID():f.attachmentId;
+      const response=await request(f.app.getHttpServer()).delete("/api/v1/attachments/"+id).set("Authorization","Bearer "+f.credentials.accessToken);
+      expect(response.status).toBe(mode==="session-revoked"?401:mode==="missing-draft"?404:503);expect(response.body.success).toBe(false);
+      expect(f.transport.putSupervised).not.toHaveBeenCalled();expect(f.transport.supervisePut).not.toHaveBeenCalled();
+    }finally{await f.close();}
+  },60000);
   it("tombstones a genuine diagnostic interrupted prefix with original native input closure", async () => {
     const f = await fixture(false, { interrupted: true, diagnostic: true });
     expect(f.proofCapabilities).toEqual({
