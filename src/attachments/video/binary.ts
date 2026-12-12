@@ -49,9 +49,11 @@ export class Bits {
   trailing(): void { content(this.read(1) === 1); while (this.offset % 8) content(this.read(1) === 0); content(this.remaining === 0); }
   padding(): void { while (this.remaining) content(this.read(1) === 0); }
 }
-export function rbsp(nal: Buffer): Buffer {
+// A retained prefix bounds copying only; the complete NAL escape grammar is always checked.
+export function rbsp(nal: Buffer, maximumOutputBytes = nal.length - 1): Buffer {
   content(nal.length >= 2 && !(nal[0] & 0x80));
-  const out = Buffer.alloc(nal.length - 1); let start = 1, cursor = 1, size = 0, windowStart = 1, searches = 0;
+  content(Number.isSafeInteger(maximumOutputBytes) && maximumOutputBytes > 0);
+  const out = Buffer.alloc(Math.min(maximumOutputBytes, nal.length - 1)); let start = 1, cursor = 1, size = 0, windowStart = 1, searches = 0;
   for (;;) {
     const zero = nal.indexOf(0, cursor);
     if (zero < 0 || zero + 1 >= nal.length) break;
@@ -78,7 +80,8 @@ export function rbsp(nal: Buffer): Buffer {
             if (byte === 3) { content(p + 1 < nal.length && nal[p + 1] <= 3); zeroes = 0; continue; }
             content(byte > 2);
           }
-          out[size++] = byte; zeroes = byte === 0 ? zeroes + 1 : 0;
+          if (size < out.length) out[size] = byte;
+          size++; zeroes = byte === 0 ? zeroes + 1 : 0;
         }
         return out.subarray(0, size); // One restart, same private allocation.
       }
