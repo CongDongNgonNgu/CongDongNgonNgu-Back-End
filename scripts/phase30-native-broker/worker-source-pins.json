@@ -6,13 +6,13 @@
   },
   {
     "file": "owned-child-core.h",
-    "bytes": 4184,
-    "sha256": "1c53d6e7f170fac09ae1801afe4732d25d227dba22b44042897daa53a7d10683"
+    "bytes": 4285,
+    "sha256": "6424ac1154e0c52a9c05890310f3d134ab38964eee814c981a1c90a0f6612a71"
   },
   {
     "file": "resource-observation.h",
-    "bytes": 628,
-    "sha256": "2a55d32c6ad8288b15aba0043602a9578976a5ea5a8d488db4bda54d118a6bda"
+    "bytes": 1568,
+    "sha256": "862b80dff49829097b32aaebaa46538a6aab2880eea55300f2df22e69b03b65b"
   },
   {
     "file": "worker-resource-observation.h",
