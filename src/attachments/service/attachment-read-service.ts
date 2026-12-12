@@ -1,3 +1,4 @@
+import type {ControlledDeleteContext} from "../test-admission/controlled-attachment-reads";
 import {ControlledAttachmentReads,type ControlledMetadataContext,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
 import type {TransferObservedAttachmentStorage} from "../storage/attachment-storage.port";
 import type { ControlledInitiationContext } from "../initiation/controlled-initiation.port";
@@ -112,7 +113,9 @@ export class AttachmentReadService {
   async delete(
     refresh: RefreshAttachmentIdentity,
     id: string,
+    context?: ControlledDeleteContext,
   ): Promise<{ state: "DELETED" }> {
+    if(arguments.length>=3){if(!this.controlled?.ownsDelete(context))throw new AttachmentStorageError("UNAVAILABLE");return this.controlled.runDelete(context,id,{refresh:()=>this.actor(refresh,true),remove:(c,actor,source)=>this.lifecycle.deleteOwnedUnbound(c,actor,id,source)});}
     const actor = (await this.actor(refresh, true))!;
     return transaction(this.pool, (c) =>
       this.lifecycle.deleteOwned(c, actor, id),

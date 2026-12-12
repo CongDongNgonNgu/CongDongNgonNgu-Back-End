@@ -592,8 +592,9 @@ function buildOriginalApplication(
       patchMetadata: () => {
         throw fail();
       },
-      delete: () => {
-        throw fail();
+      delete: (...args: Parameters<typeof readService.delete>) => {
+        if(args.length!==3 || !reads!.ownsDelete(args[2]))throw fail();
+        return readService.delete(...args);
       },
     };
     class FixedLeaf {}

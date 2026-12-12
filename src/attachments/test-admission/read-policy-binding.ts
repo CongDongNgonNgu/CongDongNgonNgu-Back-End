@@ -1,4 +1,4 @@
-import type {ControlledAttachmentReads,ControlledMetadataContext,ControlledReadContext} from "./controlled-attachment-reads";
+import type {ControlledAttachmentReads,ControlledMetadataContext,ControlledReadContext,ControlledDeleteContext} from "./controlled-attachment-reads";
 import type { AuthenticatedRequest } from "../../auth/guards/access-token.guard";
 import type {
   AttachmentRequestPolicy,
@@ -62,6 +62,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
     constraint?: "CURRENT_PARENT" | "AUTHENTICATED_PUBLIC_COMMUNITY";
     context?:ControlledReadContext;
     metadataContext?:ControlledMetadataContext;
+    deleteContext?:ControlledDeleteContext;
   }> {
     try {
       if (this.used.has(req)) return fail();
@@ -73,7 +74,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       if(kind === "METADATA"&&!this.reads)return fail();
       const cancellation=new AbortController();
       req.once?.("aborted",()=>cancellation.abort());
-      const method = kind === "READ" ? action.method : "GET",
+      const method = kind === "READ" ? action.method : kind === "DELETE" ? "DELETE" : "GET",
         variant = kind === "READ" ? action.variant : undefined,
         range = kind === "READ" ? (action.range ?? null) : null;
       const principal = req.user,
@@ -86,6 +87,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
         );
       const matches = this.declarations.operations.filter((o) => {
         if (o.kind !== kind || o.attachmentId !== attachmentId) return false;
+        if(kind === "DELETE" && (o.assertion !== "NORMAL_AUTHORIZATION" || o.principal.kind !== "ACTOR" || this.declarations.inventory.attachments.find(a=>a.id===attachmentId)?.parent!==null))return false;
         if (
           o.kind === "READ" &&
           (o.method !== method || o.variant !== variant || o.range !== range)
@@ -153,7 +155,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
       )
         return fail();
       if (req.aborted || !this.reads) return fail();
-      const admission = action.kind === "READ"
+      const admission = action.kind === "DELETE" ? {deleteContext:this.reads.issueDelete(handle,{actorId:actorId??null,sessionId},cancellation.signal)} : action.kind === "READ"
         ? { context: this.reads.issue(
             handle,
             { actorId: actorId ?? null, sessionId },
@@ -165,7 +167,7 @@ export class ReadPolicyBinding implements AttachmentRequestPolicy {
             { actorId: actorId ?? null, sessionId },
             cancellation.signal,
           ) };
-      if (!admission.context && !admission.metadataContext) return fail();
+      if (!admission.context && !admission.metadataContext && !admission.deleteContext) return fail();
       this.bound.set(req, handle);
       return {
         ...admission,
