@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { rbsp } from "./binary";
+import { Bits, rbsp } from "./binary";
 import { AttachmentValidationError, content } from "../validation/validation-error";
 
 function invalid(bytes: number[]) {
@@ -86,6 +86,95 @@ function referenceRbsp(nal: Buffer): Buffer {
   }
   return out.subarray(0, size);
 }
+
+describe('bounded RBSP header output with complete grammar validation', () => {
+  // The cast keeps these regressions executable against the original one-argument API.
+  const prefixRbsp = rbsp as (nal: Buffer, maximumOutputBytes: number) => Buffer;
+  const densePayload = () => Buffer.from(Array.from({ length: 4096 }, () => [0, 0, 3, 1]).flat());
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects an invalid output bound %s', limit => {
+    expect(() => prefixRbsp(Buffer.from([0x61, 0x80]), limit)).toThrow(AttachmentValidationError);
+  });
+
+  it('matches prefixes of the frozen decoder across short boundary-byte payloads', () => {
+    const alphabet = [0, 1, 2, 3, 4, 255];
+    for (let length = 1; length <= 5; length++) {
+      for (let code = 0; code < alphabet.length ** length; code++) {
+        const nal = Buffer.alloc(length + 1); nal[0] = 0x61; let value = code;
+        for (let p = 1; p < nal.length; p++) { nal[p] = alphabet[value % alphabet.length]; value = Math.floor(value / alphabet.length); }
+        let expected: Buffer;
+        try { expected = referenceRbsp(nal); } catch (error) {
+          if (!(error instanceof AttachmentValidationError)) throw error;
+          for (const limit of [1, 2, 6]) expect(() => prefixRbsp(nal, limit)).toThrow(AttachmentValidationError);
+          continue;
+        }
+        for (const limit of [1, 2, 6]) expect(prefixRbsp(nal, limit)).toEqual(expected.subarray(0, limit));
+      }
+    }
+  });
+
+  it('returns detached six-byte prefixes for sparse, dense and late-dense payloads', () => {
+    const sparse = Buffer.alloc(65536, 0x55), dense = densePayload();
+    for (const payload of [sparse, dense, Buffer.concat([sparse, dense])]) {
+      const nal = Buffer.concat([Buffer.from([0x61]), payload]);
+      const expected = referenceRbsp(nal).subarray(0, 6), output = prefixRbsp(nal, 6);
+      expect(output.length).toBe(expected.length);
+      expect(output).toEqual(expected);
+      nal.fill(255); expect(output).toEqual(expected);
+      output.fill(0); expect(nal.every(byte => byte === 255)).toBe(true);
+    }
+  });
+
+  it('rejects malformed escapes and unescaped triples after the retained prefix in every scanner path', () => {
+    const sparse = Buffer.alloc(65536, 0x55), dense = densePayload();
+    for (const payload of [sparse, dense, Buffer.concat([sparse, dense])]) {
+      for (const tail of [[0, 0, 0], [0, 0, 1], [0, 0, 2], [0, 0, 3], [0, 0, 3, 4], [0, 0, 3, 255]]) {
+        const nal = Buffer.concat([Buffer.from([0x61]), payload, Buffer.from(tail)]);
+        expect(() => referenceRbsp(nal)).toThrow(AttachmentValidationError);
+        expect(() => prefixRbsp(nal, 6)).toThrow(AttachmentValidationError);
+      }
+    }
+  });
+
+  it('allocates at most six private output bytes even when the validated tail is large or dense', () => {
+    const file = join(__dirname, 'binary.ts'), source = readFileSync(file, 'utf8');
+    const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const found = ast.statements.filter((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === 'rbsp');
+    expect(found).toHaveLength(1);
+    const javascript = ts.transpileModule(found[0].getText(ast).replace(/^export /, ''), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText;
+    let allocated = 0;
+    const privateBuffer = {
+      alloc(size: number) { allocated += size; return Buffer.alloc(size); },
+      allocUnsafe(size: number) { allocated += size; return Buffer.allocUnsafe(size); },
+      from(value: number[] | Buffer) { const result = Buffer.from(value); allocated += result.length; return result; },
+    };
+    const actual = runInNewContext(javascript + ';rbsp', { Buffer: privateBuffer, content }) as typeof prefixRbsp;
+    const sparse = Buffer.alloc(1048576, 0x55), dense = densePayload();
+    for (const payload of [Buffer.from([0x80]), sparse, dense, Buffer.concat([sparse, dense])]) {
+      const nal = Buffer.concat([Buffer.from([0x61]), payload]); allocated = 0;
+      const output = actual(nal, 6);
+      expect(allocated).toBeLessThanOrEqual(Math.min(6, payload.length));
+      expect(output).toEqual(referenceRbsp(nal).subarray(0, 6));
+    }
+  });
+
+  it('retains all 47 bits of the maximum accepted VCL header in six bytes', () => {
+    const ue = (value: number) => { const bits = (value + 1).toString(2); return '0'.repeat(bits.length - 1) + bits; };
+    const header = ue(3599) + ue(7) + ue(255);
+    expect(header).toHaveLength(47);
+    const raw = Buffer.from((header + '1').match(/.{8}/g)!.map(bits => parseInt(bits, 2)));
+    const escaped: number[] = []; let zeroes = 0;
+    for (const byte of raw) { if (zeroes >= 2 && byte <= 3) { escaped.push(3); zeroes = 0; } escaped.push(byte); zeroes = byte === 0 ? zeroes + 1 : 0; }
+    const nal = Buffer.concat([Buffer.from([0x61, ...escaped]), Buffer.alloc(4096, 0x55)]);
+    const output = prefixRbsp(nal, 6);
+    expect(output).toHaveLength(6);
+    const bits = new Bits(output);
+    expect([bits.ue(3599), bits.ue(9), bits.ue(255)]).toEqual([3599, 7, 255]);
+    expect(bits.remaining).toBe(1);
+  });
+});
 function compareRbsp(nal: Buffer): void {
   const outcome = (fn: typeof rbsp) => { try { return fn(nal); } catch (error) {
     if (!(error instanceof AttachmentValidationError)) throw error;
