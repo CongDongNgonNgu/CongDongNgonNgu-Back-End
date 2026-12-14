@@ -1,4 +1,4 @@
-import { createParentObservedProfile } from "./diagnostic-parent-profile";
+import { createParentObservedProfile, createLazyObserverConstructionProfile } from "./diagnostic-parent-profile";
 import { createJobArchivalScope, bindJobArchivalInvocation, sealJobArchivalScope } from "./job-archival-verification";
 import {createSerializedNativeResourceAccount,createSerializedNativeScratchAccount} from "./video-resource-observation";
 import { createNativeTimeObserver, createFfmpegVersionObserver, createFfprobeVersionObserver, NativeTimeClosure, NativeTimeInvocation, NativeTimeObserver, NativeTimeObserverConfiguration } from "./native-time-observer";
@@ -171,14 +171,24 @@ function bindVersions<R>(input: TimeVersionAdmissionOptions, observers: readonly
     observeOriginalClose(ticket) {
       const sequence = originals.length, specification = observers[sequence];
       if (!specification) return unavailable();
-      const observer = typeof specification === "function" ? specification() : specification;
-      const commandDeadline = Math.min(deadline, performance.now() + windows[sequence]);
-      const gate = (callback: TimeVersionAdmissionOptions["admitBroker"]) => {
-        const value = entry(ticket);
-        if (!value.request) return unavailable();
-        return callback(ticket, value.request, value.deadline);
-      };
-      const invocation = observer.prepare({ signal, deadline: commandDeadline, admitBroker: () => gate(admitBroker), admitCommand: () => gate(admitCommand) });
+      const construction = typeof specification === "function" ? createLazyObserverConstructionProfile(commandKinds[sequence], sequence) : undefined;
+      let observer: BoundObserver<R>, invocation: NativeTimeInvocation, commandDeadline: number;
+      try {
+        construction?.phase("LAZY_FACTORY");
+        observer = typeof specification === "function" ? specification() : specification;
+        commandDeadline = Math.min(deadline, performance.now() + windows[sequence]);
+        const gate = (callback: TimeVersionAdmissionOptions["admitBroker"]) => {
+          const value = entry(ticket);
+          if (!value.request) return unavailable();
+          return callback(ticket, value.request, value.deadline);
+        };
+        construction?.phase("INVOCATION_PREPARATION");
+        invocation = observer.prepare({ signal, deadline: commandDeadline, admitBroker: () => gate(admitBroker), admitCommand: () => gate(admitCommand) });
+        construction?.finish("OBSERVATION_COMPLETE", false);
+      } catch (error) {
+        construction?.finish("FOREGROUND_FAILURE", false);
+        throw error;
+      }
       bindJobArchivalInvocation(archives,owner,invocation);
       const nativeOriginal = observer.observeOriginal(invocation);
       const value: Entry<R> = { observer, invocation, original: nativeOriginal, classification: classified(), classified: false, sequence, deadline: commandDeadline, succeeded: false, completed: false, nativePeakBytes:null };
