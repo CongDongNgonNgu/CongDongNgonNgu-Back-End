@@ -528,6 +528,7 @@ int main(int argc, char **argv) {
     if (!now) unknown("CLOCK_FAILURE");
     if (now >= guard) stopped = true;
     if (no_children() && root_reaped && stdout_eof && stderr_eof) {
+      close_child_hint();
 #ifdef BROKER_SOURCE_COMMAND
       (void)scratch_file(metric, scratch_metric, false);
 #ifdef BROKER_DERIVATIVE_BOUND

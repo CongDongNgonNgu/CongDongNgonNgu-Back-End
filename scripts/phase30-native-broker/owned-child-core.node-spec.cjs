@@ -29,6 +29,7 @@ test("original pidfd cancellation reaps the child before final close",()=>{const
 test("positional discovery retries the original EINTR read",()=>{const v=run("read-eintr");a.equal(v.interrupted,1);a.equal(v.hintReads,2);});
 test("a repeated final close never closes a recycled descriptor",()=>{run("double-close");});
 test("forked child cannot use its parent's retained proc descriptor",()=>{a.equal(run("owner-fork").childRejected,true);});
+test("forked child cannot close its parent\'s retained proc descriptor",()=>{a.equal(run("owner-fork-close").childRejected,true);});
 test("30000 live-child samples use one fd without changing read frequency",()=>{const v=run("bench-live");a.equal(v.iterations,30000);a.equal(v.hotLoopHintReads,30000);a.equal(v.hotLoopHintOpens,0);a.equal(v.hotLoopHintCloses,0);});
 for(const [scenario,reason]of [["open-error","HINT_OPEN"],["read-error","HINT_READ"],["close-error","HINT_READ"],["close-eintr","HINT_READ"],["bad-format","HINT_FORMAT"],["overflow","HINT_READ"],["invalidated-fd","HINT_READ"],["capacity","RECORD_CAPACITY"],["pidfd-error","PIDFD_CAPTURE"],["close-while-live","HINT_CLOSE_LIVE"],["use-after-close","HINT_CLOSED"]]){
  test("retains UNKNOWN without a clean receipt for "+scenario,()=>{run(scenario,reason);});

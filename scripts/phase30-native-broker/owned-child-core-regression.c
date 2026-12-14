@@ -206,7 +206,11 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (!strcmp(scenario, "double-close")) {
-    finish_hint(); finish_hint();
+    finish_hint();
+    int sentinel = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (sentinel < 0 || sentinel != hint_fd) unknown("AUDIT_FD_NOT_RECYCLED");
+    finish_hint();
+    if (fcntl(sentinel, F_GETFD) < 0 || close(sentinel)) unknown("AUDIT_RECYCLED_FD_CLOSED");
     printf("{\"status\":\"PASS\",\"case\":\"double-close\",\"hintOpens\":%lu,\"hintReads\":%lu,\"hintCloses\":%lu}\n", hint_opens,hint_reads,hint_closes);
     return 0;
   }
@@ -225,19 +229,20 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 33; i++) { int hold[2]; add(direct_child(hold)); }
     unknown("AUDIT_MISSING_CAPACITY");
   }
-  if (!strcmp(scenario, "owner-fork")) {
+  if (!strcmp(scenario, "owner-fork") || !strcmp(scenario, "owner-fork-close")) {
     int capture[2]; if (pipe2(capture, O_CLOEXEC)) unknown("AUDIT_PIPE");
     pid_t pid = fork(); if (pid < 0) unknown("AUDIT_FORK");
     if (!pid) {
       if (close(capture[0]) || dup2(capture[1], STDOUT_FILENO) < 0 || close(capture[1])) _exit(125);
-      discover(); _exit(0);
+      if (!strcmp(scenario, "owner-fork-close")) finish_hint(); else discover();
+      _exit(0);
     }
     add(pid); if (close(capture[1])) unknown("AUDIT_PIPE_CLOSE");
     char data[1024]; size_t at = 0;
     for (;;) { ssize_t n = read(capture[0], data+at, sizeof data-1-at); if (n < 0 && errno == EINTR) continue; if (n < 0 || at >= sizeof data-1) unknown("AUDIT_OWNER_CAPTURE"); if (!n) break; at+=(size_t)n; }
     data[at]=0; if (close(capture[0])) unknown("AUDIT_PIPE_CLOSE"); drain();
     if (!strstr(data, "\"reason\":\"HINT_OWNER\"") || !root_reaped || root_code != 42) unknown("AUDIT_OWNER_NOT_REJECTED");
-    finish_hint(); printf("{\"status\":\"PASS\",\"case\":\"owner-fork\",\"records\":%zu,\"hintOpens\":%lu,\"hintReads\":%lu,\"hintCloses\":%lu,\"childRejected\":true}\n",count,hint_opens,hint_reads,hint_closes); return 0;
+    finish_hint(); printf("{\"status\":\"PASS\",\"case\":\"%s\",\"records\":%zu,\"hintOpens\":%lu,\"hintReads\":%lu,\"hintCloses\":%lu,\"childRejected\":true}\n",scenario,count,hint_opens,hint_reads,hint_closes); return 0;
   }
   bool live_case = !strcmp(scenario, "bench-live");
   bool empty_case = !strcmp(scenario, "bench-empty");
