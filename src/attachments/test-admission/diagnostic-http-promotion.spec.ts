@@ -330,7 +330,12 @@ it.each([
       scenario === "stop-load" || scenario === "flags-load" ? gate : undefined;
     let initEntered = false;
     let providerEntered=false,providerInspected=false;
+    let uploadObserverOptions: any;
     try {
+      if(scenario==='active'){
+        const module=require('./diagnostic-upload-observation'),original=module.createDiagnosticUploadObservation;
+        jest.spyOn(module,'createDiagnosticUploadObservation').mockImplementation((options:any)=>{uploadObserverOptions=options;return original(options);});
+      }
       if(scenario.startsWith('cpu-')){
         const module=require('../service/attachment-finalize-service'),Original=module.AttachmentFinalizeService;
         jest.spyOn(module,'AttachmentFinalizeService').mockImplementation(((...args:any[])=>{
@@ -531,6 +536,10 @@ it.each([
       expect(model.resourceLoads).toBe(1);
       expect(listen).toHaveBeenCalledTimes(1);
       expect((await get(port, "/api/v1/health")).status).toBe(200);
+      if(scenario==='active'){
+        expect(root.operations.filter(o=>o.kind==='UPLOAD').every(o=>o.creatorAttemptKey===undefined)).toBe(true);
+        expect(uploadObserverOptions).toMatchObject({progress:true,identity:{runId:root.envelope.runId,sourceSha:f.activation.expectedSourceSha,manifestSha256:f.activation.expectedManifestSha256}});
+      }
       if(scenario.startsWith('provider-')){
         // Real fixed promotion/stop composition and native zero-use provider owner;
         // delayed settlement and inspection failures are explicit boundary models.

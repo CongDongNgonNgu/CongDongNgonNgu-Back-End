@@ -1,5 +1,5 @@
 ﻿import { createDiagnosticUploadObservation } from "./diagnostic-upload-observation";
-function fixture() {
+function fixture(progress = false, clock?: () => number, failEmit = false) {
   let count = 0,
     closed = false;
   const context = {},
@@ -33,6 +33,8 @@ function fixture() {
     },
   });
   const o = createDiagnosticUploadObservation({
+    progress,
+    clock,
     identity: {
       runId: "11111111-1111-4111-8111-111111111111",
       sourceSha: "a".repeat(40),
@@ -54,7 +56,7 @@ function fixture() {
       closed = true;
       return "KNOWN_R2_SDK_AND_TRANSPORT_TASKS_CLOSED";
     },
-    emit: (f) => frames.push(f),
+    emit: (f) => { if (failEmit) throw Error("SECRET"); frames.push(f); },
   });
   return {
     o,
@@ -92,6 +94,54 @@ it("preserves the original response and reports zero original sends/requests onl
     proof: "REQUIRES_ORIGINAL_PROVIDER_CLOSURE",
   });
 });
+it("emits bounded ordered progress only for its currently inspected original context", async () => {
+  const f = fixture(true);
+  let release!: () => void;
+  const pending = f.o.run(f.context, attachment, async () => {
+    f.o.progress(f.foreign, "EXECUTE_BEGIN");
+    f.o.progress(f.context, "UNRECOGNIZED" as any);
+    f.o.progress(f.context, "EXECUTE_BEGIN");
+    f.o.progress(f.context, "EXECUTE_BEGIN");
+    await new Promise<void>(r => { release = r; });
+    f.o.progress(f.context, "PREFLIGHT_COMMITTED");
+    return { state: "PENDING" };
+  });
+  const progress = () => f.frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROGRESS");
+  expect(progress().map(x => x.stage)).toEqual(["INVOCATION_BEGIN", "EXECUTE_BEGIN"]);
+  release(); await pending;
+  f.o.progress(f.context, "PUT_CALL_BEGIN");
+  expect(progress().map(x => x.stage)).toEqual(["INVOCATION_BEGIN", "EXECUTE_BEGIN", "PREFLIGHT_COMMITTED", "SETTLED"]);
+  for (const [i, frame] of progress().entries()) {
+    expect(frame).toMatchObject({ ...identity, invocation: 1, stageSequence: i + 1, mode: "COMPLETED_REPLAY" });
+    expect(Number.isSafeInteger(frame.elapsedMs)).toBe(true);
+    expect(frame.elapsedMs).toBeLessThanOrEqual(600000);
+    expect(frame.elapsedMs).toBeGreaterThanOrEqual(i ? progress()[i - 1].elapsedMs : 0);
+  }
+});
+it("bounds all progress frames per owner and ignores foreign, duplicate and late marks", async () => {
+  const f = fixture(true);
+  for (let i = 0; i < 80; i++) await f.o.run({}, attachment, async () => ({}));
+  expect(f.frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROGRESS")).toHaveLength(0);
+  // A new context must be independently identified; a used context grants nothing.
+  const frames: any[] = [], base = f.snapshot();
+  const o = createDiagnosticUploadObservation({ identity, progress: true,
+    identify: () => ({ mode: "CREATE_SOURCE", attachmentId: attachment, policyKey: "upload", policyAttemptKey: "one" }),
+    snapshot: () => base, inspectClosure: () => { throw Error(); }, emit: x => frames.push(x) });
+  for (let i = 0; i < 80; i++) await o.run({}, attachment, async () => "same");
+  expect(frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROGRESS")).toHaveLength(140);
+  expect(frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROVIDER_INTERVAL")).toHaveLength(80);
+  expect(frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROVIDER_INTERVAL").every(x => !x.candidateNoAdditionalProviderCalls)).toBe(true);
+});
+it.each([() => { throw Error("SECRET"); }, () => NaN, (() => { let n = 0; return () => --n; })(), (() => { let n = 0; return () => n++ ? 600001 : 0; })()])(
+  "isolates failed/nonmonotonic progress clocks and emitter failure from original results/errors", async clock => {
+    const f = fixture(true, clock), result = { state: "PENDING" }, error = Error("original");
+    expect(await f.o.run(f.context, attachment, async () => { f.o.progress(f.context, "EXECUTE_BEGIN"); return result; })).toBe(result);
+    expect(f.frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROGRESS").map(x => x.stage)).not.toContain("EXECUTE_BEGIN");
+    const g = fixture(true, undefined, true);
+    await expect(g.o.run(g.context, attachment, async () => { throw error; })).rejects.toBe(error);
+    expect(JSON.stringify(f.frames)).not.toContain("SECRET");
+  },
+);
 it("detects a fully settled extra SDK call, which zero pending tasks alone cannot detect", async () => {
   const f = fixture();
   await f.o.run(f.context, attachment, async () => {

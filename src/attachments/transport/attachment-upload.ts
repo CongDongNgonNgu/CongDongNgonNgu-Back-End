@@ -26,6 +26,8 @@ interface Options {
   totalMs?: number;
   /** Trusted original-observer notification for local spool closure only. */
   onActualClosed?: () => void;
+  /** Optional synchronous diagnostics, inside the existing validated pipeline only. */
+  onProgress?: (stage: "FIRST_CHUNK" | "COMPLETE") => void;
 }
 /** Temporary spool only. The callback must await its actual provider operation.
  * This does not reserve quotas or authorize uploads, and no local path becomes durable.
@@ -47,6 +49,9 @@ export async function withAttachmentUpload<T>(
   const notify = descriptor?.value as (() => void) | undefined;
   let spoolAttempted = false,
     spoolClosed = false;
+  const progress = (stage: "FIRST_CHUNK" | "COMPLETE") => {
+    try { options.onProgress?.(stage); } catch { /* No telemetry outcome affects intake. */ }
+  };
   try {
     if (
       !(source instanceof Readable) ||
@@ -107,9 +112,11 @@ export async function withAttachmentUpload<T>(
             callback(new AttachmentUploadError("LIMIT_EXCEEDED"));
             return;
           }
+          const first = count === 0 && chunk.length > 0;
           count += chunk.length;
           hash.update(chunk);
           resetIdle();
+          if (first) progress("FIRST_CHUNK");
           callback(null, chunk);
         },
         flush(callback) {
@@ -138,6 +145,7 @@ export async function withAttachmentUpload<T>(
       if (total) clearTimeout(total);
       if (failure || options.signal?.aborted)
         throw failure ?? new AttachmentUploadError("CANCELLED");
+      progress("COMPLETE");
       const result = await consume({
         path,
         sizeBytes: count,

@@ -5,6 +5,10 @@ import {
 } from "./run-ledger";
 import { ControlledSourceUploads } from "./controlled-source-upload";
 import type { Pool } from "pg";
+import { Readable } from "node:stream";
+import { finished } from "node:stream/promises";
+import { AttachmentUploadService } from "../service/attachment-upload-service";
+import { createDiagnosticUploadObservation } from "./diagnostic-upload-observation";
 const id = (n: number) =>
   n.toString(16).padStart(8, "0") + "-1111-4111-8111-111111111111";
 const roles = [
@@ -157,6 +161,45 @@ it("never returns a successful controlled result when cancellation occurs before
       },
     ),
   ).rejects.toThrow();
+});
+it("reports the last honest pre-spool phase while original SQL is delayed past the unchanged source deadline", async () => {
+  jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+  const f = fixture(), abort = new AbortController();
+  const ctx = f.manager.issue(f.handle, f.facts, abort.signal);
+  const active = f.original.mock.results[0].value.active;
+  const frames: any[] = [], snapshot = () => ({ state: "OPEN", sdk: { total: 0, put: 0, head: 0, get: 0, delete: 0, other: 0, overflow: false, unknown: false }, operations: { state: "OPEN", pendingTasks: 0, pendingBodies: 0 }, transport: { state: "OPEN", pendingOriginalTasks: 0, requestsCreated: 0, socketsCreated: 0, liveRequests: 0 } });
+  const observer = createDiagnosticUploadObservation({ progress: true,
+    identity: { runId: id(1), sourceSha: "a".repeat(40), manifestSha256: "b".repeat(64), deploymentId: "dep-model" },
+    identify: c => f.manager.inspectDiagnosticContext(c, active), snapshot,
+    inspectClosure: () => { throw Error("not a provider closure proof"); }, emit: frame => frames.push(frame) });
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(r => { release = r; }), admission = new Promise<void>(r => { entered = r; });
+  const originalQuery = f.query.getMockImplementation()!;
+  f.query.mockImplementationOnce(async sql => { entered(); await gate; return originalQuery(sql); });
+  const put = jest.fn(() => { throw Error("unexpected provider dispatch"); });
+  const service = new AttachmentUploadService(f.pool as unknown as Pool, { putTemporary: put } as any,
+    { enabled: true, image: true, text: false, video: false });
+  const body = Readable.from([Buffer.alloc(100)]), closed = finished(body, { cleanup: true }).catch(() => undefined);
+  const operation = observer.run(ctx, id(5), () => f.manager.run(ctx,
+    { actorId: f.facts.actorId, attachmentId: id(5), contentType: f.facts.contentType, contentLength: 100 },
+    access => (service as any).execute({ actorId: f.facts.actorId, attachmentId: id(5), contentType: f.facts.contentType,
+      contentLength: 100, body, signal: access.signal, reauthorize: async () => {} }, access, undefined,
+      (stage: any) => observer.progress(ctx, stage))));
+  void operation.catch(() => undefined);
+  const stages = () => frames.filter(x => x.kind === "DIAGNOSTIC_UPLOAD_PROGRESS").map(x => x.stage);
+  try {
+    await admission;
+    expect(stages()).toEqual(["INVOCATION_BEGIN", "EXECUTE_BEGIN"]);
+    expect(body.readableFlowing).toBeNull();
+    await jest.advanceTimersByTimeAsync(30000);
+    expect(stages()).toEqual(["INVOCATION_BEGIN", "EXECUTE_BEGIN", "COMBINED_ABORT"]);
+    expect(put).not.toHaveBeenCalled();
+    release(); await expect(operation).rejects.toThrow(); await closed;
+    expect(stages()).toEqual(["INVOCATION_BEGIN", "EXECUTE_BEGIN", "COMBINED_ABORT", "SETTLED"]);
+    expect(body.destroyed).toBe(true);
+    expect(f.query.mock.calls.some(([sql]) => sql === "ROLLBACK")).toBe(true);
+    expect(put).not.toHaveBeenCalled();
+  } finally { release(); body.destroy(); await operation.catch(() => undefined); jest.useRealTimers(); }
 });
 it("rejects copied context and duplicate issuance without SQL and closes forward helpers after return", async () => {
   const f = fixture(),

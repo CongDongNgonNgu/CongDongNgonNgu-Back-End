@@ -27,6 +27,7 @@ import {AttachmentUploadLedger,type AttachmentUploadFence,type AttachmentReplayF
 import {AttachmentLifecycleLedger} from '../lifecycle/attachment-lifecycle-ledger';
 import {withAttachmentUpload,AttachmentUploadError} from '../transport/attachment-upload';
 import {sourceByteLimit,type parseAttachmentCapabilities} from '../attachment-policy';
+import type {DiagnosticUploadStage} from '../test-admission/diagnostic-upload-observation';
 import type {AttachmentStorage,AttachmentPutSupervision} from '../storage/attachment-storage.port';
 import type {AttachmentPutClaim} from '../attachment-object-ledger';
 import {AttachmentPutSession} from './attachment-put-session';
@@ -39,7 +40,7 @@ interface UploadRequest {
 const originalSourceRun=ControlledSourceUploads.prototype.run;
 const originalReplayRun=ControlledCompletedUploadReplays.prototype.run;
 const originalReplayOwns=ControlledCompletedUploadReplays.prototype.owns;
-interface Options {diagnosticAuthority?:DiagnosticServiceAuthority;temporaryRoot?:string;controlled?:ControlledSourceUploads;controlledReplays?:ControlledCompletedUploadReplays;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
+interface Options {diagnosticAuthority?:DiagnosticServiceAuthority;diagnosticProgress?:(context:unknown,stage:DiagnosticUploadStage)=>void;temporaryRoot?:string;controlled?:ControlledSourceUploads;controlledReplays?:ControlledCompletedUploadReplays;/** Trusted internal local-closure attestation; synchronously enqueue only. */onUncertainPut?:(claim:AttachmentPutClaim,handle:AttachmentPutSupervision)=>void;}
 /** Disabled-foundation internal orchestrator. No routes, provider configuration or
  * format activation. Completed upload replay uses its own durable intake fence
  * and full bounded bytes/hash check, without another physical PUT.
@@ -143,6 +144,7 @@ export class AttachmentUploadService {
               { ...wrapped, signal: AbortSignal.any([signal, access.signal]) },
               access,
               invocation,
+              stage => { try { this.options.diagnosticProgress?.(context, stage); } catch { /* Diagnostics cannot change authority/work. */ } },
             ),
           signal,
         )) as { state: "PENDING" | "READY" };
@@ -203,7 +205,10 @@ export class AttachmentUploadService {
   await access.settle();
   return access.stage(async c=>{await preflight(c);return this.uploads.verifyCompletedSource(c,request.actorId,request.attachmentId,received);});
  }
- private async execute(request:UploadRequest,controlled?:SourceUploadAccess,invocation?:DiagnosticServiceInvocation):Promise<{state:'PENDING'|'READY'}>{
+ private async execute(request:UploadRequest,controlled?:SourceUploadAccess,invocation?:DiagnosticServiceInvocation,progress?:(stage:DiagnosticUploadStage)=>void):Promise<{state:'PENDING'|'READY'}>{
+  const mark=(stage:DiagnosticUploadStage)=>{try{progress?.(stage);}catch{/* Synchronous telemetry is non-authorizing. */}};
+  const observedAbort=()=>mark('COMBINED_ABORT');
+  if(progress){mark('EXECUTE_BEGIN');request.signal?.addEventListener('abort',observedAbort,{once:true});if(request.signal?.aborted)observedAbort();}
   const tx=<T>(work:(client:UploadClient)=>Promise<T>)=>controlled?controlled.stage(client=>work(client)):transaction(this.pool,work);
   let fence:AttachmentUploadFence|undefined,replay:AttachmentReplayFence|undefined;
   const writes=new AttachmentPutSession(this.storage);
@@ -230,9 +235,11 @@ export class AttachmentUploadService {
     return row;
    };
    const initial=await tx(preflight);
+   if(progress)mark('PREFLIGHT_COMMITTED');
    // Independent rate-only transaction commits the conservative full-body charge.
    // Domain locks are released first; no rate lock survives into domain admission.
    await tx(client=>this.quotas.consumeUploadAttempt(client,request.actorId,Number(initial.expected_bytes)));
+   if(progress)mark('QUOTA_COMMITTED');
    live();await request.reauthorize();live();
    const admission=await tx(async client=>{
     const row=await preflight(client);
@@ -240,6 +247,7 @@ export class AttachmentUploadService {
     if(row.state==='PENDING'||row.state==='READY')return {kind:'replay' as const,fence:await this.uploads.beginReplay(client,request.actorId,request.attachmentId)};
     const admitted=await this.uploads.beginUpload(client,request.actorId,request.attachmentId,controlled?.ids.uploadOwner);if(controlled)fence=admitted;return {kind:'upload' as const,fence:admitted};
    });
+   if(progress)mark('ADMISSION_COMMITTED');
    if(admission.kind==='replay'){
     replay=admission.fence;
     const received=await withAttachmentUpload(request.body,replay.expectedBytes,async file=>{
@@ -255,6 +263,7 @@ export class AttachmentUploadService {
    }
    fence=admission.fence;
    const admitted=fence;
+   if(progress)mark('SPOOL_START');
    const objectId=await withAttachmentUpload(request.body,admitted.expectedBytes,async file=>{
     live();await request.reauthorize();live();
     if(controlled&&(file.sha256!==controlled.sha256||file.sizeBytes!==request.contentLength))throw new AttachmentUploadError('INTEGRITY');
@@ -262,35 +271,40 @@ export class AttachmentUploadService {
     const prepare=async(client:UploadClient)=>{const claim=await writes.bind(client,await this.uploads.prepareSource(client,request.actorId,admitted,{sizeBytes:file.sizeBytes,sha256:file.sha256},controlled?{objectId:controlled.ids.objectId,attemptId:controlled.ids.attemptId,claimId:controlled.ids.claimId}:undefined),controlled?.supervisionIdentity);if(controlled){controlledClaim=claim;controlled.registerClaim(claim,writes.originalHandle(claim));}return claim;};
     const claim=controlled?await controlled.stage(client=>prepare(client),()=>writes.markCommitAttempt()):await transaction(this.pool,prepare);
     writes.committed();
+    if(progress)mark('CLAIM_COMMITTED');
     // A fresh dispatch gate bounds admission; COMMIT and physical dispatch are not atomic.
     if(controlled)await controlled.stage(async()=>undefined);
     // The immutable claim is committed before opening one exact physical PUT.
     live();
     const body=createReadStream(file.path);
     let observed;
-    try{observed=await writes.put(claim,{...claim.manifest,body,signal:request.signal});observedResult=observed;}
+    try{if(progress)mark('PUT_CALL_BEGIN');observed=await writes.put(claim,{...claim.manifest,body,signal:request.signal});observedResult=observed;}
     finally{const closed=finished(body,{cleanup:true}).catch(()=>undefined);body.destroy();await closed;}
     // Actual provider results must survive account/group revocation and deletion.
     // This trusted internal transaction grants no read/write user authority.
     const record=(client:UploadClient)=>this.lifecycle.recordPutResult(client,claim,observed,controlled?{ensure:async()=>{throw new AttachmentUploadError('CANCELLED');}}:undefined);
     if(controlled)await controlled.recordSourceReceipt(record);else await tx(record);
     writes.acknowledged(claim);
+    if(progress)mark('RECEIPT_RECORDED');
     return claim.objectId;
-   },{temporaryRoot:this.options.temporaryRoot,signal:request.signal});
+   },{temporaryRoot:this.options.temporaryRoot,signal:request.signal,...(progress?{onProgress:(stage:'FIRST_CHUNK'|'COMPLETE')=>mark(stage==='FIRST_CHUNK'?'SPOOL_FIRST_CHUNK':'SPOOL_COMPLETE')}: {})});
    if(controlled)await controlled.captureQuiescence(async()=>{});
    live();await request.reauthorize();live();
    const publish=(client:UploadClient)=>this.uploads.markPending(client,request.actorId,admitted,objectId);
-   return controlled?await controlled.publishPending(publish):await tx(publish);
+   const pending=controlled?await controlled.publishPending(publish):await tx(publish);
+   if(progress)mark('PENDING_PUBLISHED');
+   return pending;
   }catch(error){
    if(controlled){
     await inputClosed();
     if(fence){
      const claim=controlledClaim,handle=claim?writes.originalHandle(claim):undefined,pending=handle!==undefined&&originalPutState(handle)==='STARTED';
      const entry={retry:async()=>{
-      if(await controlled.reconcilePending()){if(claim)writes.cleanupAcknowledged(claim);writes.releaseResolved();return;}
+      if(await controlled.reconcilePending()){if(claim)writes.cleanupAcknowledged(claim);writes.releaseResolved();if(progress)mark('RETIREMENT_COMPLETE');return;}
       await controlled.terminalize(inputClosed,!claim);
       if(claim){await controlled.retire(claim,handle!,inputClosed,observedResult);writes.cleanupAcknowledged(claim);}
       writes.releaseResolved();
+      if(progress)mark('RETIREMENT_COMPLETE');
      }};
      this.controlledRetirements.set(writes,entry);
      const retirement=this.startRetirement(writes,entry);
@@ -327,6 +341,7 @@ export class AttachmentUploadService {
    }
    throw error;
   }finally{
+   if(progress)request.signal?.removeEventListener('abort',observedAbort);
    if(!controlled||!this.controlledRetirements.has(writes))writes.releaseResolved();
    if(writes.hasUnresolved){this.unresolvedWrites.add(writes);if(!controlled&&terminalized&&this.options.onUncertainPut)try{writes.handoffUnresolved(this.options.onUncertainPut);this.unresolvedWrites.delete(writes);}catch{/* Retain original handles and durable owner when queue admission fails. */}}
    if(request.body instanceof Readable)request.body.removeListener('error',onInputError);

@@ -1,6 +1,16 @@
 ﻿import { types } from "node:util";
 type Mode = "CREATE_SOURCE" | "COMPLETED_REPLAY";
+const progressStages = [
+  "INVOCATION_BEGIN", "EXECUTE_BEGIN", "PREFLIGHT_COMMITTED", "QUOTA_COMMITTED",
+  "ADMISSION_COMMITTED", "SPOOL_START", "SPOOL_FIRST_CHUNK", "SPOOL_COMPLETE",
+  "CLAIM_COMMITTED", "PUT_CALL_BEGIN", "RECEIPT_RECORDED", "PENDING_PUBLISHED",
+  "COMBINED_ABORT", "RETIREMENT_COMPLETE", "SETTLED",
+] as const;
+export type DiagnosticUploadStage = typeof progressStages[number];
 interface Options {
+  /** Explicit diagnostic composition only; never an upload/context grant. */
+  progress?: boolean;
+  clock?: () => number;
   identity: Readonly<{
     runId: string;
     sourceSha: string;
@@ -89,6 +99,7 @@ export function createDiagnosticUploadObservation(options: Options) {
   const used = new WeakSet<object>(),
     active = new Set<{ concurrent: boolean }>();
   let sequence = 0,
+    progressCount = 0,
     closed = false,
     debt = !identityValid;
   const snapshot = () => {
@@ -106,7 +117,15 @@ export function createDiagnosticUploadObservation(options: Options) {
       debt = true;
     }
   };
+  const progressByContext = new WeakMap<object, (stage: DiagnosticUploadStage) => void>();
   return Object.freeze({
+    progress(context: unknown, stage: DiagnosticUploadStage): void {
+      // Telemetry is deliberately incapable of authorizing work or changing outcomes.
+      try {
+        if (context && typeof context === "object" && !types.isProxy(context))
+          progressByContext.get(context)?.(stage);
+      } catch { /* Observability failures never escape into the upload. */ }
+    },
     async run<T>(
       context: unknown,
       attachmentId: string,
@@ -160,12 +179,36 @@ export function createDiagnosticUploadObservation(options: Options) {
         before = snapshot();
       let outcome = "FAILED",
         resultState: unknown;
+      let progress: ((stage: DiagnosticUploadStage) => void) | undefined;
+      if (options.progress && identityValid && attachment && mode && context && typeof context === "object" && !types.isProxy(context)) {
+        const seen = new Set<DiagnosticUploadStage>();
+        let start: number | undefined, previous = 0, stageSequence = 0, disabled = false;
+        progress = stage => {
+          try {
+            if (disabled || closed || progressCount >= 140 || !progressStages.includes(stage) || seen.has(stage)) return;
+            const now = options.clock ? options.clock() : performance.now();
+            if (!Number.isFinite(now)) { disabled = true; return; }
+            start ??= now;
+            const elapsed = now - start, elapsedMs = Math.floor(elapsed);
+            if (!Number.isSafeInteger(elapsedMs) || elapsed < previous || elapsed > 600000) { disabled = true; return; }
+            previous = elapsed; seen.add(stage); progressCount++;
+            emit({ kind: "DIAGNOSTIC_UPLOAD_PROGRESS", invocation, attachmentId: attachment,
+              policyKey, policyAttemptKey, mode, stage, stageSequence: ++stageSequence, elapsedMs,
+              scope: "DIAGNOSTIC_ONLY_NOT_AUTHORIZATION_OR_CLOSURE" });
+          } catch { disabled = true; }
+        };
+        progressByContext.set(context, progress);
+        progress("INVOCATION_BEGIN");
+      }
       try {
         const result = await work();
         outcome = "RETURNED";
         resultState = own(result, "state");
         return result;
       } finally {
+        progress?.("SETTLED");
+        if (progress && context && typeof context === "object" && !types.isProxy(context))
+          progressByContext.delete(context);
         const after = snapshot();
         active.delete(entry);
         const monotonic =
