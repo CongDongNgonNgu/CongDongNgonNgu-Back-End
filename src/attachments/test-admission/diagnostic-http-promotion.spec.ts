@@ -289,9 +289,18 @@ it.each([
   "cpu-clean",
   "cpu-stop-setup",
   "cpu-native-debt",
+  "provider-pending",
+  "provider-inspect-failure",
+  "provider-snapshot-failure",
+  "provider-logger-failure",
+  "provider-unknown",
 ] as const)(
   "original private capsule lifecycle: %s",
   async (scenario) => {
+    // A failed original inspection deliberately retains an unknown owner. Each
+    // added provider model gets a fresh module lifetime instead of clearing debt.
+    if(scenario.startsWith('provider-'))jest.resetModules();
+    const runtimeStartup:typeof startup=scenario.startsWith('provider-')?require('./startup-expectation-reader'):startup;
     const root=createControlledImagePlanRoot(true);
     if(scenario.startsWith("routed-delete")){
       (root.inventory.attachments[0] as any).parent=null;
@@ -320,6 +329,7 @@ it.each([
     model.loadGate =
       scenario === "stop-load" || scenario === "flags-load" ? gate : undefined;
     let initEntered = false;
+    let providerEntered=false,providerInspected=false;
     try {
       if(scenario.startsWith('cpu-')){
         const module=require('../service/attachment-finalize-service'),Original=module.AttachmentFinalizeService;
@@ -356,8 +366,20 @@ it.each([
         });
       jest.spyOn(Date, "now").mockReturnValue(model.now);
       jest.spyOn(console, "info").mockImplementation(() => {});
+      if(scenario.startsWith('provider-')){
+        const provider=require('../storage/diagnostic-r2-storage'),originalFactory=provider.createDiagnosticR2AttachmentStorage;
+        jest.spyOn(provider,'createDiagnosticR2AttachmentStorage').mockImplementation((config:any)=>{
+          const native=originalFactory(config);
+          return {storage:native.storage,observation:{...native.observation,
+            async observeOriginalSettlement(){const receipt=await native.observation.observeOriginalSettlement();providerEntered=true;if(scenario==='provider-pending')await gate;return receipt;},
+            inspectReceipt(receipt:any){const result=native.observation.inspectReceipt(receipt);if(scenario==='provider-inspect-failure')throw Error('MODELED_INSPECT_FAILURE');providerInspected=true;return result;},
+            snapshot(){if(scenario==='provider-snapshot-failure')throw Error('MODELED_SNAPSHOT_FAILURE');const value=native.observation.snapshot();return scenario==='provider-unknown'?{...value,state:'UNKNOWN'}:value;},
+          }};
+        });
+        if(scenario==='provider-logger-failure')jest.mocked(console.info).mockImplementation(line=>{if(JSON.parse(line).kind==='DIAGNOSTIC_PROVIDER_CLOSED')throw Error('MODELED_LOGGER_FAILURE');});
+      }
       if (scenario === "reader-close") {
-        const reader = startup.createDiagnosticStartupExpectation({
+        const reader = runtimeStartup.createDiagnosticStartupExpectation({
           activation: {
             expectedSourceSha: f.activation.expectedSourceSha!,
             expectedManifestSha256: f.activation.expectedManifestSha256!,
@@ -368,7 +390,7 @@ it.each([
         owner = reader;
         const token = await reader.read(),
           pair = reader.claimBoot(token!);
-        await startup.prepareDiagnosticBoot(pair.binding);
+        await runtimeStartup.prepareDiagnosticBoot(pair.binding);
         await pair.boot.activate();
         pair.boot.stop();
         await pair.boot.observeStopped();
@@ -405,7 +427,7 @@ it.each([
       if (scenario === "bad-config") process.env.STORAGE_PROVIDER = "disabled";
       if (scenario === "active-memory") process.env.AUTH_PERSISTENCE = "memory";
       if (scenario === "active-default") delete process.env.AUTH_PERSISTENCE;
-      owner = await startup.startDiagnosticRuntime({
+      owner = await runtimeStartup.startDiagnosticRuntime({
         activation: {
           expectedSourceSha: f.activation.expectedSourceSha!,
           expectedManifestSha256: f.activation.expectedManifestSha256!,
@@ -447,6 +469,11 @@ it.each([
           "cpu-clean",
           "cpu-stop-setup",
           "cpu-native-debt",
+          "provider-pending",
+          "provider-inspect-failure",
+          "provider-snapshot-failure",
+          "provider-logger-failure",
+          "provider-unknown",
         ].includes(scenario)
       ) {
         await until(() =>
@@ -504,6 +531,16 @@ it.each([
       expect(model.resourceLoads).toBe(1);
       expect(listen).toHaveBeenCalledTimes(1);
       expect((await get(port, "/api/v1/health")).status).toBe(200);
+      if(scenario.startsWith('provider-')){
+        // Real fixed promotion/stop composition and native zero-use provider owner;
+        // delayed settlement and inspection failures are explicit boundary models.
+        const frames=()=>jest.mocked(console.info).mock.calls.map(c=>JSON.parse(c[0])).filter(f=>f.kind==='DIAGNOSTIC_PROVIDER_CLOSED');
+        expect(frames()).toEqual([]);const stopping=owner.stop();void stopping.catch(()=>{});
+        if(scenario==='provider-pending'){await until(()=>providerEntered);expect(providerInspected).toBe(false);expect(frames()).toEqual([]);expect(model.resourceEnds).toBe(0);releaseGate();}
+        if(scenario==='provider-inspect-failure'){await expect(stopping).rejects.toThrow();expect(frames()).toEqual([]);expect(owner.snapshot().state).not.toBe('CLOSED');}
+        else {const receipt=await stopping;expect(owner.inspectClosure(receipt)).toBe('OWNED_DIAGNOSTIC_WAITING_CLOSED');expect(providerInspected).toBe(true);await owner.stop();const expected=scenario==='provider-snapshot-failure'||scenario==='provider-unknown'?0:1;expect(frames()).toHaveLength(expected);if(expected){expect(frames()[0]).toMatchObject({runId:root.envelope.runId,sourceSha:f.activation.expectedSourceSha,manifestSha256:f.activation.expectedManifestSha256,originalClosureInspected:true,scope:'PROVIDER_ONLY_NOT_APPLICATION_SQL_OR_REMOTE_ABSENCE',sdk:{total:0,put:0,head:0,get:0,delete:0,other:0,overflow:false,unknown:false}});}}
+        return;
+      }
       if(scenario.startsWith("routed-delete")){
         // Fixed application composition is real; native identity/SQL/context are
         // modeled here. Real PG/domain/race coverage lives in the SQL fixture.
@@ -696,7 +733,7 @@ it.each([
     } finally {
       releaseGate();
       if (owner) {
-        if(scenario==='cpu-stop-setup'||scenario==='cpu-native-debt')await owner.stop().catch(()=>{});
+        if(scenario==='cpu-stop-setup'||scenario==='cpu-native-debt'||scenario==='provider-inspect-failure')await owner.stop().catch(()=>{});
         else await owner.stop();
       }
       jest.restoreAllMocks();
