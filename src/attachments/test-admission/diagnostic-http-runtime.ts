@@ -718,6 +718,10 @@ function buildOriginalApplication(
           if (r2) {
             const r = await r2.observation.observeOriginalSettlement();
             r2.observation.inspectReceipt(r);
+            try {
+              const { emitDiagnosticProviderClosed } = require('./diagnostic-provider-closure') as typeof import('./diagnostic-provider-closure');
+              emitDiagnosticProviderClosed({runId:capsule.identity.runId,sourceSha:capsule.identity.sourceSha,manifestSha256:capsule.identity.manifestSha256},r2.observation.snapshot());
+            } catch { /* Provider-only observation cannot alter original stop/receipt outcomes. */ }
             uploadObservation?.confirmClosure(r);
           }
           if (uploads || finalizer) {
