@@ -132,7 +132,18 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
       const nativeRoles=['TIME_VERSION','FFMPEG_VERSION','FFPROBE_VERSION','SOURCE_PROBE','SOURCE_DECODE','NORMALIZE','OUTPUT_PROBE','OUTPUT_DECODE','THUMBNAIL','THUMBNAIL_DECODE'];
       const native=profiles.filter(r=>nativeRoles.includes(r.role));assert.equal(native.length,mode==='whole-profile'?10:9);assert.deepEqual(native.map(r=>r.role),nativeRoles.slice(0,native.length));
       const observations=profiles.filter(r=>['VIDEO_ADMISSION_CONSTRUCTION','VIDEO_JOB_STARTUP'].includes(r.role));
-      assert.deepEqual(observations.map(r=>r.role),['VIDEO_ADMISSION_CONSTRUCTION','VIDEO_JOB_STARTUP']);assert.equal(profiles.length,worker.length+native.length+observations.length);
+      assert.deepEqual(observations.map(r=>r.role),['VIDEO_ADMISSION_CONSTRUCTION','VIDEO_JOB_STARTUP']);
+      const lazy=profiles.filter(r=>r.role==='VIDEO_LAZY_OBSERVER_CONSTRUCTION'),existing=profiles.filter(r=>r.role!=='VIDEO_LAZY_OBSERVER_CONSTRUCTION');
+      // Retain the exact original worker/native/startup inventory; only four finite lazy slots can add records.
+      assert.equal(existing.length,worker.length+native.length+observations.length);assert.equal(profiles.length,existing.length+lazy.length);
+      assert.deepEqual(lazy.map(r=>r.construction.sequence),mode==='whole-profile'?[6,7,8,9]:[6,7,8]);
+      for(const construction of lazy){
+        const {kind,sequence}=construction.construction;
+        assert.deepEqual(Object.keys(construction.construction).sort(),['kind','sequence']);assert.equal(kind,nativeRoles[sequence]);
+        assert.equal(construction.outcome,'OBSERVATION_COMPLETE');assert.equal(construction.originalClosureObserved,false);assert.equal(construction.archiveObservation,'NOT_APPLICABLE');
+        assert.deepEqual(construction.phases.map(p=>p.phase),['LAZY_FACTORY','INVOCATION_PREPARATION']);assert.equal(Object.hasOwn(construction,'gate'),false);
+        assert.ok(profiles.indexOf(construction)>profiles.indexOf(native[sequence-1]));assert.ok(profiles.indexOf(construction)<profiles.indexOf(native[sequence]));
+      }
       const expectedStartup={VIDEO_ADMISSION_CONSTRUCTION:['OPTIONS_AND_OBSERVER_LOAD','NORMALIZE_CONSTRUCTOR','TIME_VERSION_CONSTRUCTOR','FFMPEG_VERSION_CONSTRUCTOR','FFPROBE_VERSION_CONSTRUCTOR','SOURCE_PROBE_CONSTRUCTOR','SOURCE_DECODE_CONSTRUCTOR','BINDING_CONSTRUCTION'],VIDEO_JOB_STARTUP:['WORKER_PREPARE','WAIT_SOURCE_VALIDATED','SOURCE_RESOURCE_CHECKS','SOURCE_HASH','NATIVE_ADMISSION_CONSTRUCTION']};
       for(const observation of observations){assert.equal(observation.outcome,'OBSERVATION_COMPLETE');assert.equal(observation.originalClosureObserved,false);assert.equal(observation.archiveObservation,'NOT_APPLICABLE');assert.deepEqual(observation.phases.map(p=>p.phase),expectedStartup[observation.role]);assert.ok(profiles.indexOf(observation)<profiles.indexOf(native[0]));}
       native.forEach((r,i)=>{const failed=mode!=='whole-profile'&&i===8;assert.equal(r.outcome,failed?'FOREGROUND_FAILURE':'COMMAND_SUCCESS_ORIGINAL_CLOSED');assert.equal(r.originalClosureObserved,!failed);if(failed)assert.equal(r.phases.at(-1).phase,'COMMAND_ADMISSION');assert.equal(r.archiveObservation,i===0?'NOT_APPLICABLE':i===1?'VERIFIED_NOW':'REUSED');});
