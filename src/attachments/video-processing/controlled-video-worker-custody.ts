@@ -1,3 +1,4 @@
+import { createOwnedPreflightScratch } from "./owned-preflight-scratch";
 import { createParentObservedProfile, isExactDiagnosticTest, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { createHash } from "node:crypto";
 import { open, mkdtemp, rm, realpath, lstat } from "node:fs/promises";
@@ -83,6 +84,7 @@ function limit(value: unknown, original: number): number {
   return value;
 }
 interface Facts {
+  preflightReads: ReturnType<typeof createOwnedPreflightScratch>;
   profile?: ParentObservedProfile;
   handle: ControlledWorkerInvocation;
   input: Buffer;
@@ -163,6 +165,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
   }
   function complete(f: Facts) {
     if (f.receipt) return;
+    if (!f.preflightReads.close()) return;
     f.receipt = Object.freeze({}) as ControlledWorkerClosure;
     f.resolve(f.receipt);
     if (busy === f) busy = undefined;
@@ -202,25 +205,26 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         !(st.mode & 0o111))
     )
       throw unavailable();
-    const digest = createHash("sha256"),
-      buffer = Buffer.alloc(Math.min(1048576, st.size));
-    let at = 0;
-    while (at < st.size) {
+    const digest = createHash("sha256");
+    await f.preflightReads.run(Math.min(1048576, st.size), async buffer => {
+      let at = 0;
+      while (at < st.size) {
+        check(f);
+        const { bytesRead } = await h.read(
+          buffer,
+          0,
+          Math.min(buffer.length, st.size - at),
+          at,
+        );
+        check(f);
+        if (!bytesRead) throw unavailable();
+        digest.update(buffer.subarray(0, bytesRead));
+        at += bytesRead;
+      }
+      const extra = await h.read(buffer, 0, 1, at);
       check(f);
-      const { bytesRead } = await h.read(
-        buffer,
-        0,
-        Math.min(buffer.length, st.size - at),
-        at,
-      );
-      check(f);
-      if (!bytesRead) throw unavailable();
-      digest.update(buffer.subarray(0, bytesRead));
-      at += bytesRead;
-    }
-    const extra = await h.read(buffer, 0, 1, at);
-    check(f);
-    if (extra.bytesRead || digest.digest("hex") !== pin) throw unavailable();
+      if (extra.bytesRead || digest.digest("hex") !== pin) throw unavailable();
+    });
     return h;
   }
   async function cleanup(f: Facts) {
@@ -695,6 +699,7 @@ function createWorkerCustody(raw: ControlledWorkerStartup, whole: boolean) {
         resolve = r;
       });
       const f: Facts = {
+        preflightReads: createOwnedPreflightScratch(),
         handle,
         input: Buffer.from(input),
         options: { ...o, deadline } as unknown as ControlledWorkerPreparation,

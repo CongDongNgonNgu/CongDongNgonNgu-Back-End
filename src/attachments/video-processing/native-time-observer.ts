@@ -1,3 +1,4 @@
+import { createOwnedPreflightScratch } from "./owned-preflight-scratch";
 import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { verifyJobArchives } from "./job-archival-verification";
 import { strictNativeRootCpuObservation, type NativeRootCpuObservation, strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
@@ -63,6 +64,7 @@ function deferred<T>() {
 interface Challenge { nonce: string; clockUs: number; guardUs: number; receivedAt: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
+  preflightReads: ReturnType<typeof createOwnedPreflightScratch>;
   profile?: ParentObservedProfile;
   state: NativeTimeState;
   began: number;
@@ -168,6 +170,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
     if (f.state === "CLOSED") return true;
     if (f.state === "UNKNOWN") return false;
     if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
+    if (!f.preflightReads.close()) return false;
     const receipt = Object.freeze({}) as NativeTimeClosure;
     receipts.set(receipt, { facts: f, kind: closureKind });
     f.state = "CLOSED";
@@ -403,17 +406,22 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
         if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
         return buffer.subarray(0, size);
       }
-      const hash = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, info.size + 1)), chunks: Buffer[] = [];
+      const hash = createHash("sha256"), chunks: Buffer[] = [];
       let size = 0;
-      for (;;) {
-        live(f);
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
-        if (!bytesRead) break;
-        size += bytesRead;
-        if (size > maximum) return unavailable();
-        hash.update(buffer.subarray(0, bytesRead));
-        if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
-      }
+      const read = async (buffer: Buffer) => {
+        for (;;) {
+          live(f);
+          const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > maximum) return unavailable();
+          hash.update(buffer.subarray(0, bytesRead));
+          if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+        }
+      };
+      const capacity = Math.min(1048576, info.size + 1);
+      if (expected && !retainBytes) await f.preflightReads.run(capacity, read);
+      else await read(Buffer.alloc(capacity));
       if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
       return expected && !retainBytes ? Buffer.alloc(0) : Buffer.concat(chunks);
     } finally {
@@ -505,6 +513,7 @@ function createFixedVersionObserver(configuration: NativeTimeObserverConfigurati
       if (!(raw.signal instanceof AbortSignal) || raw.signal.aborted || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline) || raw.deadline <= now ||
           typeof raw.admitBroker !== "function" || typeof raw.admitCommand !== "function") return unavailable();
       const f: Facts = {
+        preflightReads: createOwnedPreflightScratch(),
         state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000),
         admittedDeadline: Math.min(raw.deadline, now + 15000),
         admitBroker: raw.admitBroker as NativeTimePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeTimePreparation["admitCommand"],
