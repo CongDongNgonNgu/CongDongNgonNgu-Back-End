@@ -14,6 +14,10 @@ struct child_record {
 };
 static struct child_record children[LIMIT];
 static size_t count;
+/* Process-private stream identity only; child contents are freshly read every loop. */
+static int child_hint_fd = -1;
+static pid_t child_hint_owner;
+static bool child_hint_closed;
 static bool stopped, root_reaped, root_ok;
 static int root_code = -1, root_signal;
 static const char *root_class = "UNOBSERVED";
@@ -35,16 +39,22 @@ static void add(pid_t pid) {
 }
 
 static void discover(void) {
-  char path[96], data[8192];
-  int n = snprintf(path, sizeof path, "/proc/self/task/%ld/children", (long)getpid());
-  if (n < 0 || (size_t)n >= sizeof path) unknown("HINT_PATH");
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) unknown("HINT_OPEN");
+  char data[8192];
+  if (child_hint_closed) unknown("HINT_CLOSED");
+  pid_t self = getpid();
+  if (child_hint_fd < 0) {
+    char path[96];
+    int n = snprintf(path, sizeof path, "/proc/self/task/%ld/children", (long)self);
+    if (n < 0 || (size_t)n >= sizeof path) unknown("HINT_PATH");
+    child_hint_owner = self;
+    child_hint_fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (child_hint_fd < 0) unknown("HINT_OPEN");
+  } else if (child_hint_owner != self) unknown("HINT_OWNER");
   ssize_t bytes;
   do {
-    bytes = read(fd, data, sizeof data - 1);
+    bytes = pread(child_hint_fd, data, sizeof data - 1, 0);
   } while (bytes < 0 && errno == EINTR);
-  if (close(fd) != 0 || bytes < 0 || bytes == (ssize_t)sizeof data - 1) unknown("HINT_READ");
+  if (bytes < 0 || bytes == (ssize_t)sizeof data - 1) unknown("HINT_READ");
   data[bytes] = '\0';
   char *cursor = data;
   while (*cursor) {
@@ -119,6 +129,18 @@ static bool no_children(void) {
   if (r < 0) unknown("FINAL_WAIT");
   return false;
   /* si_pid==0 is LIVE children, not ECHILD. */
+}
+
+/* Called only by the final terminal branch, after root/EOF/ECHILD qualification. */
+static void close_child_hint(void) {
+  if (child_hint_fd < 0) return;
+  if (child_hint_owner != getpid()) unknown("HINT_OWNER");
+  if (!no_children()) unknown("HINT_CLOSE_LIVE");
+  int original = child_hint_fd;
+  child_hint_fd = -1;
+  child_hint_closed = true;
+  /* Never retry an uncertain close or reuse its numeric descriptor. */
+  if (close(original) != 0) unknown("HINT_READ");
 }
 
 static void stop_original(void) {

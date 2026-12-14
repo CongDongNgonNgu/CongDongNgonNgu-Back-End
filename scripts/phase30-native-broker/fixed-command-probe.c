@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
     bool empty = no_children();
     if (empty && root_reaped && out_eof && err_eof) {
       if (!stopped && ((!root_ok && strcmp(mode, "nonzero-root") != 0) || out_size != 1 || err_size != 1)) unknown("COMMAND_RESULT_FAILED");
+      close_child_hint();
       result(stopped ? "STOPPED_FIXTURE_REAPED" : "FIXED_COMMAND_REAPED");
       return 0;
     }
