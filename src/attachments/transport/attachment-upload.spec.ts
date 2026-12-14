@@ -29,6 +29,25 @@ describe("bounded raw upload intake", () => {
     expect(result).toBe("consumed");
     expect(await readdir(root)).toEqual([]);
   });
+  it("observes only the first validated chunk and complete spool before consumption without changing bytes", async () => {
+    const events: string[] = [];
+    await withAttachmentUpload(Readable.from([Buffer.from("a"), Buffer.from("bc")]), 3,
+      async file => { events.push("consume"); expect(file.sizeBytes).toBe(3); },
+      { temporaryRoot: root, onProgress: stage => events.push(stage) });
+    expect(events).toEqual(["FIRST_CHUNK", "COMPLETE", "consume"]);
+    const rejected: string[] = [];
+    await expect(withAttachmentUpload(Readable.from([Buffer.from("abcd")]), 3, async () => {},
+      { temporaryRoot: root, onProgress: stage => rejected.push(stage) })).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+    expect(rejected).toEqual([]);
+    await expect(withAttachmentUpload(Readable.from([Buffer.from("ab")]), 3, async () => {},
+      { temporaryRoot: root, onProgress: stage => rejected.push(stage) })).rejects.toMatchObject({ code: "INTEGRITY" });
+    expect(rejected).toEqual(["FIRST_CHUNK"]);
+    await expect(withAttachmentUpload(Readable.from([Buffer.from("abcd")]), 3, async () => {},
+      { temporaryRoot: root, onProgress: () => { throw Error("telemetry"); } })).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+    await expect(withAttachmentUpload(Readable.from([Buffer.from("abc")]), 3, async () => "unchanged",
+      { temporaryRoot: root, onProgress: () => { throw Error("telemetry"); } })).resolves.toBe("unchanged");
+    expect(await readdir(root)).toEqual([]);
+  });
   it.each([
     [Buffer.from("short"), "INTEGRITY"],
     [Buffer.from("synthetic bytes longer"), "LIMIT_EXCEEDED"],

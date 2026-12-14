@@ -481,10 +481,11 @@ function buildOriginalApplication(
         processors,
       ),
       managers = diagnosticServiceManagers(authority);
-    // Read-only diagnostics only for explicit replay families; never an execution grant.
-    if (d.operations.some(op => op.kind === "UPLOAD" && op.creatorAttemptKey !== undefined)) {
+    // Read-only diagnostics for finite approved uploads; never an execution grant.
+    if (d.operations.some(op => op.kind === "UPLOAD")) {
       const originalProvider = r2.observation, originalActive = composition.active;
       uploadObservation = createDiagnosticUploadObservation({
+        progress: true,
         identity: { ...capsule.identity, deploymentId: d.deploymentId },
         identify(context) {
           try { return inspectReplayContext.call(managers.replays, context, originalActive); }
@@ -511,6 +512,7 @@ function buildOriginalApplication(
         controlled: managers.source,
         controlledReplays: managers.replays,
         diagnosticAuthority: authority,
+        diagnosticProgress: (context, stage) => uploadObservation?.progress(context, stage),
       },
     );
     finalizer = new AttachmentFinalizeService(
