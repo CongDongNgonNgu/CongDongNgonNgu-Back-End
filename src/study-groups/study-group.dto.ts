@@ -4,6 +4,8 @@ import {
   IsIn,
   IsArray,
   ArrayMaxSize,
+  ArrayUnique,
+  ValidateIf,
   IsInt,
   IsOptional,
   IsString,
@@ -56,6 +58,10 @@ export class ConnectedPartnerInvitationDto {
   @IsUUID("4") partnerUserId!: string;
 }
 export class StudyGroupTextDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4 })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray() @ArrayMaxSize(4) @ArrayUnique() @IsUUID('4', {each:true})
+  attachmentIds?: string[];
   @ApiPropertyOptional({ type: String, nullable: true, minLength: 0, maxLength: 4000 })
   @IsOptional() @Transform(trim) @IsString() @Length(0, 4000) body?: string;
   @ApiPropertyOptional({ type: String, nullable: true, format: 'uuid' })

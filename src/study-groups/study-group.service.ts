@@ -1,3 +1,10 @@
+import type { SqlClient } from '../common/sql.port';
+import { bindNewParent, AttachmentBindingError } from '../attachments/binding/attachment-binding';
+import { authorizeBoundParent, AttachmentAuthorizationError, opaqueAttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
+import { selectAttachmentMetadata } from '../attachments/access/attachment-access';
+import { AttachmentPolicyError, type AttachmentFormat, type parseAttachmentCapabilities } from '../attachments/attachment-policy';
+import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
+import { attachmentHttpError } from '../attachments/http/attachment-errors';
 import { randomBytes as randomCursorBytes } from 'node:crypto';
 import { GroupSyncCursor } from './group-sync-cursor';
 import {
@@ -22,6 +29,7 @@ import type {
   MembershipRow,
   MemberResponse,
   TextResponse,
+  GroupTextAttachment,
   ReportResponse,
   InvitationResponse,
 } from "./study-group.types";
@@ -48,11 +56,14 @@ import {
 @Injectable()
 export class StudyGroupService {
   private readonly syncCursors: GroupSyncCursor;
+  private readonly attachmentFormats: readonly AttachmentFormat[];
   constructor(
     readonly pool: Pool,
     private readonly contexts?: MessageContextResolver,
     cursors?: GroupSyncCursor,
+    capability?: ReturnType<typeof parseAttachmentCapabilities>,
   ) {
+    this.attachmentFormats = capability?.enabled === true ? (['IMAGE','VIDEO','TEXT'] as const).filter(format => capability[format.toLowerCase() as 'image' | 'video' | 'text'] === true) : [];
     this.syncCursors =
       cursors ?? new GroupSyncCursor(randomCursorBytes(32).toString('hex'));
   }
@@ -396,7 +407,7 @@ export class StudyGroupService {
     return this.scoped(
       actorId,
       groupId,
-      false,
+      this.attachmentFormats.length > 0,
       undefined,
       async (client, _group, current) => {
         const result = await client.query<TextRow>(
@@ -405,72 +416,55 @@ export class StudyGroupService {
           [groupId, current.role !== 'MEMBER'],
         );
         return paginate(
-          await this.projectTexts(actorId, result.rows),
+          await this.projectTexts(actorId, result.rows, client, groupId),
           page,
         );
       },
     );
   }
   async createText(actorId: string, groupId: string, input: GroupTextInput) {
-    const payload = normalizeGroupText(input);
-    return this.scoped(
-      actorId,
-      groupId,
-      true,
-      'TEXT',
-      async (client, _group, current) => {
+    const payload = normalizeGroupText(input), ids = payload.attachmentIds ?? [];
+    try {
+      return await this.scoped(actorId, groupId, true, 'TEXT', async (client, _group, current) => {
         if (payload.clientMessageId) {
-          const existing = (
-            await client.query<TextRow>(
-              'SELECT t.*,u.display_name FROM study_group_texts t JOIN users u ON u.id=t.author_user_id WHERE t.group_id=$1 AND t.author_user_id=$2 AND t.client_message_id=$3',
-              [groupId, actorId, payload.clientMessageId],
-            )
-          ).rows[0];
+          const existing = (await client.query<TextRow>(
+            'SELECT t.*,u.display_name FROM study_group_texts t JOIN users u ON u.id=t.author_user_id WHERE t.group_id=$1 AND t.author_user_id=$2 AND t.client_message_id=$3',
+            [groupId, actorId, payload.clientMessageId],
+          )).rows[0];
           if (existing) {
-            if (
-              existing.body !== payload.body ||
-              (existing.context_type ?? null) !==
-                (payload.context?.type ?? null) ||
-              (existing.context_id ?? null) !== (payload.context?.id ?? null)
-            )
-              throw new StudyGroupFailure(
-                'GROUP_SEND_CONFLICT',
-                409,
-                'Client message ID was already used',
-              );
+            if (existing.body !== payload.body || (existing.context_type ?? null) !== (payload.context?.type ?? null) || (existing.context_id ?? null) !== (payload.context?.id ?? null) || JSON.stringify(existing.original_attachment_ids ?? []) !== JSON.stringify(ids))
+              throw new StudyGroupFailure('GROUP_SEND_CONFLICT',409,'Client message ID was already used');
             if (existing.hidden_at && current.role === 'MEMBER') unavailable();
-            return this.projectText(actorId, existing);
+            // Retry observes current references only; the original IDs never rebind.
+            return this.projectText(actorId, existing, client, groupId);
           }
         }
-        const context = payload.context
-          ? await this.contexts?.resolve(actorId, payload.context)
-          : null;
-        if (payload.context && context?.availability !== 'AVAILABLE')
-          throw new StudyGroupFailure(
-            'GROUP_CONTEXT_UNAVAILABLE',
-            404,
-            'Learning context is unavailable',
-          );
+        if (ids.length && !this.attachmentFormats.length) throw new AttachmentInitiationUnavailable();
+        const context = payload.context ? await this.contexts?.resolve(actorId, payload.context) : null;
+        if (payload.context && context?.availability !== 'AVAILABLE') throw new StudyGroupFailure('GROUP_CONTEXT_UNAVAILABLE',404,'Learning context is unavailable');
         await this.checkGroupCap(client, groupId, 'study_group_texts');
-        const inserted = (
-          await client.query<TextRow>(
-            'INSERT INTO study_group_texts(group_id,author_user_id,body,client_message_id,context_type,context_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
-            [
-              groupId,
-              actorId,
-              payload.body,
-              payload.clientMessageId,
-              payload.context?.type ?? null,
-              payload.context?.id ?? null,
-            ],
-          )
-        ).rows[0];
-        return this.projectText(actorId, {
-          ...inserted,
-          display_name: current.display_name,
-        });
-      },
-    );
+        const insert = async (tx: SqlClient) => {
+          const columns = ids.length ? ',original_attachment_ids' : '', parameter = ids.length ? ',$7::uuid[]' : '';
+          const values: unknown[] = [groupId,actorId,payload.body,payload.clientMessageId,payload.context?.type ?? null,payload.context?.id ?? null];
+          if (ids.length) values.push(ids);
+          return (await tx.query<TextRow>('INSERT INTO study_group_texts(group_id,author_user_id,body,client_message_id,context_type,context_id'+columns+') VALUES($1,$2,$3,$4,$5,$6'+parameter+') RETURNING *',values)).rows[0];
+        };
+        let inserted: TextRow;
+        if (ids.length) {
+          const created = await bindNewParent(client,actorId,ids,async tx => {
+            const result = await insert(tx);
+            return {parent:{kind:'STUDY_GROUP' as const,groupId,textId:result.id},result};
+          });
+          const formats = (await client.query<{format:AttachmentFormat}>('SELECT format FROM attachments WHERE id=ANY($1::uuid[])',[ids])).rows;
+          if (formats.length !== ids.length || formats.some(row => !this.attachmentFormats.includes(row.format))) throw opaqueAttachmentAuthorizationError();
+          inserted = created.result;
+        } else inserted = await insert(client);
+        return this.projectText(actorId,{...inserted,display_name:current.display_name},client,groupId);
+      });
+    } catch (error) {
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
+      throw error;
+    }
   }
 
   async syncTexts(
@@ -482,7 +476,7 @@ export class StudyGroupService {
     return this.scoped(
       actorId,
       groupId,
-      false,
+      this.attachmentFormats.length > 0,
       undefined,
       async (client, group, current) => {
         const before = query.cursor
@@ -541,7 +535,7 @@ export class StudyGroupService {
           query.limit,
         );
         return {
-          items: await this.projectTexts(actorId, selected),
+          items: await this.projectTexts(actorId, selected, client, groupId),
           stillVisibleIds,
           hiddenIds,
           cursor,
@@ -719,6 +713,8 @@ export class StudyGroupService {
   private async projectTexts(
     actorId: string,
     rows: TextRow[],
+    client?: PoolClient,
+    groupId?: string,
   ): Promise<TextResponse[]> {
     const references = rows.map((row) =>
       row.context_type && row.context_id
@@ -730,14 +726,17 @@ export class StudyGroupService {
       : references.map((reference) =>
           reference ? { availability: 'UNAVAILABLE' as const } : null,
         );
-    return rows.map((row, index) => ({
+    return Promise.all(rows.map(async (row, index) => ({
       ...this.textResponse(row),
       context: cards[index],
-    }));
+      ...(client && groupId && this.attachmentFormats.length ? {attachments:await this.attachmentReferences(client,actorId,groupId,row.id)} : {}),
+    })));
   }
   private async projectText(
     actorId: string,
     row: TextRow,
+    client?: PoolClient,
+    groupId?: string,
   ): Promise<TextResponse> {
     const context =
       row.context_type && row.context_id
@@ -748,10 +747,24 @@ export class StudyGroupService {
         : null;
     return {
       ...this.textResponse(row),
+      ...(client && groupId && this.attachmentFormats.length ? {attachments:await this.attachmentReferences(client,actorId,groupId,row.id)} : {}),
       context:
         context ?? (row.context_id ? { availability: 'UNAVAILABLE' } : null),
     };
   }
+  // Parent references only; full attachment routes keep their own rates/egress.
+  // Caller holds ordered UPDATE account/group locks before these attachment locks.
+  private async attachmentReferences(client: PoolClient, actor: string, groupId: string, textId: string): Promise<GroupTextAttachment[]> {
+    try {
+      await authorizeBoundParent(client,actor,{kind:'STUDY_GROUP',groupId,textId});
+      const bindings = (await client.query<{attachment_id:string;position:number}>("SELECT b.attachment_id,b.position FROM attachment_bindings b JOIN attachments a ON a.id=b.attachment_id WHERE b.scope_id=$1 AND b.group_text_id=$2 AND b.removed_at IS NULL AND a.state='READY' AND a.first_bound_at IS NOT NULL ORDER BY b.attachment_id LIMIT 5 FOR SHARE OF b",[groupId,textId])).rows;
+      if (bindings.length > 4) throw opaqueAttachmentAuthorizationError();
+      const refs: {position:number;value:GroupTextAttachment}[]=[];
+      for(const binding of bindings){const metadata=await selectAttachmentMetadata(client,actor,binding.attachment_id);if(this.attachmentFormats.includes(metadata.format))refs.push({position:binding.position,value:{id:metadata.id,format:metadata.format,caption:metadata.caption,alt:metadata.alt}});}
+      return refs.sort((a,b)=>a.position-b.position).map(row=>row.value);
+    } catch(error){if(error instanceof AttachmentAuthorizationError)return [];throw error;}
+  }
+
   private textResponse(row: TextRow): TextResponse {
     return {
       id: row.id,
@@ -844,6 +857,7 @@ export class StudyGroupService {
 }
 
 interface TextRow {
+  original_attachment_ids?: string[];
   sequence:string;
   context_type:'LIBRARY_RESOURCE'|'COMMUNITY_POST'|null;
   context_id:string|null;
