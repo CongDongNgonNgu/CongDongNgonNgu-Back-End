@@ -1,3 +1,5 @@
+import { PostgresCorrectionsRepository } from '../../src/corrections/postgres-corrections.repository';
+import { PostgresCommunityRepository } from '../../src/community/postgres-community.repository';
 ﻿import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
@@ -355,5 +357,72 @@ describe("Phase30 internal atomic initial binding", () => {
         )
       ).rows,
     ).toEqual([{ attachment_id: id, group_text_id: text, position: 0 }]);
+  });
+  function actualPost(ids: string[], formats: ('TEXT' | 'IMAGE' | 'VIDEO')[] = ['TEXT'], visibility: 'PUBLIC' | 'PRIVATE' = 'PRIVATE') {
+    return new PostgresCommunityRepository(db.pool).createPost({ authorUserId: actor, targetLanguageCode: 'en', postType: 'DISCUSSION', content: 'Actual Community create transaction', cefrLevel: null, topic: null, visibility, createdAt: new Date(), attachmentIds: ids, permittedAttachmentFormats: formats });
+  }
+  it('actual Community create binds ordered IDs and projects only current public safe fields', async () => {
+    const ids = [await ready({visibility:'PUBLIC'}), await ready({visibility:'PUBLIC'})].sort().reverse();
+    const created = await actualPost(ids, ['TEXT'], 'PUBLIC'), repository = new PostgresCommunityRepository(db.pool);
+    const projected = await repository.listPostAttachments(created.id, null, ['TEXT']);
+    expect(projected).toEqual(ids.map(id => ({id, format:'TEXT', caption:'', alt:''})));
+    expect(JSON.stringify(projected)).not.toMatch(/filename|expiresAt|locator|sha256|uploader|scope/);
+    expect(await repository.listPostAttachments(created.id, other, ['TEXT'])).toEqual(projected);
+    expect(await repository.listPostAttachments(created.id, null, ['IMAGE'])).toEqual([]);
+    await db.pool.query("UPDATE community_posts SET moderation_state='HIDDEN' WHERE id=$1", [created.id]);
+    expect(await repository.listPostAttachments(created.id, null, ['TEXT'])).toEqual([]);
+  });
+  it('actual create preserves the four-attachment bound and rejects a fifth before parent mutation', async () => {
+    const ids=[];for(let n=0;n<4;n++)ids.push(await ready());
+    const created=await actualPost(ids), repository=new PostgresCommunityRepository(db.pool);
+    expect((await repository.listPostAttachments(created.id,actor,['TEXT'])).map(row=>row.id)).toEqual(ids);
+    await expect(actualPost([...ids,randomUUID()])).rejects.toMatchObject({code:'ATTACHMENT_BINDING_CONFLICT'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(1);
+  });
+  it('actual Community create private binding does not leak to anonymous or another actor', async () => {
+    const id=await ready(), created=await actualPost([id]), repository=new PostgresCommunityRepository(db.pool);
+    expect((await repository.listPostAttachments(created.id, actor, ['TEXT'])).map(row=>row.id)).toEqual([id]);
+    expect(await repository.listPostAttachments(created.id, null, ['TEXT'])).toEqual([]);
+    expect(await repository.listPostAttachments(created.id, other, ['TEXT'])).toEqual([]);
+  });
+  it('actual Community binding failure rolls back inserted parent and every earlier binding', async () => {
+    const own=await ready(), foreign=await ready({owner:other});
+    await expect(actualPost([own,foreign])).rejects.toMatchObject({code:'ATTACHMENT_UNAVAILABLE'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[own])).rows[0].first_bound_at).toBeNull();
+  });
+  it('format capability denial rolls back both parent and completed binding mutations', async () => {
+    const id=await ready();await expect(actualPost([id],['IMAGE'])).rejects.toMatchObject({code:'ATTACHMENT_UNAVAILABLE'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
+
+
+  const specializedInput = () => ({authorUserId:actor,targetLanguageCode:'en',content:'Synthetic question',parentContent:'Synthetic context',originalText:'I has a book.',correctionIntent:'GRAMMAR' as const,context:'Synthetic context',cefrLevel:null,topic:null,visibility:'PRIVATE' as const,createdAt:new Date(),permittedAttachmentFormats:['TEXT'] as const});
+  for (const kind of ['QUESTION','CORRECTION_REQUEST'] as const) {
+    it('atomically binds ordered attachments for '+kind+' without changing canonical text', async () => {
+      const ids=[await ready({postType:kind}),await ready({postType:kind})], repo=new PostgresCorrectionsRepository(db.pool), input={...specializedInput(),attachmentIds:ids};
+      const created=kind==='QUESTION'?await repo.createQuestion(input):await repo.createCorrectionRequest(input);
+      const result='post' in created?created.post:created;
+      const bindings=await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 ORDER BY position',[result.id]);
+      expect(bindings.rows.map(row=>row.attachment_id)).toEqual(ids);
+      expect(result.content).toBe(kind==='QUESTION'?input.content:input.parentContent);
+      if('correction' in created) expect(created.correction.originalText).toBe(input.originalText);
+    });
+  }
+  it('rolls back the specialized parent and binding when correction extension insertion fails', async () => {
+    const id=await ready({postType:'CORRECTION_REQUEST'}), repo=new PostgresCorrectionsRepository(db.pool);
+    await expect(repo.createCorrectionRequest({...specializedInput(),attachmentIds:[id],originalText:null as unknown as string})).rejects.toThrow();
+    expect((await db.pool.query('SELECT id FROM community_posts WHERE author_user_id=$1',[actor])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE attachment_id=$1',[id])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
+  it('rolls back a specialized question when a format capability denies its bound file', async () => {
+    const id=await ready({postType:'QUESTION'}), repo=new PostgresCorrectionsRepository(db.pool);
+    await expect(repo.createQuestion({...specializedInput(),attachmentIds:[id],permittedAttachmentFormats:[]})).rejects.toThrow();
+    expect((await db.pool.query('SELECT id FROM community_posts WHERE author_user_id=$1',[actor])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
   });
 });

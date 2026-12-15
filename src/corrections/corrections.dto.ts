@@ -1,6 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type, Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  ValidateIf,
   IsInt,
   IsOptional,
   IsString,
@@ -11,7 +15,17 @@ import {
   Min,
 } from 'class-validator';
 
-export class CreateCorrectionRequestDto {
+class SpecializedAttachmentInputDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Ordered READY attachments bound atomically with the new Community parent' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  attachmentIds?: string[];
+}
+
+export class CreateCorrectionRequestDto extends SpecializedAttachmentInputDto {
   @ApiProperty({ type: String, minLength: 2, maxLength: 35 })
   @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() : value)
   @IsString()
@@ -53,7 +67,7 @@ export class CreateCorrectionRequestDto {
   visibility?: string;
 }
 
-export class CreateQuestionDto {
+export class CreateQuestionDto extends SpecializedAttachmentInputDto {
   @ApiProperty({ type: String, minLength: 2, maxLength: 35 })
   @Transform(({ value }) => typeof value === 'string' ? value.trim().toLowerCase() : value)
   @IsString()

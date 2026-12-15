@@ -41,7 +41,12 @@ export class CorrectionsRepositoryConflictError extends Error {
   }
 }
 
-export interface CreateCorrectionRequestRepositoryInput {
+interface SpecializedAttachmentCreateOptions {
+  attachmentIds?: readonly string[];
+  permittedAttachmentFormats?: readonly import('../attachments/attachment-policy').AttachmentFormat[];
+}
+
+export interface CreateCorrectionRequestRepositoryInput extends SpecializedAttachmentCreateOptions {
   authorUserId: string;
   targetLanguageCode: string;
   parentContent: string;
@@ -54,7 +59,7 @@ export interface CreateCorrectionRequestRepositoryInput {
   createdAt: Date;
 }
 
-export interface CreateQuestionRepositoryInput {
+export interface CreateQuestionRepositoryInput extends SpecializedAttachmentCreateOptions {
   authorUserId: string;
   targetLanguageCode: string;
   content: string;
@@ -162,6 +167,8 @@ export class InMemoryCorrectionsRepository implements CorrectionsRepository {
       authorUserId: input.authorUserId,
       targetLanguageCode: input.targetLanguageCode,
       postType: 'CORRECTION_REQUEST',
+      attachmentIds: input.attachmentIds,
+      permittedAttachmentFormats: input.permittedAttachmentFormats,
       content: input.parentContent,
       cefrLevel: input.cefrLevel,
       topic: input.topic,
@@ -189,6 +196,8 @@ export class InMemoryCorrectionsRepository implements CorrectionsRepository {
       authorUserId: input.authorUserId,
       targetLanguageCode: input.targetLanguageCode,
       postType: 'QUESTION',
+      attachmentIds: input.attachmentIds,
+      permittedAttachmentFormats: input.permittedAttachmentFormats,
       content: input.content,
       cefrLevel: input.cefrLevel,
       topic: input.topic,
