@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
+import { createHmac } from 'node:crypto';
 import {
   buildPayOsCreatePaymentPayload,
   PayOsMembershipPaymentProvider,
@@ -34,6 +35,22 @@ function response(body: unknown, status = 200) {
   };
 }
 
+function signedCheckout(body: string, overrides: Record<string, unknown> = {}, envelope: Record<string, unknown> = {}) {
+  const request = JSON.parse(body) as { orderCode: number };
+  const data: Record<string, unknown> = {
+    orderCode: request.orderCode,
+    paymentLinkId: 'payment-link-123',
+    checkoutUrl: 'https://pay.payos.vn/web/abc',
+    amount: 125000,
+    currency: 'VND',
+    status: 'PENDING',
+    ...overrides,
+  };
+  const canonical = Object.keys(data).sort().map((key) => `${key}=${data[key] ?? ''}`).join('&');
+  const signature = createHmac('sha256', 'test-checksum-key').update(canonical).digest('hex');
+  return { code: '00', desc: 'success', data, signature, ...envelope };
+}
+
 describe('PayOsMembershipPaymentProvider', () => {
   it('builds the documented sorted five-field HMAC signature without contacting PayOS', () => {
     const payload = buildPayOsCreatePaymentPayload(input, 'test-checksum-key', 123456789012);
@@ -54,17 +71,7 @@ describe('PayOsMembershipPaymentProvider', () => {
     const provider = new PayOsMembershipPaymentProvider(config({
       fetcher: async (url, init) => {
         calls.push({ url, init });
-        return response({
-          code: '00',
-          desc: 'success',
-          success: true,
-          data: {
-            paymentLinkId: 'payment-link-123',
-            checkoutUrl: 'https://pay.payos.vn/web/abc',
-            amount: 125000,
-            currency: 'VND',
-          },
-        });
+        return response(signedCheckout(init.body, {}, { success: true }));
       },
     }));
 
@@ -87,20 +94,7 @@ describe('PayOsMembershipPaymentProvider', () => {
   it('accepts the documented create-link envelope without a webhook success flag', async () => {
     const provider = new PayOsMembershipPaymentProvider(config({
       fetcher: async (_url, init) => {
-        const request = JSON.parse(init.body) as { orderCode: number };
-        return response({
-          code: '00',
-          desc: 'success',
-          data: {
-            orderCode: request.orderCode,
-            paymentLinkId: 'payment-link-123',
-            checkoutUrl: 'https://pay.payos.vn/web/abc',
-            amount: 125000,
-            currency: 'VND',
-            status: 'PENDING',
-          },
-          signature: 'synthetic-response-signature',
-        });
+        return response(signedCheckout(init.body));
       },
     }));
 
@@ -129,16 +123,27 @@ describe('PayOsMembershipPaymentProvider', () => {
     }
   });
 
-  it('still rejects missing data and mismatched payment facts without a success flag', async () => {
-    const validData = {
-      paymentLinkId: 'payment-link-123',
-      checkoutUrl: 'https://pay.payos.vn/web/abc',
-      amount: 125000,
-      currency: 'VND',
-    };
-    for (const data of [undefined, { ...validData, amount: 1 }, { ...validData, currency: 'USD' }]) {
+  it('rejects signed responses with wrong order, amount, currency or status', async () => {
+    for (const overrides of [
+      { orderCode: 1 }, { amount: 1 }, { currency: 'USD' }, { status: 'PAID' },
+    ]) {
       const provider = new PayOsMembershipPaymentProvider(config({
-        fetcher: async () => response({ code: '00', desc: 'success', data }),
+        fetcher: async (_url, init) => response(signedCheckout(init.body, overrides)),
+      }));
+      await expect(provider.createCheckout(input)).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' });
+    }
+  });
+
+  it('rejects missing data, missing signatures, invalid signatures and tampered signed facts', async () => {
+    for (const variant of ['missing-data', 'missing-signature', 'bad-signature', 'tampered']) {
+      const provider = new PayOsMembershipPaymentProvider(config({
+        fetcher: async (_url, init) => {
+          const valid = signedCheckout(init.body);
+          if (variant === 'missing-data') return response({ ...valid, data: undefined });
+          if (variant === 'missing-signature') return response({ ...valid, signature: undefined });
+          if (variant === 'bad-signature') return response({ ...valid, signature: '0'.repeat(64) });
+          return response({ ...valid, data: { ...valid.data, paymentLinkId: 'different-link' } });
+        },
       }));
       await expect(provider.createCheckout(input)).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' });
     }
@@ -146,15 +151,7 @@ describe('PayOsMembershipPaymentProvider', () => {
 
   it('accepts only trusted PayOS checkout hosts, with no custom port or credentials', async () => {
     const providerFor = (checkoutUrl: string) => new PayOsMembershipPaymentProvider(config({
-      fetcher: async () => response({
-        code: '00',
-        data: {
-          paymentLinkId: 'payment-link-123',
-          checkoutUrl,
-          amount: 125000,
-          currency: 'VND',
-        },
-      }),
+      fetcher: async (_url, init) => response(signedCheckout(init.body, { checkoutUrl })),
     }));
     for (const url of ['https://pay.payos.vn/web/abc', 'https://next.pay.payos.vn/web/abc']) {
       await expect(providerFor(url).createCheckout(input)).resolves.toMatchObject({ checkoutUrl: url });
