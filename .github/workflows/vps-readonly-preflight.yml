@@ -1,6 +1,14 @@
-name: VPS read-only TEST feasibility
+name: VPS TEST feasibility
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Read-only facts or bounded transient resource/namespace prerequisite proof
+        type: choice
+        default: read-only
+        options:
+          - read-only
+          - bounded-resource-namespace
 permissions:
   contents: read
 concurrency:
@@ -18,11 +26,12 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Read existing host facts without deployment or service changes
+      - name: Inspect host facts or explicitly selected bounded transient prerequisites
         env:
+          PREFLIGHT_MODE: ${{ inputs.mode || 'read-only' }}
           CDNN_SSH_PRIVATE_KEY: ${{ secrets.CDNN_SSH_PRIVATE_KEY }}
           CDNN_KNOWN_HOSTS: ${{ secrets.CDNN_KNOWN_HOSTS }}
           CDNN_SSH_HOST: ${{ secrets.CDNN_SSH_HOST }}
           CDNN_SSH_USER: ${{ secrets.CDNN_SSH_USER }}
         shell: bash
-        run: bash scripts/deploy/ssh-preflight.sh
+        run: bash scripts/deploy/ssh-preflight.sh "$PREFLIGHT_MODE"
