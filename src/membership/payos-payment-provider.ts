@@ -169,7 +169,9 @@ function parsePayOsCheckoutResponse(
   input: CreateMembershipCheckoutInput,
 ): CreatedMembershipCheckout {
   const root = asRecord(value);
-  if (root.code !== '00' || root.success !== true) {
+  // The PayOS create-link response documents code/desc/data/signature, not success.
+  // Retain support for the legacy envelope and reject an explicit non-true flag.
+  if (root.code !== '00' || ('success' in root && root.success !== true)) {
     throw new MembershipPaymentProviderError('REJECTED', false);
   }
   const data = asRecord(root.data);
