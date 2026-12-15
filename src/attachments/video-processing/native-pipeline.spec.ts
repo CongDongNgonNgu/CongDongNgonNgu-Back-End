@@ -1,9 +1,10 @@
+import { MINIMAL_NATIVE_DISTRIBUTION } from './native-distribution';
+import { loadSyntheticNativeSource } from './fixtures/native-source';
 ﻿import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readdir, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve, sep, dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { transpileModule, ModuleKind, ScriptTarget } from 'typescript';
 import { NativeVideoProcessor } from './video-processor';
 import { validateMp4Structure } from '../video/mp4';
@@ -16,6 +17,15 @@ const native = available ? describe : describe.skip;
 const assertStagedBinaryHashes=(manifest:{binaryHashes:Record<string,string>},hashes:Record<string,string>)=>expect(manifest.binaryHashes).toEqual(expect.objectContaining(hashes));
 describe('Linux native fixture manifest preservation',()=>{
  it('accepts matching staged binaries while retaining the real license entry, and rejects changed binaries',()=>{const manifest={binaryHashes:{'bin/ffmpeg':'approved-ffmpeg','bin/ffprobe':'approved-ffprobe','LICENSE.txt':'approved-license'}},before=JSON.stringify(manifest);assertStagedBinaryHashes(manifest,{'bin/ffmpeg':'approved-ffmpeg','bin/ffprobe':'approved-ffprobe'});expect(JSON.stringify(manifest)).toBe(before);expect(()=>assertStagedBinaryHashes(manifest,{'bin/ffprobe':'wrong'})).toThrow();expect(()=>assertStagedBinaryHashes(manifest,{'bin/missing':'wrong'})).toThrow();});
+});
+describe('reviewed synthetic source identity',()=>{
+ it('retains exact synthetic content, metadata and SEI without requiring generator codecs in the deployed processor',()=>{
+  const source=loadSyntheticNativeSource();
+  expect(source.length).toBe(1109);
+  expect(createHash('sha256').update(source).digest('hex')).toBe('6524d5e7a6fd04edbde91adf027acd6cfd0e52b0954236fa5daa99bb49aa063d');
+  expect(validateMp4Structure(source,{filename:'fixture.mp4',mime:'video/mp4'}).seiUnits).toBe(1);
+  for(const marker of ['TITLE','COMMENT','STREAM','SEI_ONLY'])expect(source.includes(Buffer.from('PHASE30_SYNTHETIC_'+marker))).toBe(true);
+ });
 });
 native('explicit pinned native synthetic pipeline (not Render acceptance)',()=>{
  let compiled:string,root:string,processors:string,source:Buffer;
@@ -37,8 +47,9 @@ native('explicit pinned native synthetic pipeline (not Render acceptance)',()=>{
    await copyFile(join(configured,'bin','time'),join(processors,'bin','time'));
    await mkdir(join(processors,'source','time'),{recursive:true});
    for(const pin of NATIVE_TIME_DISTRIBUTION)await copyFile(join(configured,'source','time',pin.file),join(processors,'source','time',pin.file));
+   for(const pin of MINIMAL_NATIVE_DISTRIBUTION){const target=join(processors,pin.file);await mkdir(dirname(target),{recursive:true});await copyFile(join(configured,pin.file),target);}
   }
-  const output=join(root,'generated.mp4');execFileSync(join(processors,'bin','ffmpeg'+(windows?'.exe':'')),['-hide_banner','-nostdin','-v','error','-threads','1','-filter_threads','1','-f','lavfi','-i','color=c=navy:size=128x72:rate=4','-t','0.5','-c:v','libopenh264','-profile:v','constrained_baseline','-pix_fmt','yuv420p','-bsf:v','h264_metadata=sei_user_data=01234567-89ab-cdef-0123-456789abcdef+PRIVATE_SYNTHETIC_SEI','-metadata','title=PRIVATE_SYNTHETIC_TITLE','-metadata','comment=PRIVATE_SYNTHETIC_COMMENT','-movflags','+faststart',output],{timeout:10000,maxBuffer:131072,windowsHide:true});source=await readFile(output);await rm(output);
+  source=loadSyntheticNativeSource();
  },20000);
  afterAll(async()=>{for(const directory of [root,compiled])if(directory){const p=resolve(directory);if(!(p.startsWith(resolve(tmpdir())+sep)||p.startsWith(process.cwd()+sep+'.video-worker-test-')))throw Error('unsafe cleanup');await rm(p,{recursive:true,force:true});}});
  const create=(deadlineMs?:number)=>new NativeVideoProcessor({processorsDirectory:processors,temporaryRoot:root,workerFile:join(compiled,'video-processing','video-worker.js'),deadlineMs});
@@ -46,7 +57,7 @@ native('explicit pinned native synthetic pipeline (not Render acceptance)',()=>{
   expect(validateMp4Structure(source,{filename:'x.mp4',mime:'video/mp4'}).seiUnits).toBeGreaterThan(0);
   const p=create();const result=await p.process(source,{filename:'x.mp4',mime:'video/mp4'});
   expect(validateMp4Structure(result.normalized,{filename:'x.mp4',mime:'video/mp4'}).seiUnits).toBe(0);
-  expect(result.normalized.includes(Buffer.from('PRIVATE_SYNTHETIC'))).toBe(false);
+  for(const marker of ['TITLE','COMMENT','STREAM','SEI_ONLY']){expect(source.includes(Buffer.from('PHASE30_SYNTHETIC_'+marker))).toBe(true);expect(result.normalized.includes(Buffer.from('PHASE30_SYNTHETIC_'+marker))).toBe(false);}
   expect(result.thumbnail.length).toBeLessThanOrEqual(262144);expect(validateImageStructure(result.thumbnail,{filename:'x.jpg',mime:'image/jpeg'}).metadataBytes).toBe(0);
   expect(Math.max(result.thumbnailWidth,result.thumbnailHeight)).toBeLessThanOrEqual(320);expect(result.nativeRssObserved).toBe(process.platform==='linux');expect(await readdir(root)).toEqual([]);await p.shutdown();
  },20000);
