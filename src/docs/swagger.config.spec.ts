@@ -2,13 +2,15 @@ import { randomBytes } from "node:crypto";
 import { parseSwaggerConfig } from "./swagger.config";
 const password = () => randomBytes(32).toString("base64url");
 describe("Swagger configuration", () => {
-  it("defaults off and accepts explicit TEST docs without credentials", () => {
+  it("opens Production read-only docs by default, leaving TEST opt-in", () => {
     expect(parseSwaggerConfig({}, "production")).toEqual({
-      enabled: false,
+      enabled: true,
+      publicReadOnly: true,
       trustLoopbackProxy: false,
     });
     expect(parseSwaggerConfig({ SWAGGER_ENABLED: "true" }, "test")).toEqual({
       enabled: true,
+      publicReadOnly: true,
       trustLoopbackProxy: false,
     });
   });
@@ -20,7 +22,7 @@ describe("Swagger configuration", () => {
       ).toThrow("SWAGGER_ENABLED");
     },
   );
-  it("fails closed when enabled in Production without both credentials", () => {
+  it("fails closed when authenticated mode lacks both credentials", () => {
     for (const fields of [
       {},
       { SWAGGER_USERNAME: "reader" },
@@ -28,7 +30,7 @@ describe("Swagger configuration", () => {
     ])
       expect(() =>
         parseSwaggerConfig(
-          { SWAGGER_ENABLED: "true", ...fields },
+          { SWAGGER_ENABLED: "true", SWAGGER_ACCESS: "authenticated", ...fields },
           "production",
         ),
       ).toThrow("Swagger documentation credentials");
@@ -131,4 +133,13 @@ describe("Swagger configuration", () => {
       ),
     ).toThrow("SWAGGER_TRUST_PROXY");
   });
+});
+
+it('keeps TEST opt-in and honors the explicit Production disable switch', () => {
+  const disabled = { enabled: false, trustLoopbackProxy: false };
+  expect(parseSwaggerConfig({}, 'test')).toEqual(disabled);
+  expect(parseSwaggerConfig({ SWAGGER_ENABLED: 'false' }, 'production')).toEqual(disabled);
+});
+it('rejects unknown documentation access modes rather than guessing public access', () => {
+  expect(() => parseSwaggerConfig({ SWAGGER_ENABLED: 'true', SWAGGER_ACCESS: 'unknown' }, 'production')).toThrow('SWAGGER_ACCESS');
 });

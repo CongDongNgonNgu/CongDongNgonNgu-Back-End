@@ -1,6 +1,7 @@
 import type { RuntimeEnvironment } from "../config/env.validation";
 export interface SwaggerConfig {
   enabled: boolean;
+  publicReadOnly?: boolean;
   username?: string;
   password?: string;
   trustLoopbackProxy: boolean;
@@ -9,7 +10,7 @@ export function parseSwaggerConfig(
   input: Record<string, unknown>,
   environment: RuntimeEnvironment,
 ): SwaggerConfig {
-  const flag = input.SWAGGER_ENABLED ?? "false";
+  const flag = input.SWAGGER_ENABLED ?? (environment === "production" ? "true" : "false");
   if (flag !== "true" && flag !== "false")
     throw new Error("SWAGGER_ENABLED must be true or false");
   if (flag === "false") return { enabled: false, trustLoopbackProxy: false };
@@ -19,7 +20,10 @@ export function parseSwaggerConfig(
   const username = input.SWAGGER_USERNAME;
   const password = input.SWAGGER_PASSWORD;
   const configured = username !== undefined || password !== undefined;
-  if (environment === "production" || configured) {
+  const access = input.SWAGGER_ACCESS ?? (configured ? 'authenticated' : 'public-readonly');
+  if (access !== 'public-readonly' && access !== 'authenticated') throw new Error('SWAGGER_ACCESS must be public-readonly or authenticated');
+  if (access === 'public-readonly') return { enabled: true, publicReadOnly: true, trustLoopbackProxy: proxy === 'loopback' };
+  if (access === 'authenticated') {
     if (
       typeof username !== "string" ||
       !username.length ||
