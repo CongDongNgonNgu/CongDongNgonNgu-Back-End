@@ -1,4 +1,4 @@
-name: Production (prepared, activation locked)
+name: Production
 on:
   workflow_call:
 permissions:
@@ -8,8 +8,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    # Remove this literal false only through the reviewed activation PR after TEST approval.
-    if: ${{ false && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # Owner-authorized automatic deployment; the caller requires successful quality checks.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
