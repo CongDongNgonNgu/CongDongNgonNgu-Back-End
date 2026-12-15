@@ -2,6 +2,19 @@ import type { Pool, PoolClient } from 'pg';
 import { AiPurchasedCreditError } from './ai.purchased-credit';
 
 const MAX = BigInt(Number.MAX_SAFE_INTEGER);
+export interface AiCreditOrder {
+  id:string; ownerId:string; packId:string; amountMinor:bigint; tokens:bigint;
+  localAttemptReference:string; providerReference:string|null;
+  status:'CREATED'|'PENDING'|'PAID'; createdAt:Date;
+}
+function orderRow(row:Record<string,unknown>):AiCreditOrder {
+  if(!row || row.currency!=='VND' || !['CREATED','PENDING','PAID'].includes(String(row.status))) invalid();
+  const date=row.created_at instanceof Date?row.created_at:new Date(String(row.created_at));
+  if(!Number.isFinite(date.getTime())) invalid();
+  return {id:String(row.id),ownerId:String(row.user_id),packId:String(row.pack_id),
+    amountMinor:storedUnits(row.amount_minor),tokens:storedUnits(row.tokens),localAttemptReference:String(row.local_reference),
+    providerReference:row.provider_reference===null?null:String(row.provider_reference),status:row.status as AiCreditOrder['status'],createdAt:date};
+}
 export interface AiCreditBalance {
   available: bigint;
   reserved: bigint;
@@ -48,6 +61,75 @@ export class PostgresAiPurchasedCreditRepository {
       'SELECT available, reserved, consumed, granted FROM ai_credit_accounts WHERE user_id = $1::uuid', [ownerId],
     );
     return result.rows[0] ? balance(result.rows[0]) : { available: 0n, reserved: 0n, consumed: 0n, granted: 0n };
+  }
+
+  async createOrder(ownerId: string, packId: string, keyHash: string) {
+    uuid(ownerId); uuid(packId);
+    if (!/^[0-9a-f]{64}$/u.test(keyHash)) invalid();
+    return this.transaction(ownerId, async client => {
+      const prior = await client.query('SELECT * FROM ai_credit_orders WHERE user_id=$1 AND key_hash=$2',[ownerId,keyHash]);
+      if (prior.rows[0]) {
+        if (prior.rows[0].pack_id !== packId) conflict();
+        return orderRow(prior.rows[0]);
+      }
+      const pack = await client.query('SELECT * FROM ai_credit_packs WHERE id=$1 AND active=true FOR SHARE',[packId]);
+      if (!pack.rows[0]) conflict();
+      const result = await client.query(
+        `INSERT INTO ai_credit_orders(user_id,pack_id,amount_minor,tokens,currency,key_hash,local_reference,status)
+         VALUES($1,$2,$3,$4,'VND',$5,'cdn-mpay-ai-'||gen_random_uuid()::text,'CREATED') RETURNING *`,
+        [ownerId,packId,storedUnits(pack.rows[0].amount_minor).toString(),storedUnits(pack.rows[0].tokens).toString(),keyHash]);
+      return orderRow(result.rows[0]);
+    });
+  }
+  async getOrder(ownerId: string, orderId: string): Promise<AiCreditOrder | null> {
+    uuid(ownerId); uuid(orderId);
+    const result=await this.pool.query('SELECT * FROM ai_credit_orders WHERE id=$1 AND user_id=$2',[orderId,ownerId]);
+    return result.rows[0]?orderRow(result.rows[0]):null;
+  }
+  private async lockOrder(client:PoolClient,ownerId:string,orderId:string) {
+    const result=await client.query('SELECT * FROM ai_credit_orders WHERE id=$1 AND user_id=$2 FOR UPDATE',[orderId,ownerId]);
+    if (!result.rows[0]) conflict();
+    return orderRow(result.rows[0]);
+  }
+  /** Trusted adapter response only; no public binding endpoint. */
+  async bindVerifiedLink(ownerId:string,orderId:string,reference:string) {
+    uuid(ownerId); uuid(orderId); requestKey(reference);
+    return this.transaction(ownerId,async client=>{
+      const order=await this.lockOrder(client,ownerId,orderId);
+      if (order.providerReference===reference && order.status!=='CREATED') return order;
+      if (order.status!=='CREATED' || order.providerReference!==null) conflict();
+      const result=await client.query(
+        "UPDATE ai_credit_orders SET provider_reference=$3,status='PENDING' WHERE id=$1 AND user_id=$2 RETURNING *",
+        [orderId,ownerId,reference]);
+      return orderRow(result.rows[0]);
+    });
+  }
+  /** Trusted signed lookup facts only. Purchase, grant and balance are one transaction. */
+  async settleVerifiedOrder(input:{ownerId:string;orderId:string;providerReference:string;amountMinor:bigint;settledAt:Date}) {
+    const {ownerId,orderId,providerReference,amountMinor,settledAt}=input;
+    uuid(ownerId); uuid(orderId); requestKey(providerReference); units(amountMinor);
+    if (!(settledAt instanceof Date) || !Number.isFinite(settledAt.getTime())) invalid();
+    return this.transaction(ownerId,async(client,current)=>{
+      const order=await this.lockOrder(client,ownerId,orderId);
+      if (order.providerReference!==providerReference || order.amountMinor!==amountMinor ||
+          settledAt.getTime()<order.createdAt.getTime()-60000 || settledAt.getTime()>Date.now()+60000 ||
+          !['PENDING','PAID'].includes(order.status)) conflict();
+      const prior=await client.query('SELECT * FROM ai_credit_verified_purchases WHERE order_id=$1',[orderId]);
+      if(prior.rows[0]){
+        if(order.status!=='PAID'||new Date(prior.rows[0].settled_at).getTime()!==settledAt.getTime()) conflict();
+        const grant=await client.query('SELECT purchase_id FROM ai_credit_grants WHERE purchase_id=$1 AND user_id=$2',[prior.rows[0].id,ownerId]);
+        if(!grant.rows[0]) conflict();
+        return current;
+      }
+      if(order.status!=='PENDING'||current.granted+order.tokens>MAX) conflict();
+      const purchase=await client.query(
+        `INSERT INTO ai_credit_verified_purchases(order_id,user_id,provider_code,provider_reference,amount_minor,currency,tokens,settled_at)
+         VALUES($1,$2,'payos',$3,$4,'VND',$5,$6) RETURNING id`,
+         [orderId,ownerId,providerReference,amountMinor.toString(),order.tokens.toString(),settledAt]);
+      await client.query('INSERT INTO ai_credit_grants(purchase_id,user_id,tokens) VALUES($1,$2,$3)',[purchase.rows[0].id,ownerId,order.tokens.toString()]);
+      await client.query("UPDATE ai_credit_orders SET status='PAID' WHERE id=$1",[orderId]);
+      return this.save(client,ownerId,{...current,available:current.available+order.tokens,granted:current.granted+order.tokens});
+    });
   }
 
   async grantVerifiedPurchase(ownerId: string, purchaseId: string): Promise<AiCreditBalance> {
@@ -147,7 +229,7 @@ export class PostgresAiPurchasedCreditRepository {
     return balance(result.rows[0]);
   }
 
-  private async transaction(ownerId: string, work: (client: PoolClient, current: AiCreditBalance) => Promise<AiCreditBalance>) {
+  private async transaction<T>(ownerId: string, work: (client: PoolClient, current: AiCreditBalance) => Promise<T>) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
