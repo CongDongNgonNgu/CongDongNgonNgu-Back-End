@@ -84,6 +84,7 @@ export type MembershipPaymentRepositoryErrorCode =
   | 'IDEMPOTENCY_CONFLICT'
   | 'PRODUCT_UNAVAILABLE'
   | 'ORDER_NOT_PAYABLE'
+  | 'RECONCILIATION_REQUIRED'
   | 'REFERENCE_INVALID';
 
 export class MembershipPaymentRepositoryError extends Error {
@@ -213,6 +214,7 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
       }
       for (const attempt of this.attempts.values()) {
         if (attempt.orderId !== order.id) continue;
+        if (requiresPayOsReconciliation(attempt, input.now)) throw reconciliationRequired();
         if (
           (attempt.status === 'CREATED' || attempt.status === 'PENDING') &&
           attempt.expiresAt.getTime() <= input.now.getTime()
@@ -595,6 +597,20 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
         await client.query('COMMIT');
         throw orderNotPayable();
       }
+      // The order lock serializes retry decisions. Local expiry or timeout
+      // does not prove that a PayOS link was never created or paid.
+      const uncertain = await client.query(
+        `SELECT id FROM membership_payment_attempts
+          WHERE order_id = $1::uuid AND provider_code = 'payos'
+            AND ((status = 'FAILED'::membership_payment_attempt_status
+                    AND failure_code = 'PROVIDER_RECONCILIATION_REQUIRED')
+              OR status = 'EXPIRED'::membership_payment_attempt_status
+              OR (status IN ('CREATED'::membership_payment_attempt_status, 'PENDING'::membership_payment_attempt_status)
+                    AND expires_at <= $2::timestamptz))
+          LIMIT 1`,
+        [input.orderId, input.now],
+      );
+      if (uncertain.rows[0]) throw reconciliationRequired();
       await client.query(
         `UPDATE membership_payment_attempts
             SET status = 'EXPIRED'::membership_payment_attempt_status,
@@ -984,6 +1000,18 @@ function toDate(value: unknown): Date {
   const date = value instanceof Date ? new Date(value) : new Date(String(value));
   if (!Number.isFinite(date.getTime())) throw referenceInvalid();
   return date;
+}
+
+function requiresPayOsReconciliation(attempt: MembershipPaymentAttempt, now: Date): boolean {
+  return attempt.providerCode === 'payos' && (
+    (attempt.status === 'FAILED' && attempt.failureCode === 'PROVIDER_RECONCILIATION_REQUIRED') ||
+    attempt.status === 'EXPIRED' ||
+    ((attempt.status === 'CREATED' || attempt.status === 'PENDING') && attempt.expiresAt.getTime() <= now.getTime())
+  );
+}
+
+function reconciliationRequired(): MembershipPaymentRepositoryError {
+  return new MembershipPaymentRepositoryError('RECONCILIATION_REQUIRED', 'Payment requires provider reconciliation before retry');
 }
 
 function isOpenAttempt(attempt: MembershipPaymentAttempt, now: Date): boolean {

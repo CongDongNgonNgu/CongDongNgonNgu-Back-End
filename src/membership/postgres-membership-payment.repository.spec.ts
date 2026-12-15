@@ -176,6 +176,7 @@ describe('PostgresMembershipPaymentRepository', () => {
     expect(result?.shouldCallProvider).toBe(true);
     expect(String(query.mock.calls.find(([sql]) => sql.includes('FROM membership_checkout_orders'))?.[0]))
       .toContain('FOR UPDATE');
+    expect(String(query.mock.calls.find(([sql]) => sql.includes('PROVIDER_RECONCILIATION_REQUIRED'))?.[0])).toContain("provider_code = 'payos'");
     expect(String(query.mock.calls.find(([sql]) => sql.includes('UPDATE membership_payment_attempts'))?.[0]))
       .toContain("status = 'EXPIRED'::membership_payment_attempt_status");
   });

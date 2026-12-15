@@ -227,7 +227,11 @@ export class MembershipPaymentService {
       await this.repository.markAttemptFailed({
         userId,
         attemptId: prepared.attempt.id,
-        failureCode: this.providerFailureCode(error),
+        // After dispatch, a failed response is not proof PayOS did not create a link.
+        failureCode: this.provider.code === 'payos' &&
+          !(error instanceof MembershipPaymentProviderError && error.code === 'INVALID_REQUEST')
+          ? 'PROVIDER_RECONCILIATION_REQUIRED'
+          : this.providerFailureCode(error),
         now: this.currentTime(),
       });
       throw this.mapProviderError(error);
@@ -413,6 +417,11 @@ export class MembershipPaymentService {
         });
       case 'PRODUCT_UNAVAILABLE':
         return this.productUnavailable();
+      case 'RECONCILIATION_REQUIRED':
+        return new ConflictException({
+          code: 'PAYMENT_RECONCILIATION_REQUIRED',
+          message: 'The previous payment must be reconciled before creating another payment link.',
+        });
       case 'ORDER_NOT_PAYABLE':
         return new ConflictException({
           code: 'PAYMENT_ORDER_NOT_PAYABLE',

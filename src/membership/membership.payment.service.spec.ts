@@ -240,6 +240,34 @@ describe('MembershipPaymentService', () => {
     await expect(service.getAttempt(USER_ID, retry.id)).resolves.toMatchObject({ status: 'PENDING' });
   });
 
+  it('does not create another PayOS link when an earlier provider response was lost', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos', shouldFail: true });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'uncertain-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'uncertain-attempt-1')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    provider.shouldFail = false;
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'uncertain-attempt-2'))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } });
+    expect(provider.calls).toBe(1);
+  });
+
+  it('does not automatically create another PayOS link after local expiry', async () => {
+    let now = new Date(NOW);
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos' });
+    const service = new MembershipPaymentService(
+      new InMemoryMembershipPaymentRepository({ catalog: [catalog] }),
+      provider,
+      new MembershipAuthorizationService(new InMemoryMembershipRepository()),
+      () => new Date(now),
+    );
+    const { order } = await service.createOrder(USER_ID, 'payos-expired-order', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await service.createPaymentAttempt(USER_ID, order.id, 'payos-expired-attempt-1');
+    now = new Date(NOW.getTime() + 15 * 60 * 1000);
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'payos-expired-attempt-2'))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } });
+    expect(provider.calls).toBe(1);
+  });
+
   it('rejects an amount mismatch returned by the provider adapter without exposing provider details', async () => {
     const provider = new TestPaymentProvider();
     provider.amountMinorOverride = 1n;
