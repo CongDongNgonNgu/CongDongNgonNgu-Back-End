@@ -22,7 +22,7 @@ const members = Object.freeze([
  'video-processing/owned-preflight-scratch.js','video-processing/diagnostic-parent-profile.js','video-processing/job-archival-verification.js','video-processing/native-source-observer.js','video-processing/native-time-observer.js','video-processing/video-resource-observation.js','video-processing/native-time.js','video-processing/native-memory.js','video-processing/native-identity.js','video-processing/native-distribution.js','video-processing/probe.js','video-processing/time-version-admission.js','video-processing/video-command-admission.js',
  'video/mp4.js','video/binary.js','video/avc.js','video/aac.js','video/sample-tables.js','video/metadata.js','validation/metadata.js','validation/validation-error.js','validation/image.js','validation/jpeg.js','validation/png.js','validation/webp.js','validation/structure.js','processing/strip-image-metadata.js',
 ]);
-const modes = Object.freeze(['whole-profile','whole-profile-denied','whole-profile-late','adapter-sei','adapter-audio','adapter-denied-native','adapter-abort','adapter-source-mutation','adapter-native-unknown','adapter-worker-memory','adapter-worker-proc-failure','adapter-source-inode','whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
+const modes = Object.freeze(['whole-boundary','whole-profile','whole-profile-denied','whole-profile-late','adapter-sei','adapter-audio','adapter-denied-native','adapter-abort','adapter-source-mutation','adapter-native-unknown','adapter-worker-memory','adapter-worker-proc-failure','adapter-source-inode','whole-sei','whole-audio','whole-denied-native','whole-abort','whole-source-mutation','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode']);
 async function init(args) {
   let finished=false;
   const finish=(ok,value)=>{if(finished)return;finished=true;clearTimeout(timer);process.stdout.write(JSON.stringify(value)+'\n',()=>process.exit(ok?0:1));};
@@ -53,7 +53,7 @@ async function init(args) {
     const graph=path.join(root,'compiled'),{createWholeVideoJob}=require(path.join(graph,'video-processing/whole-video-job.js'));
     const {WHOLE_VIDEO_WORKER_GRAPH}=require(path.join(graph,'video-processing/controlled-video-worker-custody.js'));
     const controller=new AbortController(),calls=[],deadline=performance.now()+15000;
-    const input=fs.readFileSync(path.join(root,caseMode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
+    const input=fs.readFileSync(path.join(root,caseMode==='whole-boundary'?'boundary.mp4':caseMode==='whole-audio'?'audio.mp4':'sei.mp4')),inputHash=sha(input);
     const workerFault=Object.hasOwn(fixture.workerFaults,caseMode);
     const startup={worker:{workerRoot:graph,brokerDirectory:path.join(root,workerFault?caseMode:'brokers'),temporaryRoot:scratchRoot,
       nodeSha256:fixture.nodeSha256,workerSha256:fixture.members['compiled/video-processing/whole-video-worker.js'],brokerSha256:workerFault?fixture.workerFaults[caseMode]:fixture.workerPin,
@@ -84,7 +84,15 @@ async function init(args) {
     if(workerFault&&calls.some(call=>call.startsWith('BROKER_')))throw Error('DISPATCH_AFTER_WORKER_RESOURCE_FAILURE');
     if(caseMode==='whole-source-inode'&&calls.length)throw Error('DISPATCH_AFTER_SOURCE_REPLACEMENT');
     const scratch=fs.readdirSync(scratchRoot).filter(name=>name.startsWith('phase30-worker-'));if(scratch.length)throw Error('OWNED_SCRATCH_REMAINS');
-    finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING',...(profileMode?{diagnostics}:{})});
+    const boundaryFacts=caseMode==='whole-boundary'&&result.ok?{
+      fixtureBytes:input.length,sourceSha256:inputHash,elapsedMs:performance.now()-(deadline-15000),
+      nativeCommandCount:calls.filter(call=>call.startsWith('COMMAND_')).length,
+      observedPeakRssBytes:result.value.observedPeakRssBytes,scratchReservationBytes:result.value.scratchReservationBytes,
+      normalizedBytes:result.value.normalized.length,thumbnailBytes:result.value.thumbnail.length,
+      normalizedSha256:result.value.normalizedSha256,thumbnailSha256:result.value.thumbnailSha256,
+      scope:'OFFLINE_ORIGINAL_PROCESSOR_ONLY_NOT_HTTP_SQL_PROVIDER_OR_DEPLOYED_ACCEPTANCE'
+    }:undefined;
+    finish(true,{mode,ok:result.ok,calls,closed:true,resourceAcceptance:'PENDING',...(profileMode?{diagnostics}:{}),...(boundaryFacts?{boundaryFacts}:{})});
   }catch(error){finish(false,{error:typeof error?.message==='string'&&/^[A-Z_]{1,80}$/.test(error.message)?error.message:'WHOLE_VIDEO_HARNESS'});}
 }
 if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
@@ -118,6 +126,9 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
     const seiBytes=Buffer.from(sei.base64,'base64'),audioBytes=Buffer.from(audio.cases.lc_positive.base64,'base64');
     assert.equal(sha(seiBytes),sei.sha256);assert.equal(sha(audioBytes),'90c1e51c956e7c943a0e184523627ad17d139648482ec6b758f47da114de6d43');
     put('sei.mp4',seiBytes);put('audio.mp4',audioBytes);
+    const boundary=fs.readFileSync(path.resolve(__dirname,'../../src/attachments/runtime-probe/assets/boundary.mp4'));
+    assert.equal(boundary.length,2918996);assert.equal(sha(boundary),'598f6d9aa585d9e2922bc28ef919960f6bd57ad14244051ba132e6ff97acfd98');
+    put('boundary.mp4',boundary);
     const wire=Buffer.from(JSON.stringify({processors,nativePins,workerFaults,unknownPin:sha(unknownBytes),workerPin:process.env.PHASE30_WORKER_BROKER_SHA256,nodeSha256:sha(fs.readFileSync(process.execPath)),members:sri}));
     fs.writeFileSync(path.join(root,'fixture.json'),wire,{flag:'wx',mode:0o444});fixturePin=sha(wire);
   });
@@ -125,7 +136,15 @@ if(process.argv[2]==='--namespace-init')void init(process.argv.slice(3));else {
     const r=spawnSync('unshare',['--pid','--fork','--mount-proc','--kill-child=SIGKILL','--',process.execPath,path.join(root,'harness.cjs'),'--namespace-init',root,hostNs,mode,fixturePin],{env,shell:false,encoding:'utf8',timeout:19000,maxBuffer:32768,killSignal:'SIGKILL'});
     if(r.error||r.status!==0||r.signal||r.stderr)failed=true;
     assert.equal(r.error,undefined);assert.equal(r.status,0,r.stdout+' '+r.stderr);assert.equal(r.signal,null);assert.equal(r.stderr,'');assert.equal(r.stdout.trim().split('\n').length,1);
-    const result=JSON.parse(r.stdout),caseMode=mode==='whole-profile'?'whole-sei':mode.startsWith('whole-profile-')?'whole-denied-native':mode.startsWith('adapter-')?mode.replace('adapter-','whole-'):mode;assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(caseMode));
+    const result=JSON.parse(r.stdout),caseMode=mode==='whole-profile'?'whole-sei':mode.startsWith('whole-profile-')?'whole-denied-native':mode.startsWith('adapter-')?mode.replace('adapter-','whole-'):mode;if(mode==='whole-boundary')console.log(JSON.stringify({kind:'PHASE30_ORIGINAL_BOUNDARY_RESULT',ok:result.ok,originalJobClosed:result.closed===true,nativeCallbacks:result.calls,...result.boundaryFacts,scope:'OFFLINE_ORIGINAL_PROCESSOR_ONLY_NOT_HTTP_SQL_PROVIDER_OR_DEPLOYED_ACCEPTANCE'}));assert.equal(result.ok,!['whole-denied-native','whole-abort','whole-native-unknown','whole-worker-memory','whole-worker-proc-failure','whole-source-inode'].includes(caseMode));
+    if(mode==='whole-boundary'){
+      const facts=result.boundaryFacts;assert.equal(facts.fixtureBytes,2918996);assert.equal(facts.sourceSha256,'598f6d9aa585d9e2922bc28ef919960f6bd57ad14244051ba132e6ff97acfd98');
+      assert.equal(facts.nativeCommandCount,10);assert.equal(result.closed,true);assert.equal(result.resourceAcceptance,'PENDING');
+      assert.ok(Number.isFinite(facts.elapsedMs)&&facts.elapsedMs>0&&facts.elapsedMs<=15000);
+      assert.ok(facts.observedPeakRssBytes>0&&facts.observedPeakRssBytes<=201326592);assert.ok(facts.scratchReservationBytes>0&&facts.scratchReservationBytes<=67108864);
+      assert.ok(facts.normalizedBytes>0&&facts.normalizedBytes<=3145728);assert.ok(facts.thumbnailBytes>0&&facts.thumbnailBytes<=262144);
+      for(const field of ['normalizedSha256','thumbnailSha256'])assert.match(facts[field],/^[a-f0-9]{64}$/);
+    }
     if(mode.startsWith('whole-profile')){
       const profiles=result.diagnostics.filter(r=>r.kind==='DIAGNOSTIC_PARENT_OBSERVED_PREFLIGHT');
       const worker=profiles.filter(r=>r.role==='WHOLE_VIDEO_WORKER');assert.equal(worker.length,1);assert.equal(worker[0].outcome,'SOURCE_VALIDATED_ORIGINAL_RETAINED');assert.equal(worker[0].originalClosureObserved,false);
