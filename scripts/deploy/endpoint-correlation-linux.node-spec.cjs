@@ -22,9 +22,13 @@ for (const host of ['127.0.0.1', '::']) test(`Linux exact accepted stream succee
  finally { parallel.destroy(); await f.stop(); }
 });
 for (const [mode, reason, status] of [['early',null,null],['close',null,200],['timeout','TIMEOUT',null],['drift','PROCESS_IDENTITY_CHANGED',200],['malformed200','APPLICATION_HEALTH_MISMATCH',200],['malformed503','APPLICATION_HEALTH_MISMATCH',503],['trailing','HTTP_TRAILING_DATA',null],['shared','ACCEPTED_SOCKET_SHARED',null],['transfer','SOCKET_OWNERSHIP_MISMATCH',200]]) test(`Linux rejects ${mode} without private output`,{skip:!enabled},async()=>{
+ // Repeated fresh handoffs cover the observed child-start/request race; the
+ // original five-second deadline and exact shared-owner refusal stay unchanged.
+ for (let attempt=0;attempt<(mode==='shared'?3:1);attempt++) {
  const f=await fixture(mode);
  try { const result=await probe({...f.options,timeoutMs:mode==='timeout'?500:5000}); assert.equal(result.status,'UNVERIFIED'); if(reason)assert.equal(result.reasonCode,reason,JSON.stringify(result)); if(status!==null)assert.equal(result.httpStatus,status); assert.doesNotMatch(JSON.stringify(result),/private|credential/); }
  finally { await f.stop(); }
+ }
 });
 test('Linux wrong PID, start identity, cwd, executable and UID fail closed',{skip:!enabled},async()=>{
  const f=await fixture('healthy');
