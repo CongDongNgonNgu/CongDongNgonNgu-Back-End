@@ -202,6 +202,29 @@ describe('PayOsMembershipPaymentProvider', () => {
     ]);
   });
 
+  it('returns a verified settlement time only from one exact signed transfer', async () => {
+    let orderCode = 0;
+    const provider = new PayOsMembershipPaymentProvider(config({
+      fetcher: async (_url, init) => {
+        orderCode = (JSON.parse(init.body) as { orderCode: number }).orderCode;
+        return response(signedCheckout(init.body));
+      },
+      lookupFetcher: async () => {
+        const transactions = [{ amount: 125000, reference: 'txn-1', transactionDateTime: '2026-10-01 19:00:00' }];
+        const data = { id: 'payment-link-123', orderCode, amount: 125000, amountPaid: 125000,
+          amountRemaining: 0, status: 'PAID', transactions };
+        const canonical = 'amount=125000&amountPaid=125000&amountRemaining=0&id=payment-link-123&orderCode=' +
+          orderCode + '&status=PAID&transactions=' + JSON.stringify(transactions);
+        const signature = createHmac('sha256', 'test-checksum-key').update(canonical).digest('hex');
+        return response({ code: '00', data, signature });
+      },
+    }));
+    await provider.createCheckout(input);
+    await expect(provider.inspectCheckout({ ...input, providerReference: 'payment-link-123' })).resolves.toMatchObject({
+      settledAt: new Date('2026-10-01T12:00:00.000Z'),
+    });
+  });
+
   it('rejects unsigned lookup facts and never calls the provider when disabled', async () => {
     const provider = new PayOsMembershipPaymentProvider(config({
       lookupFetcher: async () => response({ code: '00', data: { status: 'PAID' }, signature: '0'.repeat(64) }),

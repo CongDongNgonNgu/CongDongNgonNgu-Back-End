@@ -319,6 +319,30 @@ describe('MembershipPaymentService', () => {
       .rejects.toMatchObject({ response: { code: 'PAYMENT_ATTEMPT_NOT_FOUND' } });
   });
 
+  it('constructs stable recovery evidence only from an exact bound provider-paid transfer', async () => {
+    let amountPaidMinor = 125000n;
+    const provider = Object.assign(new TestPaymentProvider(), {
+      code: 'payos',
+      inspectCheckout: async () => ({
+        status: 'PAID' as const, amountMinor: 125000n, amountPaidMinor, amountRemainingMinor: 0n,
+        settledAt: new Date(NOW),
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'recover-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'recover-attempt-key');
+    const evidence = await service.prepareRecoveryEvidence(USER_ID, attempt.id, OTHER_USER_ID);
+    expect(evidence).toMatchObject({
+      providerCode: 'payos', eventType: 'PAYMENT_SUCCEEDED', orderReference: order.id,
+      amountMinor: 125000n, occurredAt: NOW, sanitizedFact: { source: 'SIGNED_PROVIDER_LOOKUP', adminId: OTHER_USER_ID },
+    });
+    expect((await service.prepareRecoveryEvidence(USER_ID, attempt.id, USER_ID)).payloadHash).toBe(evidence.payloadHash);
+    amountPaidMinor = 125001n;
+    await expect(service.prepareRecoveryEvidence(USER_ID, attempt.id, OTHER_USER_ID))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED' } });
+    expect((await service.getAttempt(USER_ID, attempt.id)).status).toBe('PENDING');
+  });
+
   it('keeps order and attempt reads owner-scoped and rejects a key reused for another order', async () => {
     const service = createService();
     const first = await service.createOrder(USER_ID, 'client-key-012', { planVersionId: PLAN_ID, priceId: PRICE_ID });

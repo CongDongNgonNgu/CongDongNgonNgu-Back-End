@@ -37,6 +37,7 @@ import {
   type MembershipCatalogResponse,
 } from './membership.payment.types';
 import type { RuntimeConfig } from '../config/configuration';
+import type { VerifiedMembershipWebhook } from './membership.fulfillment.types';
 
 export const MEMBERSHIP_PAYMENT_CLOCK = 'MEMBERSHIP_PAYMENT_CLOCK';
 
@@ -312,6 +313,54 @@ export class MembershipPaymentService {
     } catch (error) {
       throw this.mapProviderError(error);
     }
+  }
+
+  /** Construct recovery evidence only from a fresh signed provider lookup, never client claims. */
+  async prepareRecoveryEvidence(userId: string, attemptId: string, adminId: string): Promise<VerifiedMembershipWebhook> {
+    this.assertUserId(userId);
+    this.assertUserId(adminId);
+    this.assertIdentifier(attemptId, 'PAYMENT_ATTEMPT_NOT_FOUND');
+    const attempt = await this.repository.findOwnedAttempt(userId, attemptId);
+    if (!attempt) throw this.attemptNotFound();
+    const conflict = () => new ConflictException({
+      code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED',
+      message: 'Payment cannot be recovered automatically; verified manual review is required.',
+    });
+    // An unbound provider reference may represent a lost create response or a collision.
+    if (attempt.providerCode !== 'payos' || !attempt.providerReference ||
+        !['PENDING', 'EXPIRED', 'PAID'].includes(attempt.status)) throw conflict();
+    if (this.provider.code !== 'payos' || !this.provider.isAvailable() || !this.provider.inspectCheckout) {
+      throw this.providerUnavailable(false);
+    }
+    let inspection;
+    try {
+      inspection = await this.provider.inspectCheckout({
+        localAttemptReference: attempt.localAttemptReference,
+        providerReference: attempt.providerReference,
+        amountMinor: attempt.amountMinor,
+        currency: attempt.currency,
+      });
+    } catch (error) { throw this.mapProviderError(error); }
+    const now = this.currentTime();
+    if (inspection.status !== 'PAID' || inspection.amountMinor !== attempt.amountMinor ||
+        inspection.amountPaidMinor !== attempt.amountMinor || inspection.amountRemainingMinor !== 0n ||
+        !(inspection.settledAt instanceof Date) || !Number.isFinite(inspection.settledAt.getTime()) ||
+        inspection.settledAt.getTime() < attempt.createdAt.getTime() - 60_000 ||
+        inspection.settledAt.getTime() > now.getTime() + 60_000) throw conflict();
+    const occurredAt = inspection.settledAt;
+    const providerReference = attempt.providerReference;
+    // Separate identity from real webhook delivery. Keep immutable provider facts stable on replay.
+    const eventKey = digest(`payos\nLOOKUP_RECOVERY\n${providerReference}`);
+    const payloadHash = digest(`${eventKey}\n${attempt.id}\n${attempt.amountMinor}\n${occurredAt.toISOString()}`);
+    return {
+      providerCode: 'payos', eventKey, eventType: 'PAYMENT_SUCCEEDED', providerReference,
+      localAttemptReference: attempt.localAttemptReference, orderReference: attempt.orderId,
+      amountMinor: attempt.amountMinor, currency: attempt.currency, occurredAt, payloadHash,
+      sanitizedFact: {
+        source: 'SIGNED_PROVIDER_LOOKUP', adminId, eventKey, providerReference,
+        amountMinor: attempt.amountMinor.toString(), currency: attempt.currency, occurredAt: occurredAt.toISOString(),
+      },
+    };
   }
 
   async getOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrderResponse> {

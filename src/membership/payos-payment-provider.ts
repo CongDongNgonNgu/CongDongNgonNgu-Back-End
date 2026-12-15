@@ -165,7 +165,10 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
           (status === 'PAID' && amountPaidMinor < amountMinor)) {
         throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
       }
-      return { status, amountMinor, amountPaidMinor, amountRemainingMinor };
+      const settledAt = status === 'PAID' && amountPaidMinor === amountMinor
+        ? exactTransferTime(data.transactions, amountMinor)
+        : undefined;
+      return { status, amountMinor, amountPaidMinor, amountRemainingMinor, ...(settledAt ? { settledAt } : {}) };
     } catch (error) {
       if (error instanceof MembershipPaymentProviderError) throw error;
       if (controller.signal.aborted) throw new MembershipPaymentProviderError('TIMEOUT', true);
@@ -314,6 +317,24 @@ function derivePayOsOrderCode(localAttemptReference: string): number {
   const digest = createHash('sha256').update(localAttemptReference, 'utf8').digest('hex');
   const value = BigInt(`0x${digest.slice(0, 12)}`) % 900_000_000_000n + 100_000_000_000n;
   return Number(value);
+}
+
+// Refuse to infer a settlement time from the lookup time or a partial transfer.
+function exactTransferTime(value: unknown, expectedAmount: bigint): Date | undefined {
+  if (!Array.isArray(value) || value.length !== 1) return undefined;
+  const transaction = asRecord(value[0]);
+  if (typeof transaction.amount !== 'number' || !Number.isSafeInteger(transaction.amount) ||
+      BigInt(transaction.amount) !== expectedAmount ||
+      typeof transaction.reference !== 'string' || !transaction.reference.trim() ||
+      typeof transaction.transactionDateTime !== 'string') return undefined;
+  const timestamp = transaction.transactionDateTime;
+  // PayOS local timestamps are interpreted explicitly in Vietnam time.
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u.test(timestamp)
+    ? timestamp.replace(' ', 'T') + '+07:00'
+    : timestamp;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(iso)) return undefined;
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) ? date : undefined;
 }
 
 function parseNonNegativeAmount(value: unknown): bigint {

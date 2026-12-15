@@ -19,6 +19,7 @@ import {
   type MembershipFulfillmentOutcome,
   type MembershipWebhookProcessingResult,
   type RedeemMembershipCreditInput,
+  type VerifiedMembershipWebhook,
 } from './membership.fulfillment.types';
 import {
   MEMBERSHIP_WEBHOOK_VERIFIER,
@@ -76,6 +77,11 @@ export class MembershipFulfillmentService {
     } catch (error) {
       throw this.mapWebhookValidationError(error);
     }
+    return this.processVerifiedEvidence(verified);
+  }
+
+  /** Internal trusted caller only: verified webhook or signed provider lookup. */
+  async processVerifiedEvidence(verified: VerifiedMembershipWebhook): Promise<MembershipWebhookResponse> {
     const now = this.currentTime();
     let recorded: MembershipWebhookProcessingResult;
     try {

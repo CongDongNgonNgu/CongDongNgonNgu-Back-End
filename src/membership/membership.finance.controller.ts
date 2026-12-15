@@ -1,8 +1,10 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
+import { MembershipFulfillmentService } from './membership.fulfillment.service';
+import type { UserRecord } from '../identity/identity.types';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsString, IsUUID, Matches } from 'class-validator';
 import { MembershipPaymentService } from './membership.payment.service';
-import { Roles } from '../auth/auth.decorators';
+import { CurrentUser, Roles } from '../auth/auth.decorators';
 import { AccessTokenGuard } from '../auth/guards/access-token.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { success } from '../common/http/api-response';
@@ -43,6 +45,7 @@ export class MembershipFinanceController {
   constructor(
     private readonly finance: MembershipFinanceService,
     private readonly payments: MembershipPaymentService,
+    private readonly fulfillment: MembershipFulfillmentService,
   ) {}
 
   @ApiOperation({ summary: 'Read-only comparison of a membership attempt with PayOS (ADMIN only)' })
@@ -51,6 +54,15 @@ export class MembershipFinanceController {
   @Get('inspect')
   async inspect(@Query() query: MembershipFinanceInspectionQueryDto) {
     return success(await this.payments.inspectPaymentAttempt(query.userId, query.attemptId), 'Membership payment inspection');
+  }
+
+  @ApiOperation({ summary: 'Recover exact verified PayOS settlement (ADMIN only)' })
+  @ApiResponse({ status: 201, description: 'Recovery result', schema: { $ref: '#/components/schemas/ApiSuccess' } })
+  @ApiResponse({ status: 409, description: 'Manual review required', schema: { $ref: '#/components/schemas/ApiError' } })
+  @Post('recover')
+  async recover(@Body() input: MembershipFinanceInspectionQueryDto, @CurrentUser() admin: UserRecord) {
+    const evidence = await this.payments.prepareRecoveryEvidence(input.userId, input.attemptId, admin.id);
+    return success(await this.fulfillment.processVerifiedEvidence(evidence), 'Membership payment recovery');
   }
 
   @ApiOperation({ summary: 'Membership settlement summary (ADMIN only)' })

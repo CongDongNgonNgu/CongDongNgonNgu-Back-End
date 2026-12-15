@@ -59,6 +59,8 @@ export interface MembershipProviderInspection {
   amountMinor: bigint;
   amountPaidMinor: bigint;
   amountRemainingMinor: bigint;
+  // Only populated when a signed lookup proves the actual transfer time.
+  settledAt?: Date;
 }
 
 export interface MembershipPaymentProvider {
