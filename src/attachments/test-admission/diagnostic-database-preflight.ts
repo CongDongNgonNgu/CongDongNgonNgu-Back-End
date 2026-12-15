@@ -46,6 +46,7 @@ export const DIAGNOSTIC_MIGRATION_FILES = Object.freeze([
   "0038_phase27_group_collaboration.sql",
   "0039_phase30_attachments.sql",
   "0040_phase30_group_attachment_fingerprints.sql",
+  "0042_phase30_message_attachment_fingerprints.sql",
 ] as const);
 export const DIAGNOSTIC_DATABASE_IDENTITY_SQL =
   "SELECT current_database() AS database_name, current_schema() AS schema_name, current_setting('server_version_num')::int AS server_version, current_setting('transaction_read_only') AS transaction_read_only";

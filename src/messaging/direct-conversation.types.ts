@@ -1,3 +1,5 @@
+import type { AttachmentDraftStatus } from '../attachments/initiation/attachment-draft-repository';
+export type DirectMessageAttachment = Pick<AttachmentDraftStatus,'id'|'format'|'caption'|'alt'>;
 import type { MessageContextCard } from './message-context-resolver';
 
 export interface DirectConversationSummary {
@@ -25,6 +27,7 @@ export interface DirectConversationRow {
 }
 
 export interface DirectMessage {
+  attachments?: DirectMessageAttachment[];
   id: string;
   conversationId: string;
   senderUserId: string;
