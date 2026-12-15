@@ -3,14 +3,16 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Read-only facts or bounded transient resource/namespace prerequisite proof
+        description: Read-only facts, bounded prerequisites, or the fixed original offline video
         type: choice
         default: read-only
         options:
           - read-only
           - bounded-resource-namespace
+          - bounded-original-video
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: vps-readonly-preflight
   cancel-in-progress: false
@@ -18,7 +20,7 @@ jobs:
   inspect:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     environment: production
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -26,9 +28,88 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
+      - name: Set up pinned bundle runtime
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.18.1'
+      - name: Resolve only current dev with successful exact push CI
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase30-fixed-dev-guard.cjs" <<'DEV_GUARD'
+          'use strict';
+          const fs=require('node:fs');
+          async function guard(){
+            if(process.env.GITHUB_REPOSITORY!=='CongDongNgonNgu/CongDongNgonNgu-Back-End'||!['resolve','check'].includes(process.argv[2]))throw Error('SCOPE');
+            const base='https://api.github.com/repos/CongDongNgonNgu/CongDongNgonNgu-Back-End';
+            const get=async route=>{const r=await fetch(base+route,{headers:{Authorization:'Bearer '+process.env.GH_TOKEN,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('API');return r.json();};
+            const branch=await get('/branches/dev'),sha=branch.commit?.sha;
+            if(branch.name!=='dev'||branch.protected!==true||!/^[a-f0-9]{40}$/.test(sha))throw Error('DEV');
+            if(process.argv[2]==='check'&&sha!==process.env.EXPECTED_DEV_SHA)throw Error('MOVED');
+            const runs=await get('/actions/workflows/ci.yml/runs?event=push&branch=dev&head_sha='+sha+'&per_page=100');
+            const run=runs.workflow_runs?.filter(r=>r.head_sha===sha&&r.head_branch==='dev'&&r.event==='push'&&r.path==='.github/workflows/ci.yml').sort((a,b)=>b.id-a.id)[0];
+            if(!run||run.status!=='completed'||run.conclusion!=='success'||!Number.isSafeInteger(run.id)||run.id<1)throw Error('CI');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,'sha='+sha+'\nci_run_id='+run.id+'\n');
+            console.log('FIXED_DEV_CI=PASS; source='+sha+'; run='+run.id);
+          }
+          guard().catch(()=>{console.error('FIXED_DEV_CI_GUARD_FAILED');process.exitCode=1;});
+          DEV_GUARD
+          node "$RUNNER_TEMP/phase30-fixed-dev-guard.cjs" resolve
+      - name: Check out exact approved dev source without credentials
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare approved software and the original fixture only
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:attachments -- --download
+          node <<'PACKAGES'
+          const fs=require('node:fs');
+          const {packageBroker}=require('./scripts/package-phase30-native-broker.cjs');
+          const {packageWorker}=require('./scripts/package-phase30-worker-custodian.cjs');
+          (async()=>{
+            const roles=[['TIME_VERSION','PHASE30_BROKER_SHA256'],['FFMPEG_VERSION','PHASE30_FFMPEG_VERSION_BROKER_SHA256'],['FFPROBE_VERSION','PHASE30_FFPROBE_VERSION_BROKER_SHA256'],['SOURCE_PROBE','PHASE30_SOURCE_PROBE_BROKER_SHA256'],['SOURCE_DECODE','PHASE30_SOURCE_DECODE_BROKER_SHA256'],['NORMALIZE_VIDEO','PHASE30_NORMALIZE_VIDEO_BROKER_SHA256'],['NORMALIZE_AUDIO','PHASE30_NORMALIZE_AUDIO_BROKER_SHA256'],['OUTPUT_PROBE','PHASE30_OUTPUT_PROBE_BROKER_SHA256'],['OUTPUT_DECODE','PHASE30_OUTPUT_DECODE_BROKER_SHA256'],['THUMBNAIL','PHASE30_THUMBNAIL_BROKER_SHA256'],['THUMBNAIL_DECODE','PHASE30_THUMBNAIL_DECODE_BROKER_SHA256']];
+            for(const[kind,key]of roles){const artifact=await packageBroker({kind});fs.appendFileSync(process.env.GITHUB_ENV,key+'='+artifact.brokerSha256+'\n');}
+            const worker=await packageWorker();fs.appendFileSync(process.env.GITHUB_ENV,'PHASE30_WORKER_BROKER_SHA256='+worker.binary.sha256+'\n');
+          })().catch(()=>{console.error('OFFLINE_SOFTWARE_PACKAGE_FAILED');process.exitCode=1;});
+          PACKAGES
+      - name: Seal bounded regular-file software bundle
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        working-directory: source
+        env:
+          PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/source/dist/attachments/processors
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/phase30-native-broker/whole-video-job.node-spec.cjs --prepare-unit-boundary "$RUNNER_TEMP/phase30-video-bundle"
+          python3 ../scripts/deploy/offline-video-bundle.py pack "$RUNNER_TEMP/phase30-video-bundle" "$RUNNER_TEMP/phase30-video-bundle.tgz"
+          printf 'PREFLIGHT_BUNDLE_TAR=%s\n' "$RUNNER_TEMP/phase30-video-bundle.tgz" >> "$GITHUB_ENV"
+          printf 'PREFLIGHT_BUNDLE_TAR_SHA256=%s\n' "$(sha256sum "$RUNNER_TEMP/phase30-video-bundle.tgz" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          printf 'PREFLIGHT_FIXTURE_MANIFEST_SHA256=%s\n' "$(sha256sum "$RUNNER_TEMP/phase30-video-bundle/fixture.json" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Reject moved dev or changed CI before SSH
+        if: ${{ inputs.mode == 'bounded-original-video' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_DEV_SHA: ${{ steps.source.outputs.sha }}
+        run: node "$RUNNER_TEMP/phase30-fixed-dev-guard.cjs" check
       - name: Inspect host facts or explicitly selected bounded transient prerequisites
         env:
           PREFLIGHT_MODE: ${{ inputs.mode || 'read-only' }}
+          PREFLIGHT_DEV_SHA: ${{ steps.source.outputs.sha }}
+          PREFLIGHT_CI_RUN_ID: ${{ steps.source.outputs.ci_run_id }}
           CDNN_SSH_PRIVATE_KEY: ${{ secrets.CDNN_SSH_PRIVATE_KEY }}
           CDNN_KNOWN_HOSTS: ${{ secrets.CDNN_KNOWN_HOSTS }}
           CDNN_SSH_HOST: ${{ secrets.CDNN_SSH_HOST }}
