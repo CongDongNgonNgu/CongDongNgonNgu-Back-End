@@ -144,6 +144,25 @@ describe('MembershipFulfillmentService', () => {
     expect(snapshot.subscriptionEvents).toMatchObject([{ eventType: 'ACTIVATED' }]);
   });
 
+  it('converges trusted signed-lookup recovery and subsequent real webhook on one settlement', async () => {
+    const repository = new InMemoryMembershipFulfillmentRepository({
+      orders: [order()], attempts: [attempt()], plans: [plan],
+    });
+    const service = createService(repository);
+    const verified = new PayOsMembershipWebhookVerifier(SECRET).verify(payload());
+    const evidence: VerifiedMembershipWebhook = {
+      ...verified, eventKey: 'e'.repeat(64), payloadHash: 'f'.repeat(64),
+      sanitizedFact: { ...verified.sanitizedFact, source: 'SIGNED_PROVIDER_LOOKUP', adminId: OTHER_USER_ID },
+    };
+    await expect(service.processVerifiedEvidence(evidence)).resolves.toMatchObject({ accepted: true, outcome: 'FULFILLED' });
+    await expect(service.processVerifiedEvidence(evidence)).resolves.toMatchObject({ accepted: true });
+    await expect(service.handlePayOsWebhook(payload())).resolves.toMatchObject({ accepted: true });
+    const snapshot = repository.snapshot();
+    expect(snapshot.settlements).toHaveLength(1);
+    expect(snapshot.subscriptions).toHaveLength(1);
+    expect(snapshot.subscriptionEvents).toHaveLength(1);
+  });
+
   it('rejects altered replay, unknown reference and amount mismatch without granting access', async () => {
     const repository = new InMemoryMembershipFulfillmentRepository({
       orders: [order()],

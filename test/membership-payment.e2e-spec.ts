@@ -229,6 +229,16 @@ describe('membership checkout/payment API', () => {
       .set('Authorization', `Bearer ${accessToken}`).expect(200);
     expect(unchanged.body.data.status).toBe('PENDING');
 
+    for (const operation of ['recover', 'release']) {
+      const path = `/api/v1/admin/finance/membership/${operation}`;
+      const input = { userId: ownerUserId, attemptId: attempt.body.data.id };
+      await request(app.getHttpServer()).post(path).send(input).expect(401);
+      await request(app.getHttpServer()).post(path).set('Authorization', `Bearer ${accessToken}`).send(input).expect(403);
+      await request(app.getHttpServer()).post(path).set('Authorization', `Bearer ${moderatorAccessToken}`).send(input).expect(403);
+      // The E2E fake provider is not PayOS, so even an administrator cannot mutate it.
+      await request(app.getHttpServer()).post(path).set('Authorization', `Bearer ${adminAccessToken}`).send(input).expect(409);
+    }
+
     await request(app.getHttpServer()).get('/api/v1/membership/orders').expect(401);
     const history = await request(app.getHttpServer())
       .get('/api/v1/membership/orders?limit=1')
