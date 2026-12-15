@@ -144,6 +144,32 @@ describe('PayOsMembershipPaymentProvider', () => {
     }
   });
 
+  it('accepts only trusted PayOS checkout hosts, with no custom port or credentials', async () => {
+    const providerFor = (checkoutUrl: string) => new PayOsMembershipPaymentProvider(config({
+      fetcher: async () => response({
+        code: '00',
+        data: {
+          paymentLinkId: 'payment-link-123',
+          checkoutUrl,
+          amount: 125000,
+          currency: 'VND',
+        },
+      }),
+    }));
+    for (const url of ['https://pay.payos.vn/web/abc', 'https://next.pay.payos.vn/web/abc']) {
+      await expect(providerFor(url).createCheckout(input)).resolves.toMatchObject({ checkoutUrl: url });
+    }
+    for (const url of [
+      'https://attacker.example/web/abc',
+      'https://pay.payos.vn.attacker.example/web/abc',
+      'https://pay.payos.vn:8443/web/abc',
+      'https://user@pay.payos.vn/web/abc',
+      'http://pay.payos.vn/web/abc',
+    ]) {
+      await expect(providerFor(url).createCheckout(input)).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' });
+    }
+  });
+
   it('fails closed when the QR kill switch is off or PayOS configuration is incomplete', async () => {
     const disabled = new PayOsMembershipPaymentProvider(config({ qrEnabled: false }));
     const incomplete = new PayOsMembershipPaymentProvider(config({ apiKey: undefined }));
