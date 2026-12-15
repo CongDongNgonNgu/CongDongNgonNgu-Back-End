@@ -60,6 +60,7 @@ export interface MembershipPaymentRepository {
   ): Promise<MembershipPaymentCatalogEntry | null>;
   findOrderByIdempotency(userId: string, idempotencyKeyHash: string): Promise<MembershipCheckoutOrder | null>;
   createOrder(input: CreateMembershipOrderInput): Promise<CreateMembershipOrderResult>;
+  listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]>;
   findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null>;
   findLatestAttemptForOrder(userId: string, orderId: string): Promise<MembershipPaymentAttempt | null>;
   createAttempt(input: CreateMembershipAttemptInput): Promise<CreateMembershipAttemptResult | null>;
@@ -171,6 +172,15 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
       this.orders.set(order.id, order);
       return { order: cloneCheckoutOrder(order), created: true };
     });
+  }
+
+  async listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]> {
+    assertOrderHistoryPage(userId, limit, offset);
+    return [...this.orders.values()]
+      .filter((order) => order.userId === userId)
+      .sort(compareNewest)
+      .slice(offset, offset + limit)
+      .map(cloneCheckoutOrder);
   }
 
   async findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null> {
@@ -494,6 +504,22 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
       [userId, idempotencyKeyHash],
     );
     return result.rows[0] ? mapOrderRow(result.rows[0]) : null;
+  }
+
+  async listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]> {
+    assertOrderHistoryPage(userId, limit, offset);
+    const result = await this.pool.query(
+      `SELECT id, user_id, plan_version_id, price_id, product_code,
+              plan_version, plan_display_name, price_code, amount_minor,
+              currency, period_unit, period_count, status,
+              idempotency_key_hash, request_hash, created_at, updated_at
+         FROM membership_checkout_orders
+        WHERE user_id = $1::uuid
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2 OFFSET $3`,
+      [userId, limit, offset],
+    );
+    return result.rows.map(mapOrderRow);
   }
 
   async findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null> {
@@ -883,6 +909,13 @@ function isCatalogEntryShapeValid(entry: MembershipPaymentCatalogEntry): boolean
     Number.isFinite(entry.price.availableFrom.getTime()) &&
     (!entry.price.availableUntil || Number.isFinite(entry.price.availableUntil.getTime()))
   );
+}
+
+function assertOrderHistoryPage(userId: string, limit: number, offset: number): void {
+  assertIdentifiers(userId);
+  // Service fetches one extra row to determine whether another page exists.
+  if (!Number.isInteger(limit) || limit < 1 || limit > 51 ||
+      !Number.isInteger(offset) || offset < 0 || offset > 10000) throw referenceInvalid();
 }
 
 function assertIdentifiers(...values: string[]): void {

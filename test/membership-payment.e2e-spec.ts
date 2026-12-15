@@ -180,6 +180,24 @@ describe('membership checkout/payment API', () => {
       checkoutUrl: 'https://pay.example/e2e-checkout',
     });
     expect(attempt.body.data.providerReference).toBeUndefined();
+
+    await request(app.getHttpServer()).get('/api/v1/membership/orders').expect(401);
+    const history = await request(app.getHttpServer())
+      .get('/api/v1/membership/orders?limit=1')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .expect(200);
+    expect(history.body.data).toMatchObject({ items: [{ id: orderId }], nextOffset: null });
+    expect(history.body.data.items[0]).not.toHaveProperty('attempt');
+    expect(history.body.data.items[0]).not.toHaveProperty('userId');
+    const otherHistory = await request(app.getHttpServer())
+      .get('/api/v1/membership/orders')
+      .set('Authorization', `Bearer ${otherAccessToken}`)
+      .expect(200);
+    expect(otherHistory.body.data).toEqual({ items: [], nextOffset: null });
+    await request(app.getHttpServer())
+      .get('/api/v1/membership/orders?limit=51')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .expect(400);
   });
 });
 

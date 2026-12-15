@@ -198,7 +198,8 @@ export class MembershipPaymentService {
         localAttemptReference: prepared.attempt.localAttemptReference,
         amountMinor: prepared.attempt.amountMinor,
         currency: prepared.attempt.currency,
-        description: `CongDongNgonNgu ${order.productCode} v${order.planVersion}`,
+        // Compatible with PayOS merchant accounts limited to nine characters.
+        description: `CDNN${order.id.slice(0, 5).toUpperCase()}`,
         expiresAt: prepared.attempt.expiresAt,
         returnUrl: this.paymentReturnUrl(order.id, 'success'),
         cancelUrl: this.paymentReturnUrl(order.id, 'cancelled'),
@@ -237,6 +238,27 @@ export class MembershipPaymentService {
     }
     if (!completed) throw this.attemptStateUnavailable();
     return this.toAttemptResponse(completed);
+  }
+
+  async listOrders(userId: string, limit = 20, offset = 0): Promise<{
+    items: Omit<MembershipCheckoutOrderResponse, 'attempt'>[];
+    nextOffset: number | null;
+  }> {
+    this.assertUserId(userId);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50 ||
+        !Number.isInteger(offset) || offset < 0 || offset > 10000) {
+      throw new BadRequestException({ code: 'PAYMENT_HISTORY_PAGE_INVALID', message: 'Invalid payment history page.' });
+    }
+    try {
+      const rows = await this.repository.listOwnedOrders(userId, limit + 1, offset);
+      const items = rows.slice(0, limit).map((order) => {
+        const { attempt: _attempt, ...summary } = this.toOrderResponse(order, null);
+        return summary;
+      });
+      return { items, nextOffset: rows.length > limit && offset + limit <= 10000 ? offset + limit : null };
+    } catch (error) {
+      throw this.mapRepositoryError(error);
+    }
   }
 
   async getOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrderResponse> {

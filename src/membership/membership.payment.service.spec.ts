@@ -181,6 +181,21 @@ describe('MembershipPaymentService', () => {
     expect(second.order.id).not.toBe(first.order.id);
   });
 
+  it('lists only owned order summaries, newest first, with bounded pagination', async () => {
+    const service = createService();
+    const a = await service.createOrder(USER_ID, 'history-key-001', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const b = await service.createOrder(USER_ID, 'history-key-002', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await service.createOrder(OTHER_USER_ID, 'history-key-003', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const first = await service.listOrders(USER_ID, 1, 0);
+    const next = await service.listOrders(USER_ID, 1, first.nextOffset!);
+    expect(first.nextOffset).toBe(1);
+    expect(next.nextOffset).toBeNull();
+    expect([first.items[0].id, next.items[0].id]).toEqual([a.order.id, b.order.id].sort().reverse());
+    expect(first.items[0]).not.toHaveProperty('attempt');
+    expect(JSON.stringify(first)).not.toMatch(/userId|requestHash|idempotencyKeyHash|providerReference/iu);
+    await expect(service.listOrders(USER_ID, 51)).rejects.toMatchObject({ response: { code: 'PAYMENT_HISTORY_PAGE_INVALID' } });
+  });
+
   it('creates one open payment attempt under double-click and replays it without a second provider call', async () => {
     const provider = new TestPaymentProvider();
     const service = createService(provider);

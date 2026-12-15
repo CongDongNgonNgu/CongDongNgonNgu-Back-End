@@ -40,6 +40,18 @@ describe('PostgresMembershipPaymentRepository', () => {
     expect(String(query.mock.calls[0][0])).not.toMatch(/secret|webhook|raw_payload/iu);
   });
 
+  it('uses an owner-filtered, bounded and deterministically ordered history query', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const query = jest.fn(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
+    const repository = new PostgresMembershipPaymentRepository({ query } as unknown as Pool);
+    await expect(repository.listOwnedOrders(userId, 21, 20)).resolves.toEqual([]);
+    expect(query.mock.calls[0][0]).toContain('WHERE user_id = $1::uuid');
+    expect(query.mock.calls[0][0]).toContain('ORDER BY created_at DESC, id DESC');
+    expect(query.mock.calls[0][1]).toEqual([userId, 21, 20]);
+    await expect(repository.listOwnedOrders(userId, 52, 0)).rejects.toThrow();
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
   it('maps only an active server catalog price and keeps monetary facts as bigint', async () => {
     const query = jest.fn(async (_sql: string) => ({
       rows: [{
