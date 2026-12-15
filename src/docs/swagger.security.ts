@@ -63,6 +63,7 @@ export function swaggerSecurity(config: SwaggerConfig, environment: string) {
   if (
     config.enabled &&
     environment === "production" &&
+    !config.publicReadOnly &&
     (!config.username || !config.password)
   )
     throw new Error("Production Swagger requires documentation credentials");
@@ -74,7 +75,7 @@ export function swaggerSecurity(config: SwaggerConfig, environment: string) {
     response.setHeader("Cache-Control", "private, no-store");
     response.setHeader("X-Robots-Tag", "noindex, nofollow");
     response.vary("Authorization");
-    if (config.username && config.password) {
+    if (!config.publicReadOnly && config.username && config.password) {
       if (!isSecureDocumentationRequest(request, config.trustLoopbackProxy)) {
         response
           .status(403)
