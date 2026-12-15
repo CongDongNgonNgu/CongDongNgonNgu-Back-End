@@ -24,6 +24,7 @@ describe("Phase30 internal atomic initial binding", () => {
       )
       .sort();
     for (const f of files) await db.migration(f);
+    await db.migration('0041_phase30_community_attachment_order.sql');
   }, 180000);
   afterAll(async () => db.close());
   beforeEach(async () => {
@@ -424,5 +425,47 @@ describe("Phase30 internal atomic initial binding", () => {
     await expect(repo.createQuestion({...specializedInput(),attachmentIds:[id],permittedAttachmentFormats:[]})).rejects.toThrow();
     expect((await db.pool.query('SELECT id FROM community_posts WHERE author_user_id=$1',[actor])).rowCount).toBe(0);
     expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
+
+  async function editablePost(ids: string[], formats: ('TEXT'|'VIDEO')[] = ['TEXT']) {
+    const repo=new PostgresCommunityRepository(db.pool);
+    const created=await repo.createPost({authorUserId:actor,targetLanguageCode:'en',postType:'DISCUSSION',content:'Original synthetic body',cefrLevel:null,topic:null,visibility:'PRIVATE',createdAt:new Date(),attachmentIds:ids,permittedAttachmentFormats:formats});
+    return {repo,created};
+  }
+  const editClock=()=>({updatedAt:new Date(),editedAt:new Date(),attachmentActorId:actor,permittedAttachmentFormats:['TEXT'] as const});
+  it('reorders four retained files atomically without changing their first-binding identity', async () => {
+    const ids=await Promise.all([0,1,2,3].map(()=>ready())),{repo,created}=await editablePost(ids);
+    const before=(await db.pool.query('SELECT id,first_bound_at FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows;
+    await repo.updatePost(created.id,{...editClock(),attachmentIds:[...ids].reverse()});
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY position',[created.id])).rows.map(row=>row.attachment_id)).toEqual([...ids].reverse());
+    expect((await db.pool.query('SELECT id,first_bound_at FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows).toEqual(before);
+  });
+  it('retains, adds and tombstones removed files in the same authorized parent edit', async () => {
+    const ids=[await ready(),await ready()],newId=await ready(),{repo,created}=await editablePost(ids);
+    await repo.updatePost(created.id,{...editClock(),attachmentIds:[newId,ids[0]],content:'Edited synthetic body'});
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY position',[created.id])).rows.map(row=>row.attachment_id)).toEqual([newId,ids[0]]);
+    expect((await db.pool.query('SELECT state FROM attachments WHERE id=$1',[ids[1]])).rows[0].state).toBe('DELETED');
+    expect((await db.pool.query('SELECT removed_at FROM attachment_bindings WHERE attachment_id=$1',[ids[1]])).rows[0].removed_at).not.toBeNull();
+    await expect(repo.updatePost(created.id,{...editClock(),attachmentIds:[ids[1]],content:'Must roll back'})).rejects.toThrow();
+    expect((await repo.findPostById(created.id))!.content).toBe('Edited synthetic body');
+  });
+  it('preserves omitted attachment IDs and applies fresh parent visibility to retained files', async () => {
+    const ids=[await ready()],{repo,created}=await editablePost(ids);
+    expect(await repo.listPostAttachments(created.id,null,['TEXT'])).toEqual([]);
+    await repo.updatePost(created.id,{...editClock(),visibility:'PUBLIC'});
+    expect((await repo.listPostAttachments(created.id,null,['TEXT'])).map(row=>row.id)).toEqual(ids);
+    expect((await db.pool.query('SELECT community_visibility FROM attachments WHERE id=$1',[ids[0]])).rows[0].community_visibility).toBe('PRIVATE');
+  });
+  it('rejects an unauthorized editor and rolls back a post-type change that invalidates retained media', async () => {
+    const id=await ready({format:'VIDEO'}),{repo,created}=await editablePost([id],['VIDEO']);
+    await expect(repo.updatePost(created.id,{...editClock(),attachmentActorId:other,content:'Unauthorized'})).rejects.toThrow();
+    await expect(repo.updatePost(created.id,{...editClock(),permittedAttachmentFormats:['VIDEO'],postType:'QUESTION',content:'Invalid media type'})).rejects.toThrow();
+    expect((await repo.findPostById(created.id))!).toMatchObject({postType:'DISCUSSION',content:'Original synthetic body'});
+    expect((await db.pool.query('SELECT state FROM attachments WHERE id=$1',[id])).rows[0].state).toBe('READY');
+  });
+  it('defers only Community position uniqueness and still rejects duplicates at commit', async () => {
+    const ids=[await ready(),await ready()],{created}=await editablePost(ids);
+    await expect(transaction(db.pool,async c=>{await c.query('SET CONSTRAINTS phase30_community_live_attachment_position DEFERRED');await c.query('UPDATE attachment_bindings SET position=0 WHERE community_post_id=$1',[created.id]);})).rejects.toThrow();
+    expect((await db.pool.query('SELECT position FROM attachment_bindings WHERE community_post_id=$1 ORDER BY position',[created.id])).rows.map(row=>row.position)).toEqual([0,1]);
   });
 });

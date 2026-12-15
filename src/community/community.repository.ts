@@ -48,6 +48,10 @@ export interface CreateCommunityPostInput {
 }
 
 export interface UpdateCommunityPostInput {
+  attachmentIds?: readonly string[];
+  permittedAttachmentFormats?: readonly AttachmentFormat[];
+  attachmentActorId?: string;
+
   targetLanguageCode?: string;
   postType?: CommunityPostType;
   content?: string;
@@ -195,6 +199,7 @@ export class InMemoryCommunityRepository implements CommunityRepository {
   }
 
   async updatePost(id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null> {
+    if (input.attachmentIds !== undefined) throw new AttachmentInitiationUnavailable();
     const post = this.posts.get(id);
     if (!post) return null;
     if (input.targetLanguageCode !== undefined) post.targetLanguageCode = input.targetLanguageCode;

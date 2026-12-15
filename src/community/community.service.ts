@@ -327,14 +327,22 @@ export class CommunityService {
   ): Promise<CommunityPostResponse> {
     const current = await this.requireMutablePost(id, userId);
     const normalized = await this.normalizePostUpdate(input);
-    if (Object.keys(normalized).length === 0) {
+    if (input.attachmentIds !== undefined) {
+      this.attachmentCreateOptions(input.attachmentIds);
+      if (!this.attachmentFormats.length) throw attachmentHttpError(new AttachmentInitiationUnavailable());
+    }
+    if (Object.keys(normalized).length === 0 && input.attachmentIds === undefined) {
       return communityFailure('COMMUNITY_UPDATE_EMPTY', 'At least one post field must be changed');
     }
     const now = new Date();
     const post = await this.repository.updatePost(id, {
       ...normalized,
+      ...(this.attachmentFormats.length ? { attachmentActorId: userId, permittedAttachmentFormats: this.attachmentFormats, ...(input.attachmentIds !== undefined ? { attachmentIds: [...input.attachmentIds] } : {}) } : {}),
       updatedAt: now,
       editedAt: now,
+    }).catch(error => {
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
+      throw error;
     });
     if (!post) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);

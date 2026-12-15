@@ -1,3 +1,4 @@
+import { editCommunityAttachments } from '../attachments/binding/community-attachment-edit';
 import type { SqlQuery } from '../common/sql.port';
 import { transaction } from '../study-groups/study-group.store';
 import { bindNewParent } from '../attachments/binding/attachment-binding';
@@ -144,6 +145,18 @@ export class PostgresCommunityRepository implements CommunityRepository {
   }
 
   async updatePost(id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null> {
+    if (!input.attachmentActorId) return this.updatePostRow(this.pool, id, input);
+    return transaction(this.pool, client => editCommunityAttachments(
+      client, input.attachmentActorId!, id, input.attachmentIds, input.permittedAttachmentFormats ?? [],
+      async () => {
+        const result = await this.updatePostRow(client, id, input);
+        if (!result) throw opaqueAttachmentAuthorizationError();
+        return result;
+      },
+    ));
+  }
+
+  private async updatePostRow(executor: SqlQuery, id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null> {
     const values: unknown[] = [id];
     const updates: string[] = [];
     if (input.targetLanguageCode !== undefined) {
@@ -175,7 +188,7 @@ export class PostgresCommunityRepository implements CommunityRepository {
     values.push(input.editedAt);
     updates.push('edited_at = $' + values.length);
 
-    const result = await this.pool.query(
+    const result = await executor.query(
       `WITH updated AS (
          UPDATE community_posts
          SET ${updates.join(', ')}

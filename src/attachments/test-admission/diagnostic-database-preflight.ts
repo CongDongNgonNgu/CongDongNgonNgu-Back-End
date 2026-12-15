@@ -46,6 +46,7 @@ export const DIAGNOSTIC_MIGRATION_FILES = Object.freeze([
   "0038_phase27_group_collaboration.sql",
   "0039_phase30_attachments.sql",
   "0040_phase30_group_attachment_fingerprints.sql",
+  "0041_phase30_community_attachment_order.sql",
   "0042_phase30_message_attachment_fingerprints.sql",
 ] as const);
 export const DIAGNOSTIC_DATABASE_IDENTITY_SQL =
