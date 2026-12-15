@@ -6,7 +6,8 @@ const { Pool } = require('pg');
 const { PostgresAiPurchasedCreditRepository } = require('../dist/ai/ai.purchased-credit.repository.js');
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
-const PURCHASE = '33333333-3333-4333-8333-333333333333';
+const PACK = '33333333-3333-4333-8333-333333333333';
+const { AiPurchasedCreditCheckout } = require('../dist/ai/ai.purchased-credit.checkout.js');
 
 async function main() {
   const raw = process.env.PAY324_AI_CREDIT_TEST_DATABASE_URL;
@@ -29,16 +30,50 @@ async function main() {
     // Minimal identity fixture; this dedicated database is never used by the app.
     await pool.query('CREATE TABLE users (id uuid PRIMARY KEY)');
     await pool.query('INSERT INTO users (id) VALUES ($1), ($2)', [OWNER, OTHER]);
-    await pool.query(fs.readFileSync(path.join(__dirname, '../database/candidates/pay324_ai_credit.sql'), 'utf8'));
-    await pool.query(
-      "INSERT INTO ai_credit_verified_purchases (id,user_id,provider_code,provider_reference,amount_minor,currency,tokens,settled_at) VALUES ($1,$2,'payos','test-link-001',10000,'VND',1000,now())",
-      [PURCHASE, OWNER],
-    );
-    const repo = new PostgresAiPurchasedCreditRepository(pool);
-    await assert.rejects(repo.grantVerifiedPurchase(OTHER, PURCHASE), { code: 'CREDIT_CONFLICT' });
-    const grants = await Promise.all(Array.from({ length: 6 }, () => repo.grantVerifiedPurchase(OWNER, PURCHASE)));
+    await pool.query("CREATE TABLE membership_payment_attempts (id uuid PRIMARY KEY, provider_code varchar(32) NOT NULL, provider_reference varchar(200))");
+    await pool.query("INSERT INTO membership_payment_attempts VALUES (gen_random_uuid(),'payos','membership-link')");
+    const schemaClient=await pool.connect();
+    try {
+      await schemaClient.query('BEGIN');
+      for (const file of ['pay324_ai_credit.sql','pay324_ai_credit_orders.sql']) {
+        await schemaClient.query(fs.readFileSync(path.join(__dirname,'../database/candidates',file),'utf8'));
+      }
+      await schemaClient.query('COMMIT');
+    } catch(error) { await schemaClient.query('ROLLBACK'); throw error; }
+    finally { schemaClient.release(); }
+    await pool.query("INSERT INTO ai_credit_packs(id,code,amount_minor,tokens,active) VALUES ($1,'TEST_PACK',10000,1000,true)",[PACK]);
+    const repo=new PostgresAiPurchasedCreditRepository(pool);
+    const orders=await Promise.all(Array.from({length:4},()=>repo.createOrder(OWNER,PACK,'a'.repeat(64))));
+    const order=orders[0];
+    assert.ok(orders.every(value=>value.id===order.id&&value.amountMinor===10000n&&value.tokens===1000n));
+    assert.equal(await repo.getOrder(OTHER,order.id),null);
+    await pool.query("UPDATE ai_credit_packs SET amount_minor=20000,tokens=2000 WHERE id=$1",[PACK]);
+    assert.equal((await repo.getOrder(OWNER,order.id)).amountMinor,10000n);
+    await assert.rejects(repo.bindVerifiedLink(OWNER,order.id,'membership-link'),{code:'23505'});
+    await repo.bindVerifiedLink(OWNER,order.id,'test-link-001');
+    await assert.rejects(pool.query("INSERT INTO membership_payment_attempts VALUES (gen_random_uuid(),'payos','test-link-001')"),{code:'23505'});
+    const settledAt=new Date();
+    const evidence={ownerId:OWNER,orderId:order.id,providerReference:'test-link-001',amountMinor:10000n,settledAt};
+    await assert.rejects(repo.settleVerifiedOrder({...evidence,ownerId:OTHER}),{code:'CREDIT_CONFLICT'});
+    await assert.rejects(repo.settleVerifiedOrder({...evidence,amountMinor:20000n}),{code:'CREDIT_CONFLICT'});
+    let paid=9999n;
+    const checkout=new AiPurchasedCreditCheckout(repo,{
+      code:'payos',isAvailable:()=>true,
+      inspectCheckout:async input=>{
+        assert.equal(input.localAttemptReference,order.localAttemptReference);
+        assert.equal(input.providerReference,'test-link-001');
+        assert.equal(input.amountMinor,10000n);
+        return {status:'PAID',amountMinor:10000n,amountPaidMinor:paid,amountRemainingMinor:10000n-paid,settledAt};
+      },
+    });
+    await assert.rejects(checkout.reconcile(OWNER,order.id),{code:'CREDIT_CONFLICT'});
+    paid=10000n;
+    const grants=await Promise.all(Array.from({length:6},()=>checkout.reconcile(OWNER,order.id)));
     assert.ok(grants.every(value => value.available === 1000n && value.granted === 1000n));
     assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM ai_credit_grants')).rows[0].n, 1);
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM ai_credit_verified_purchases')).rows[0].n, 1);
+    assert.equal((await repo.getOrder(OWNER,order.id)).status,'PAID');
+    console.log('PAY324_AI_ORDER_BINDING=PASS (synthetic provider; cross-product bound link claim)');
     const attempts = await Promise.allSettled([
       repo.reserve(OWNER, 'request-a', 700n), repo.reserve(OWNER, 'request-b', 700n),
     ]);

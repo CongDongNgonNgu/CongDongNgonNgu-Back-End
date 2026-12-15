@@ -31,3 +31,13 @@ transitions. They are not applied or registered in the runtime. The integration
 PR targets dev in draft mode so the existing dev/main-only CI can evaluate the
 combined source. Do not merge until all gates are satisfied. A separate actual
 PostgreSQL proof and cross-product settlement identity are still required.
+
+## Credit order binding candidate
+
+Apply `database/candidates/pay324_ai_credit_orders.sql` only after the ledger
+candidate, within a dedicated transaction. It adds pack/order snapshots, binds
+verified purchase rows to exact order facts, and claims provider link IDs across
+membership and AI orders, including existing membership link IDs. It has no live
+checkout dispatch or public controller. Numeric PayOS order-code collision
+prevention before dispatch, lost-response recovery, approved pack prices and
+refund policy remain required. Synthetic provider proof is not live PayOS acceptance.
