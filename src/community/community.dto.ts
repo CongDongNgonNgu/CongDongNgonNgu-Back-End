@@ -1,6 +1,10 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  ValidateIf,
   IsInt,
   IsOptional,
   IsString,
@@ -12,6 +16,14 @@ import {
 } from 'class-validator';
 
 export class CreatePostDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Ordered READY attachment UUIDs; initial binding is atomic with the new post' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  attachmentIds?: string[];
+
   @ApiProperty({ type: String, maxLength: 32 })
   @IsString()
   @MaxLength(32)

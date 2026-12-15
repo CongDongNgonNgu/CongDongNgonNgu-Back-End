@@ -1,3 +1,9 @@
+import type { SqlQuery } from '../common/sql.port';
+import { transaction } from '../study-groups/study-group.store';
+import { bindNewParent } from '../attachments/binding/attachment-binding';
+import { authorizeBoundParent, AttachmentAuthorizationError, opaqueAttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
+import { selectAttachmentMetadata } from '../attachments/access/attachment-access';
+import type { AttachmentFormat } from '../attachments/attachment-policy';
 import { communitySearchQuery } from './community-search-query';
 import { communityFailure } from './community.errors';
 import type { Pool } from 'pg';
@@ -9,6 +15,7 @@ import type {
   CommunityListResult,
   CommunityModerationState,
   CommunityPostRecord,
+  CommunityPostAttachment,
   CommunityPostType,
   CommunityReactionType,
   CommunityReportCategory,
@@ -36,7 +43,27 @@ export class PostgresCommunityRepository implements CommunityRepository {
   constructor(private readonly pool: Pool) {}
 
   async createPost(input: CreateCommunityPostInput): Promise<CommunityPostRecord> {
-    const result = await this.pool.query(
+    const ids = input.attachmentIds;
+    if (!ids?.length) return this.insertPost(this.pool, input);
+    return transaction(this.pool, async client => {
+      const created = await bindNewParent(client, input.authorUserId, ids, async tx => {
+        // Match domain-before-attachment order before creating the new parent.
+        const actor = await tx.query("SELECT id FROM users WHERE id=$1 AND status='ACTIVE' AND email_verified_at IS NOT NULL FOR UPDATE", [input.authorUserId]);
+        if (actor.rowCount !== 1) throw opaqueAttachmentAuthorizationError();
+        const language = await tx.query('SELECT id FROM languages WHERE code=$1 AND active=true FOR SHARE', [input.targetLanguageCode]);
+        if (language.rowCount !== 1) throw new CommunityRepositoryConflictError('Language is unavailable');
+        const result = await this.insertPost(tx, input);
+        return { parent: { kind: 'COMMUNITY' as const, postId: result.id }, result };
+      });
+      // Denial before COMMIT rolls back both the parent and every binding.
+      const rows = await client.query<{format: AttachmentFormat}>('SELECT format FROM attachments WHERE id=ANY($1::uuid[])', [[...ids]]);
+      if (rows.rows.length !== ids.length || rows.rows.some(row => !input.permittedAttachmentFormats?.includes(row.format))) throw opaqueAttachmentAuthorizationError();
+      return created.result;
+    });
+  }
+
+  private async insertPost(query: SqlQuery, input: CreateCommunityPostInput): Promise<CommunityPostRecord> {
+    const result = await query.query(
       `WITH inserted AS (
          INSERT INTO community_posts (
            author_user_id,
@@ -79,6 +106,30 @@ export class PostgresCommunityRepository implements CommunityRepository {
     );
     if (!result.rows[0]) throw new CommunityRepositoryConflictError('Language is unavailable');
     return mapPost(result.rows[0]);
+  }
+
+  // Bounded parent-JSON references only. Full attachment metadata/status and
+  // file/HEAD/preview requests retain their own admission, rates and egress.
+  async listPostAttachments(postId: string, viewerUserId: string | null, formats: readonly AttachmentFormat[]): Promise<CommunityPostAttachment[]> {
+    if (!formats.length) return [];
+    try {
+      return await transaction(this.pool, async client => {
+        await authorizeBoundParent(client, viewerUserId, { kind: 'COMMUNITY', postId });
+        const bindings = (await client.query<{attachment_id: string; position: number}>(
+          "SELECT b.attachment_id,b.position FROM attachment_bindings b JOIN attachments a ON a.id=b.attachment_id WHERE b.community_post_id=$1 AND b.removed_at IS NULL AND a.state='READY' AND a.first_bound_at IS NOT NULL ORDER BY b.attachment_id LIMIT 5 FOR SHARE OF b", [postId],
+        )).rows;
+        if (bindings.length > 4) throw opaqueAttachmentAuthorizationError();
+        const items: { position: number; value: CommunityPostAttachment }[] = [];
+        for (const binding of bindings) {
+          const metadata = await selectAttachmentMetadata(client, viewerUserId, binding.attachment_id);
+          if (formats.includes(metadata.format)) items.push({ position: binding.position, value: { id: metadata.id, format: metadata.format, caption: metadata.caption, alt: metadata.alt } });
+        }
+        return items.sort((a,b) => a.position-b.position).map(item => item.value);
+      });
+    } catch (error) {
+      if (error instanceof AttachmentAuthorizationError) return [];
+      throw error;
+    }
   }
 
   async findPostById(id: string): Promise<CommunityPostRecord | null> {
