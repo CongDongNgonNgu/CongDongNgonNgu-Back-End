@@ -1,3 +1,4 @@
+import { PostgresCommunityRepository } from '../../src/community/postgres-community.repository';
 ﻿import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
@@ -356,4 +357,45 @@ describe("Phase30 internal atomic initial binding", () => {
       ).rows,
     ).toEqual([{ attachment_id: id, group_text_id: text, position: 0 }]);
   });
+  function actualPost(ids: string[], formats: ('TEXT' | 'IMAGE' | 'VIDEO')[] = ['TEXT'], visibility: 'PUBLIC' | 'PRIVATE' = 'PRIVATE') {
+    return new PostgresCommunityRepository(db.pool).createPost({ authorUserId: actor, targetLanguageCode: 'en', postType: 'DISCUSSION', content: 'Actual Community create transaction', cefrLevel: null, topic: null, visibility, createdAt: new Date(), attachmentIds: ids, permittedAttachmentFormats: formats });
+  }
+  it('actual Community create binds ordered IDs and projects only current public safe fields', async () => {
+    const ids = [await ready({visibility:'PUBLIC'}), await ready({visibility:'PUBLIC'})].sort().reverse();
+    const created = await actualPost(ids, ['TEXT'], 'PUBLIC'), repository = new PostgresCommunityRepository(db.pool);
+    const projected = await repository.listPostAttachments(created.id, null, ['TEXT']);
+    expect(projected).toEqual(ids.map(id => ({id, format:'TEXT', caption:'', alt:''})));
+    expect(JSON.stringify(projected)).not.toMatch(/filename|expiresAt|locator|sha256|uploader|scope/);
+    expect(await repository.listPostAttachments(created.id, other, ['TEXT'])).toEqual(projected);
+    expect(await repository.listPostAttachments(created.id, null, ['IMAGE'])).toEqual([]);
+    await db.pool.query("UPDATE community_posts SET moderation_state='HIDDEN' WHERE id=$1", [created.id]);
+    expect(await repository.listPostAttachments(created.id, null, ['TEXT'])).toEqual([]);
+  });
+  it('actual create preserves the four-attachment bound and rejects a fifth before parent mutation', async () => {
+    const ids=[];for(let n=0;n<4;n++)ids.push(await ready());
+    const created=await actualPost(ids), repository=new PostgresCommunityRepository(db.pool);
+    expect((await repository.listPostAttachments(created.id,actor,['TEXT'])).map(row=>row.id)).toEqual(ids);
+    await expect(actualPost([...ids,randomUUID()])).rejects.toMatchObject({code:'ATTACHMENT_BINDING_CONFLICT'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(1);
+  });
+  it('actual Community create private binding does not leak to anonymous or another actor', async () => {
+    const id=await ready(), created=await actualPost([id]), repository=new PostgresCommunityRepository(db.pool);
+    expect((await repository.listPostAttachments(created.id, actor, ['TEXT'])).map(row=>row.id)).toEqual([id]);
+    expect(await repository.listPostAttachments(created.id, null, ['TEXT'])).toEqual([]);
+    expect(await repository.listPostAttachments(created.id, other, ['TEXT'])).toEqual([]);
+  });
+  it('actual Community binding failure rolls back inserted parent and every earlier binding', async () => {
+    const own=await ready(), foreign=await ready({owner:other});
+    await expect(actualPost([own,foreign])).rejects.toMatchObject({code:'ATTACHMENT_UNAVAILABLE'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[own])).rows[0].first_bound_at).toBeNull();
+  });
+  it('format capability denial rolls back both parent and completed binding mutations', async () => {
+    const id=await ready();await expect(actualPost([id],['IMAGE'])).rejects.toMatchObject({code:'ATTACHMENT_UNAVAILABLE'});
+    expect((await db.pool.query('SELECT id FROM community_posts')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings')).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
+
 });

@@ -4,6 +4,14 @@ import { InMemoryProfileRepository } from './profile.repository';
 import { ProfileService } from './profile.service';
 
 describe('ProfileService', () => {
+  it('exposes the actual catalog UUID additively without replacing code or slug', async () => {
+    const { profiles, service } = createService();
+    const [record] = await profiles.findByCodes(['en']);
+    const list = await service.listLanguages();
+    expect(list.find(language => language.code === 'en')).toMatchObject({ id: record.id, code: 'en', slug: 'english' });
+    expect(await service.getLanguageBySlug('english')).toMatchObject({ id: record.id, code: 'en', slug: 'english' });
+  });
+
   it('supports multiple native and learning languages with one primary target', async () => {
     const { identity, service } = createService();
     const user = await createUser(identity, 'multilingual@example.com');

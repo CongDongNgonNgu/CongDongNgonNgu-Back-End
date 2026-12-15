@@ -130,6 +130,7 @@ export interface PublicProfileResponse {
 }
 
 export interface LanguageCatalogResponse {
+  id: string;
   code: string;
   slug: string;
   nativeName: string;
@@ -411,6 +412,7 @@ function toLanguageCatalogResponse(
   language: LanguageCatalogRecord,
 ): LanguageCatalogResponse {
   return {
+    id: language.id,
     code: language.code,
     slug: language.slug,
     nativeName: language.nativeName,

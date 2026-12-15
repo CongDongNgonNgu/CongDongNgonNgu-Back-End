@@ -1,3 +1,5 @@
+import type { AttachmentDraftStatus } from '../attachments/initiation/attachment-draft-repository';
+export type CommunityPostAttachment = Pick<AttachmentDraftStatus, 'id' | 'format' | 'caption' | 'alt'>;
 import type { CommunitySearchPosition } from './community-search';
 export const COMMUNITY_POST_TYPES = [
   'DISCUSSION',
