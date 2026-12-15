@@ -106,7 +106,7 @@ describe('PostgresMembershipPaymentRepository', () => {
 
   it('locks the order before selecting an open attempt and never updates a non-created attempt', async () => {
     const query = jest.fn(async (sql: string) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK' || sql.includes('pg_advisory_xact_lock')) return { rows: [] };
       if (sql.includes('FROM membership_payment_attempts')) {
         return { rows: [] };
       }
@@ -176,7 +176,8 @@ describe('PostgresMembershipPaymentRepository', () => {
     expect(result?.shouldCallProvider).toBe(true);
     expect(String(query.mock.calls.find(([sql]) => sql.includes('FROM membership_checkout_orders'))?.[0]))
       .toContain('FOR UPDATE');
-    expect(String(query.mock.calls.find(([sql]) => sql.includes('PROVIDER_RECONCILIATION_REQUIRED'))?.[0])).toContain("provider_code = 'payos'");
+    expect(String(query.mock.calls.find(([sql]) => sql.includes('a.order_id <> $2::uuid'))?.[0])).toContain("a.provider_code = 'payos'");
+    expect(String(query.mock.calls.find(([sql]) => sql.includes('pg_advisory_xact_lock'))?.[0])).toContain('hashtextextended');
     expect(String(query.mock.calls.find(([sql]) => sql.includes('UPDATE membership_payment_attempts'))?.[0]))
       .toContain("status = 'EXPIRED'::membership_payment_attempt_status");
   });

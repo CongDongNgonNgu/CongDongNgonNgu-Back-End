@@ -213,6 +213,9 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
         throw orderNotPayable();
       }
       for (const attempt of this.attempts.values()) {
+        if (attempt.userId === input.userId && attempt.orderId !== order.id &&
+            this.orders.get(attempt.orderId)?.status === 'PENDING_PAYMENT' &&
+            blocksOtherPayOsOrder(attempt)) throw reconciliationRequired();
         if (attempt.orderId !== order.id) continue;
         if (requiresPayOsReconciliation(attempt, input.now)) throw reconciliationRequired();
         if (
@@ -561,6 +564,9 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // Serialize link creation across all membership orders of the same owner.
+      // This uses the existing membership user lock; no global payment lock.
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [input.userId]);
       const existing = await client.query(
         `SELECT id, user_id, order_id, provider_code, local_attempt_reference,
                 provider_reference, checkout_url, amount_minor, currency, status,
@@ -597,13 +603,26 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
         await client.query('COMMIT');
         throw orderNotPayable();
       }
+      const otherUnresolved = await client.query(
+        `SELECT a.id FROM membership_payment_attempts a
+          JOIN membership_checkout_orders o ON o.id = a.order_id
+          WHERE a.user_id = $1::uuid AND a.order_id <> $2::uuid
+            AND o.status = 'PENDING_PAYMENT'::membership_order_status
+            AND a.provider_code = 'payos'
+            AND (a.status IN ('CREATED', 'PENDING', 'EXPIRED')
+              OR (a.status = 'FAILED' AND COALESCE(a.failure_code, '') NOT IN
+                ('PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED')))
+          LIMIT 1`,
+        [input.userId, input.orderId],
+      );
+      if (otherUnresolved.rows[0]) throw reconciliationRequired();
       // The order lock serializes retry decisions. Local expiry or timeout
       // does not prove that a PayOS link was never created or paid.
       const uncertain = await client.query(
         `SELECT id FROM membership_payment_attempts
           WHERE order_id = $1::uuid AND provider_code = 'payos'
             AND ((status = 'FAILED'::membership_payment_attempt_status
-                    AND failure_code = 'PROVIDER_RECONCILIATION_REQUIRED')
+                    AND COALESCE(failure_code, '') NOT IN ('PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED'))
               OR status = 'EXPIRED'::membership_payment_attempt_status
               OR (status IN ('CREATED'::membership_payment_attempt_status, 'PENDING'::membership_payment_attempt_status)
                     AND expires_at <= $2::timestamptz))
@@ -1002,9 +1021,16 @@ function toDate(value: unknown): Date {
   return date;
 }
 
+function blocksOtherPayOsOrder(attempt: MembershipPaymentAttempt): boolean {
+  return attempt.providerCode === 'payos' && (
+    ['CREATED', 'PENDING', 'EXPIRED'].includes(attempt.status) ||
+    (attempt.status === 'FAILED' && !['PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED'].includes(attempt.failureCode ?? ''))
+  );
+}
+
 function requiresPayOsReconciliation(attempt: MembershipPaymentAttempt, now: Date): boolean {
   return attempt.providerCode === 'payos' && (
-    (attempt.status === 'FAILED' && attempt.failureCode === 'PROVIDER_RECONCILIATION_REQUIRED') ||
+    (attempt.status === 'FAILED' && blocksOtherPayOsOrder(attempt)) ||
     attempt.status === 'EXPIRED' ||
     ((attempt.status === 'CREATED' || attempt.status === 'PENDING') && attempt.expiresAt.getTime() <= now.getTime())
   );

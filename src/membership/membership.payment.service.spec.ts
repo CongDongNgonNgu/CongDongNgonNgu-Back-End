@@ -251,6 +251,24 @@ describe('MembershipPaymentService', () => {
     expect(provider.calls).toBe(1);
   });
 
+  it('serializes PayOS checkout across different orders for one owner but not other users', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos' });
+    const service = createService(provider);
+    const a = await service.createOrder(USER_ID, 'cross-order-001', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const b = await service.createOrder(USER_ID, 'cross-order-002', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const other = await service.createOrder(OTHER_USER_ID, 'cross-order-003', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempts = await Promise.allSettled([
+      service.createPaymentAttempt(USER_ID, a.order.id, 'cross-attempt-001'),
+      service.createPaymentAttempt(USER_ID, b.order.id, 'cross-attempt-002'),
+    ]);
+    expect(attempts.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const failure = attempts.find(result => result.status === 'rejected');
+    expect(failure).toMatchObject({ reason: { response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } } });
+    expect(provider.calls).toBe(1);
+    await expect(service.createPaymentAttempt(OTHER_USER_ID, other.order.id, 'cross-attempt-003')).resolves.toMatchObject({ status: 'PENDING' });
+    expect(provider.calls).toBe(2);
+  });
+
   it('does not automatically create another PayOS link after local expiry', async () => {
     let now = new Date(NOW);
     const provider = Object.assign(new TestPaymentProvider(), { code: 'payos' });

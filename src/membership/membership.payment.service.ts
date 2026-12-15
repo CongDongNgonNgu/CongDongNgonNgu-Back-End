@@ -196,7 +196,7 @@ export class MembershipPaymentService {
       await this.repository.markAttemptFailed({
         userId,
         attemptId: prepared.attempt.id,
-        failureCode: this.provider.code === 'disabled' ? 'PROVIDER_DISABLED' : 'PROVIDER_UNAVAILABLE',
+        failureCode: this.provider.code === 'disabled' ? 'PROVIDER_DISABLED' : 'PROVIDER_NOT_DISPATCHED',
         now: this.currentTime(),
       });
       throw this.providerUnavailable(this.provider.code === 'disabled');
