@@ -1,3 +1,7 @@
+import { transaction } from '../study-groups/study-group.store';
+import { bindNewParent } from '../attachments/binding/attachment-binding';
+import { opaqueAttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
+import type { AttachmentFormat } from '../attachments/attachment-policy';
 import type { Pool, PoolClient } from 'pg';
 import type {
   CommunityCefrLevel,
@@ -36,6 +40,8 @@ import {
 
 const OFFSET_AWARE_ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-](\d{2}):(\d{2}))$/;
 
+type SpecializedParentInput = CreateQuestionRepositoryInput & { postType: Extract<CommunityPostType, 'QUESTION' | 'CORRECTION_REQUEST'> };
+
 export class PostgresCorrectionsRepository implements CorrectionsRepository {
   constructor(private readonly pool: Pool) {}
 
@@ -44,11 +50,13 @@ export class PostgresCorrectionsRepository implements CorrectionsRepository {
   ): Promise<{ post: CommunityPostRecord; correction: CorrectionRequestRecord }> {
     const client = await this.pool.connect();
     try {
-      await client.query('BEGIN');
-      const post = await this.insertParentPost(client, {
+      await client.query(input.attachmentIds?.length ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN');
+      const post = await this.insertAttachmentParent(client, {
         authorUserId: input.authorUserId,
         targetLanguageCode: input.targetLanguageCode,
         postType: 'CORRECTION_REQUEST',
+        attachmentIds: input.attachmentIds,
+        permittedAttachmentFormats: input.permittedAttachmentFormats,
         content: input.parentContent,
         cefrLevel: input.cefrLevel,
         topic: input.topic,
@@ -86,16 +94,26 @@ export class PostgresCorrectionsRepository implements CorrectionsRepository {
   }
 
   async createQuestion(input: CreateQuestionRepositoryInput): Promise<CommunityPostRecord> {
-    return this.insertParentPost(this.pool, {
-      authorUserId: input.authorUserId,
-      targetLanguageCode: input.targetLanguageCode,
-      postType: 'QUESTION',
-      content: input.content,
-      cefrLevel: input.cefrLevel,
-      topic: input.topic,
-      visibility: input.visibility,
-      createdAt: input.createdAt,
+    const parent: SpecializedParentInput = { ...input, postType: 'QUESTION' };
+    if (!input.attachmentIds?.length) return this.insertParentPost(this.pool, parent);
+    return transaction(this.pool, client => this.insertAttachmentParent(client, parent));
+  }
+
+  /** Same-client creation only; extension writes remain in the caller transaction. */
+  private async insertAttachmentParent(client: PoolClient, input: SpecializedParentInput): Promise<CommunityPostRecord> {
+    const ids = input.attachmentIds;
+    if (!ids?.length) return this.insertParentPost(client, input);
+    const created = await bindNewParent(client, input.authorUserId, ids, async () => {
+      const actor = await client.query("SELECT id FROM users WHERE id=$1 AND status='ACTIVE' AND email_verified_at IS NOT NULL FOR UPDATE", [input.authorUserId]);
+      if (actor.rowCount !== 1) throw opaqueAttachmentAuthorizationError();
+      const language = await client.query('SELECT id FROM languages WHERE code=$1 AND active=true FOR SHARE', [input.targetLanguageCode]);
+      if (language.rowCount !== 1) throw opaqueAttachmentAuthorizationError();
+      const result = await this.insertParentPost(client, input);
+      return { parent: { kind: 'COMMUNITY' as const, postId: result.id }, result };
     });
+    const rows = await client.query<{format: AttachmentFormat}>('SELECT format FROM attachments WHERE id=ANY($1::uuid[])', [[...ids]]);
+    if (rows.rows.length !== ids.length || rows.rows.some(row => !input.permittedAttachmentFormats?.includes(row.format))) throw opaqueAttachmentAuthorizationError();
+    return created.result;
   }
 
   async findCorrectionRequest(postId: string): Promise<CorrectionRequestRecord | null> {

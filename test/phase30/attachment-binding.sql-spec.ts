@@ -1,3 +1,4 @@
+import { PostgresCorrectionsRepository } from '../../src/corrections/postgres-corrections.repository';
 import { PostgresCommunityRepository } from '../../src/community/postgres-community.repository';
 ﻿import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
@@ -398,4 +399,30 @@ describe("Phase30 internal atomic initial binding", () => {
     expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
   });
 
+
+  const specializedInput = () => ({authorUserId:actor,targetLanguageCode:'en',content:'Synthetic question',parentContent:'Synthetic context',originalText:'I has a book.',correctionIntent:'GRAMMAR' as const,context:'Synthetic context',cefrLevel:null,topic:null,visibility:'PRIVATE' as const,createdAt:new Date(),permittedAttachmentFormats:['TEXT'] as const});
+  for (const kind of ['QUESTION','CORRECTION_REQUEST'] as const) {
+    it('atomically binds ordered attachments for '+kind+' without changing canonical text', async () => {
+      const ids=[await ready({postType:kind}),await ready({postType:kind})], repo=new PostgresCorrectionsRepository(db.pool), input={...specializedInput(),attachmentIds:ids};
+      const created=kind==='QUESTION'?await repo.createQuestion(input):await repo.createCorrectionRequest(input);
+      const result='post' in created?created.post:created;
+      const bindings=await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 ORDER BY position',[result.id]);
+      expect(bindings.rows.map(row=>row.attachment_id)).toEqual(ids);
+      expect(result.content).toBe(kind==='QUESTION'?input.content:input.parentContent);
+      if('correction' in created) expect(created.correction.originalText).toBe(input.originalText);
+    });
+  }
+  it('rolls back the specialized parent and binding when correction extension insertion fails', async () => {
+    const id=await ready({postType:'CORRECTION_REQUEST'}), repo=new PostgresCorrectionsRepository(db.pool);
+    await expect(repo.createCorrectionRequest({...specializedInput(),attachmentIds:[id],originalText:null as unknown as string})).rejects.toThrow();
+    expect((await db.pool.query('SELECT id FROM community_posts WHERE author_user_id=$1',[actor])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE attachment_id=$1',[id])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
+  it('rolls back a specialized question when a format capability denies its bound file', async () => {
+    const id=await ready({postType:'QUESTION'}), repo=new PostgresCorrectionsRepository(db.pool);
+    await expect(repo.createQuestion({...specializedInput(),attachmentIds:[id],permittedAttachmentFormats:[]})).rejects.toThrow();
+    expect((await db.pool.query('SELECT id FROM community_posts WHERE author_user_id=$1',[actor])).rowCount).toBe(0);
+    expect((await db.pool.query('SELECT first_bound_at FROM attachments WHERE id=$1',[id])).rows[0].first_bound_at).toBeNull();
+  });
 });
