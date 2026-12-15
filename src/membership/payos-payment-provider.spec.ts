@@ -84,6 +84,7 @@ describe('PayOsMembershipPaymentProvider', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://api-merchant.payos.vn/v2/payment-requests');
     expect(calls[0].init.method).toBe('POST');
+    expect(calls[0].init.redirect).toBe('error');
     expect(calls[0].init.headers).toMatchObject({
       'x-client-id': 'test-client-id',
       'x-api-key': 'test-api-key',
@@ -212,6 +213,12 @@ describe('PayOsMembershipPaymentProvider', () => {
     } }));
     await expect(disabled.inspectCheckout({ ...input, providerReference: null }))
       .rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('rejects a noncanonical merchant API origin before sending credentials', () => {
+    for (const apiUrl of ['https://api-merchant.payos.vn:8443', 'https://api-merchant.payos.vn/other']) {
+      expect(new PayOsMembershipPaymentProvider(config({ apiUrl })).isAvailable()).toBe(false);
+    }
   });
 
   it('fails closed when the QR kill switch is off or PayOS configuration is incomplete', async () => {

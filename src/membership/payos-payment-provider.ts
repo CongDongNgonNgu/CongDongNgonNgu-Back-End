@@ -30,6 +30,7 @@ export interface PayOsPaymentProviderConfig {
 
 export interface PayOsPaymentRequestInit {
   method: 'POST';
+  redirect: 'error';
   headers: Record<string, string>;
   body: string;
   signal: AbortSignal;
@@ -94,10 +95,10 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
     const payload = buildPayOsCreatePaymentPayload(input, this.config.checksumKey!, orderCode);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
-    let response: PayOsPaymentHttpResponse;
     try {
-      response = await this.fetcher(`${this.config.apiUrl}${PAYOS_CREATE_PATH}`, {
+      const response = await this.fetcher(`${new URL(this.config.apiUrl!).origin}${PAYOS_CREATE_PATH}`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-client-id': this.config.clientId!,
@@ -106,21 +107,22 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
-    } catch {
+      if (!response.ok) throw new MembershipPaymentProviderError('REJECTED', true);
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        if (controller.signal.aborted) throw new MembershipPaymentProviderError('TIMEOUT', true);
+        throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
+      }
+      return parsePayOsCheckoutResponse(body, input, orderCode, this.config.checksumKey!);
+    } catch (error) {
+      if (error instanceof MembershipPaymentProviderError) throw error;
       if (controller.signal.aborted) throw new MembershipPaymentProviderError('TIMEOUT', true);
       throw new MembershipPaymentProviderError('UNAVAILABLE', true);
     } finally {
       clearTimeout(timeout);
     }
-
-    if (!response.ok) throw new MembershipPaymentProviderError('REJECTED', true);
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
-    }
-    return parsePayOsCheckoutResponse(body, input, orderCode, this.config.checksumKey!);
   }
 
   /** Read-only provider comparison. Never creates a payment or grants entitlement. */
@@ -137,7 +139,7 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const fetcher = this.config.lookupFetcher ?? ((url, init) => globalThis.fetch(url, init));
-      const response = await fetcher(`${this.config.apiUrl}${PAYOS_CREATE_PATH}/${encodeURIComponent(reference)}`, {
+      const response = await fetcher(`${new URL(this.config.apiUrl!).origin}${PAYOS_CREATE_PATH}/${encodeURIComponent(reference)}`, {
         method: 'GET', redirect: 'error', signal: controller.signal,
         headers: { 'x-client-id': this.config.clientId!, 'x-api-key': this.config.apiKey! },
       });
@@ -365,6 +367,8 @@ function isPayOsApiUrl(value: string): boolean {
     const url = new URL(value);
     return url.protocol === 'https:'
       && url.hostname.toLowerCase() === 'api-merchant.payos.vn'
+      && !url.port
+      && url.pathname === '/'
       && !url.username
       && !url.password
       && !url.search
