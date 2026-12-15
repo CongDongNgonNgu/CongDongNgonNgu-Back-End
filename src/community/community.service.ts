@@ -183,19 +183,25 @@ export class CommunityService {
     );
   }
 
-  async createPost(userId: string, input: CreatePostDto): Promise<CommunityPostResponse> {
-    await this.requireActiveUser(userId);
-    const normalized = await this.normalizePostInput(input, true);
-    const ids = input.attachmentIds;
+  /** Internal shared create policy for ordinary and specialized Community parents. */
+  attachmentCreateOptions(attachmentIds: unknown): Pick<CreateCommunityPostInput, 'attachmentIds' | 'permittedAttachmentFormats'> {
+    const ids = attachmentIds;
     if (ids !== undefined && (!Array.isArray(ids) || ids.length > 4 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))))
       return communityFailure('ATTACHMENT_INVALID_REQUEST', 'Attachment request is invalid');
     if (ids?.length && !this.attachmentFormats.length) throw attachmentHttpError(new AttachmentInitiationUnavailable());
+    return ids?.length ? { attachmentIds: [...ids], permittedAttachmentFormats: this.attachmentFormats } : {};
+  }
+
+  async createPost(userId: string, input: CreatePostDto): Promise<CommunityPostResponse> {
+    await this.requireActiveUser(userId);
+    const normalized = await this.normalizePostInput(input, true);
+    const attachmentOptions = this.attachmentCreateOptions(input.attachmentIds);
     this.consumeRate('post', userId, { limit: 10, windowMs: 15 * 60 * 1000 });
     let post: CommunityPostRecord;
     try {
       post = await this.repository.createPost({
         ...normalized,
-        ...(ids?.length ? { attachmentIds: [...ids], permittedAttachmentFormats: this.attachmentFormats } : {}),
+        ...attachmentOptions,
         authorUserId: userId,
         createdAt: new Date(),
       });

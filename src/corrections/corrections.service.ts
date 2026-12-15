@@ -1,3 +1,8 @@
+import { AttachmentBindingError } from '../attachments/binding/attachment-binding';
+import { AttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
+import { AttachmentPolicyError } from '../attachments/attachment-policy';
+import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
+import { attachmentHttpError } from '../attachments/http/attachment-errors';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { IDENTITY_REPOSITORY } from '../identity/identity.module';
 import type { IdentityRepository } from '../identity/identity.repository';
@@ -59,6 +64,7 @@ const DEFAULT_PAGE_SIZE = 20;
 const MAX_PAGE_SIZE = 50;
 
 export interface CreateCorrectionRequestInput {
+  attachmentIds?: unknown;
   languageCode: unknown;
   originalText: unknown;
   correctionIntent: unknown;
@@ -69,6 +75,7 @@ export interface CreateCorrectionRequestInput {
 }
 
 export interface CreateQuestionInput {
+  attachmentIds?: unknown;
   languageCode: unknown;
   content: unknown;
   cefrLevel?: unknown;
@@ -177,10 +184,12 @@ export class CorrectionsService {
       topic: normalizeCommunityTopic(input.topic),
       visibility: normalizeVisibility(input.visibility),
     }));
+    const attachmentOptions = this.community.attachmentCreateOptions(input.attachmentIds);
     this.consumeRate('correction-request', userId, { limit: 10, windowMs: 15 * 60 * 1000 });
 
     try {
       const created = await this.repository.createCorrectionRequest({
+        ...attachmentOptions,
         authorUserId: userId,
         targetLanguageCode,
         parentContent: context ?? originalText,
@@ -197,6 +206,7 @@ export class CorrectionsService {
         correction: created.correction,
       };
     } catch (error) {
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
       if (error instanceof CorrectionsRepositoryConflictError) {
         return correctionsFailure(
           'CORRECTIONS_CREATE_CONFLICT',
@@ -219,10 +229,12 @@ export class CorrectionsService {
       topic: normalizeCommunityTopic(input.topic),
       visibility: normalizeVisibility(input.visibility),
     }));
+    const attachmentOptions = this.community.attachmentCreateOptions(input.attachmentIds);
     this.consumeRate('question', userId, { limit: 10, windowMs: 15 * 60 * 1000 });
 
     try {
       const post = await this.repository.createQuestion({
+        ...attachmentOptions,
         authorUserId: userId,
         targetLanguageCode,
         content,
@@ -233,6 +245,7 @@ export class CorrectionsService {
       });
       return this.community.getPost(post.id, userId);
     } catch (error) {
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
       if (error instanceof CorrectionsRepositoryConflictError) {
         return correctionsFailure(
           'CORRECTIONS_CREATE_CONFLICT',
