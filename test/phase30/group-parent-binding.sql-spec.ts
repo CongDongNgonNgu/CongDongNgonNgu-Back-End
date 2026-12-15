@@ -19,8 +19,12 @@ describe('Phase30 actual Group send attachment identity',()=>{
  beforeEach(async()=>{
   await db.reset();actor=randomUUID();member=randomUUID();
   for(const id of [actor,member])await db.pool.query("INSERT INTO users(id,email,normalized_email,display_name,status,email_verified_at) VALUES($1,$2,$2,'Synthetic Group attachment actor','ACTIVE',clock_timestamp())",[id,id+'@group.invalid']);
-  group=(await db.pool.query("INSERT INTO study_groups(name,owner_user_id) VALUES('Synthetic attachment group',$1) RETURNING id",[actor])).rows[0].id;
-  await db.pool.query("INSERT INTO study_group_memberships(group_id,user_id,role) VALUES($1,$2,'OWNER'),($1,$3,'MEMBER')",[group,actor,member]);
+  // The existing current-owner FK is deferred until the same transaction commits.
+  group=await transaction(db.pool,async client=>{
+    const id=(await client.query("INSERT INTO study_groups(name,owner_user_id) VALUES('Synthetic attachment group',$1) RETURNING id",[actor])).rows[0].id;
+    await client.query("INSERT INTO study_group_memberships(group_id,user_id,role) VALUES($1,$2,'OWNER'),($1,$3,'MEMBER')",[id,actor,member]);
+    return id;
+  });
   service=new StudyGroupService(db.pool,undefined,undefined,enabled);
  });
  async function ready(owner=actor){
