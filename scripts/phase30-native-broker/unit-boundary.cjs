@@ -30,7 +30,7 @@ function copyTree(source,target,relative,members,state={bytes:0,files:0}){
 function verifyMembers(root,members){
   if(!members||Object.getPrototypeOf(members)!==Object.prototype||Object.keys(members).length>1024)throw Error('COMPILED_PIN');
   for(const [file,hash]of Object.entries(members)){
-    if(!/^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+$/.test(file)||file.split('/').some(x=>x==='.'||x==='..')||!/^[a-f0-9]{64}$/.test(hash))throw Error('COMPILED_PIN');
+    if(!/^(?:[A-Za-z0-9_.+-]+\/)*[A-Za-z0-9_.+-]+$/.test(file)||file.split('/').some(x=>x==='.'||x==='..')||!/^[a-f0-9]{64}$/.test(hash))throw Error('COMPILED_PIN');
     const p=path.join(root,file),info=fs.lstatSync(p);
     if(fs.realpathSync(p)!==p||!info.isFile()||info.mode&0o222||hashFile(p)!==hash)throw Error('COMPILED_PIN');
   }
