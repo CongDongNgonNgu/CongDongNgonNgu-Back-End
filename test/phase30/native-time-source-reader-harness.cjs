@@ -84,7 +84,13 @@ async function fixture(options = {}) {
     },
   });
   vm.runInContext(source.javascript + ';globalThis.helper=ownedSource;', context);
-  const facts = { sourceFiles: new Set() };
+  const scratchFile = resolve(__dirname, '../../src/attachments/video-processing/owned-preflight-scratch.ts');
+  const scratchJavascript = ts.transpileModule(readFileSync(scratchFile, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const scratchExports = {};
+  vm.runInNewContext(scratchJavascript, { exports: scratchExports, Buffer: privateBuffer });
+  const facts = { sourceFiles: new Set(), preflightReads: scratchExports.createOwnedPreflightScratch() };
   let used = false, active;
   return { original, expected, count, facts, state, sourceSha256: source.sha256, enteredRead, releaseRead, enteredClose, releaseClose,
     run() {
@@ -92,7 +98,7 @@ async function fixture(options = {}) {
       active = context.helper(facts, file, maximum, options.withoutExpected ? undefined : expected, options.retainBytes ?? true);
       return active;
     },
-    async cleanup() { releaseRead.resolve(); releaseClose.resolve(); if (active) await active.catch(() => {}); await fs.unlink(file); await fs.rmdir(directory); },
+    async cleanup() { releaseRead.resolve(); releaseClose.resolve(); if (active) await active.catch(() => {}); if (!facts.preflightReads.close()) throw Error('PENDING_ORIGINAL_READ'); await fs.unlink(file); await fs.rmdir(directory); },
   };
 }
 module.exports = { fixture, extractedSource };
