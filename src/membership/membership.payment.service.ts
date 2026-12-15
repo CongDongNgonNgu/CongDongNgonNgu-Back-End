@@ -123,13 +123,22 @@ export class MembershipPaymentService {
     }
     const membership = await this.memberships.getCapabilityProjection(userId, now);
     if (
-      membership.plan.productCode !== 'FREE' &&
-      (membership.membership.status === 'ACTIVE' || membership.membership.status === 'SCHEDULED')
+      membership.membership.status === 'SCHEDULED' ||
+      (membership.plan.productCode !== 'FREE' && membership.membership.status === 'ACTIVE')
     ) {
-      throw new ConflictException({
-        code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED',
-        message: 'An active membership change is not available yet.',
-      });
+      const renewalEligible = membership.membership.status === 'ACTIVE' &&
+        membership.membership.source === 'PURCHASE' && membership.membership.endsAt !== null &&
+        Date.parse(membership.membership.endsAt) > now.getTime();
+      const selected = renewalEligible
+        ? await this.repository.findPurchasableCatalogEntry(input.planVersionId, input.priceId, now)
+        : null;
+      if (!selected || selected.productCode !== membership.plan.productCode ||
+          selected.planVersion !== membership.plan.version) {
+        throw new ConflictException({
+          code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED',
+          message: 'Only renewal of the current purchased membership plan is supported.',
+        });
+      }
     }
 
     const request: CreateMembershipOrderInput = {

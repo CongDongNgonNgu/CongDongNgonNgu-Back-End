@@ -201,3 +201,21 @@ export function isBlockingMembershipSubscription(
   if (subscription.startsAt.getTime() > now.getTime()) return true;
   return subscription.endsAt === null || subscription.endsAt.getTime() > now.getTime();
 }
+
+/** Only an order opened during an existing purchased period can extend that exact plan. */
+export function canRenewPurchasedMembership(
+  subscription: MembershipSubscription,
+  order: MembershipCheckoutOrder,
+  now: Date,
+): boolean {
+  return subscription.userId === order.userId &&
+    subscription.planVersionId === order.planVersionId &&
+    subscription.source === 'PURCHASE' &&
+    subscription.status === 'ACTIVE' &&
+    subscription.cancelledAt === null &&
+    subscription.revokedAt === null &&
+    subscription.startsAt.getTime() <= order.createdAt.getTime() &&
+    subscription.createdAt.getTime() <= order.createdAt.getTime() &&
+    subscription.endsAt !== null &&
+    subscription.endsAt.getTime() > now.getTime();
+}

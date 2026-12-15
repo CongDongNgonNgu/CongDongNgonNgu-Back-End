@@ -338,6 +338,32 @@ describe('MembershipPaymentService', () => {
       .rejects.toMatchObject({ response: { code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED' } });
   });
 
+  it('allows a new order only for renewal of the same active purchased plan', async () => {
+    const membership = new InMemoryMembershipRepository({
+      plans: [plan],
+      subscriptions: [{
+        id: '66666666-6666-4666-8666-666666666666',
+        userId: USER_ID,
+        planVersionId: PLAN_ID,
+        status: 'ACTIVE',
+        source: 'PURCHASE',
+        startsAt: new Date('2026-09-01T00:00:00.000Z'),
+        endsAt: new Date('2026-11-01T00:00:00.000Z'),
+        cancelledAt: null,
+        revokedAt: null,
+        createdAt: new Date('2026-09-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-09-01T00:00:00.000Z'),
+      }],
+    });
+    const service = createService(new TestPaymentProvider(),
+      new InMemoryMembershipPaymentRepository({ catalog: [catalog] }), membership);
+    await expect(service.createOrder(USER_ID, 'renew-order-key-001', { planVersionId: PLAN_ID, priceId: PRICE_ID }))
+      .resolves.toMatchObject({ order: { status: 'PENDING_PAYMENT' } });
+    await expect(service.createOrder(USER_ID, 'renew-order-key-002', {
+      planVersionId: '55555555-5555-4555-8555-555555555555', priceId: PRICE_ID,
+    })).rejects.toMatchObject({ response: { code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED' } });
+  });
+
   it('does not consume contribution credit or create a membership row', async () => {
     const paymentRepository = new InMemoryMembershipPaymentRepository({ catalog: [catalog] });
     const service = new MembershipPaymentService(
