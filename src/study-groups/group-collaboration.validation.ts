@@ -1,6 +1,7 @@
 import type { MessageContextReference } from '../messaging/message-context';
 import { bounded, invalid, uuid } from './study-group.validation';
 export interface GroupTextInput {
+  attachmentIds?: unknown;
   body?: unknown;
   clientMessageId?: unknown;
   contextType?: unknown;
@@ -13,6 +14,7 @@ export interface GroupSyncInput {
 }
 export function normalizeGroupText(input: GroupTextInput): {
   body: string;
+  attachmentIds?: string[];
   clientMessageId: string | null;
   context: MessageContextReference | null;
 } {
@@ -39,7 +41,13 @@ export function normalizeGroupText(input: GroupTextInput): {
     /\/study-groups\/invitations.*(?:token|invite)=/iu.test(body)
   )
     return invalid();
-  return { body, clientMessageId, context };
+  let attachmentIds: string[] | undefined;
+  if (input.attachmentIds !== undefined) {
+    if (!Array.isArray(input.attachmentIds) || input.attachmentIds.length > 4) return invalid();
+    attachmentIds = input.attachmentIds.map(id => { uuid(id); return id.toLowerCase(); });
+    if (new Set(attachmentIds).size !== attachmentIds.length) return invalid();
+  }
+  return { body, clientMessageId, context, ...(attachmentIds ? { attachmentIds } : {}) };
 }
 export function normalizeGroupSync(input: GroupSyncInput): {
   cursor?: string;

@@ -45,6 +45,9 @@ export const DIAGNOSTIC_MIGRATION_FILES = Object.freeze([
   "0037_phase27_community_search.sql",
   "0038_phase27_group_collaboration.sql",
   "0039_phase30_attachments.sql",
+  "0040_phase30_group_attachment_fingerprints.sql",
+  "0041_phase30_community_attachment_order.sql",
+  "0042_phase30_message_attachment_fingerprints.sql",
 ] as const);
 export const DIAGNOSTIC_DATABASE_IDENTITY_SQL =
   "SELECT current_database() AS database_name, current_schema() AS schema_name, current_setting('server_version_num')::int AS server_version, current_setting('transaction_read_only') AS transaction_read_only";
@@ -75,7 +78,7 @@ async function sourceChecksums(
     .sort();
   live();
   if (
-    names.length !== 39 ||
+    names.length !== DIAGNOSTIC_MIGRATION_FILES.length ||
     names.some((name, index) => name !== DIAGNOSTIC_MIGRATION_FILES[index])
   )
     throw fail();
@@ -202,7 +205,7 @@ export async function preflightDiagnosticDatabase(
       throw fail();
     const ledger = await client.query(DIAGNOSTIC_MIGRATION_LEDGER_SQL);
     live();
-    if (ledger.rowCount !== 39 || ledger.rows.length !== 39) throw fail();
+    if (ledger.rowCount !== DIAGNOSTIC_MIGRATION_FILES.length || ledger.rows.length !== DIAGNOSTIC_MIGRATION_FILES.length) throw fail();
     const seen = new Set<string>();
     for (const entry of ledger.rows) {
       if (

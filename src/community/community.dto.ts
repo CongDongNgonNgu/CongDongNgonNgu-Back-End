@@ -60,6 +60,14 @@ export class CreatePostDto {
 }
 
 export class UpdatePostDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Complete ordered attachment set to retain/add; omission preserves current files' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  attachmentIds?: string[];
+
   @ApiPropertyOptional({ type: String, nullable: true, maxLength: 32 })
   @IsOptional()
   @IsString()

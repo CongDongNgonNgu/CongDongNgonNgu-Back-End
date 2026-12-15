@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsArray, ArrayMaxSize, ArrayUnique, ValidateIf, IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
 
 export class OpenDirectConversationDto {
   @ApiProperty({ type: String, format: 'uuid' })
@@ -32,6 +32,11 @@ export class MessageHistoryDto extends MessagePageDto {
 }
 
 export class SendDirectMessageDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4 })
+  @ValidateIf((_object,value) => value !== undefined)
+  @IsArray() @ArrayMaxSize(4) @ArrayUnique() @IsUUID('4',{each:true})
+  attachmentIds?: string[];
+
   @ApiProperty({ type: String, format: 'uuid' })
   @IsUUID() clientMessageId!: string;
   // Normalize NFC/trim before counting4000 code points in the domain boundary.

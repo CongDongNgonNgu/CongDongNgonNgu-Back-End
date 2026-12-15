@@ -30,9 +30,9 @@ export const MESSAGING_POOL = 'MESSAGING_POOL';
     } },
     { provide: PostgresDirectConversationRepository, inject: [MESSAGING_POOL, MessageCursorCodec],
       useFactory: (pool: Pool, cursors: MessageCursorCodec) => new PostgresDirectConversationRepository(pool, cursors) },
-    { provide: PostgresDirectMessageRepository, inject: [MESSAGING_POOL, PostgresDirectConversationRepository, MessageCursorCodec, MessageContextResolver],
-      useFactory: (pool: Pool, conversations: PostgresDirectConversationRepository, cursors: MessageCursorCodec, contexts: MessageContextResolver) =>
-        new PostgresDirectMessageRepository(pool, conversations, cursors, contexts) },
+    { provide: PostgresDirectMessageRepository, inject: [MESSAGING_POOL, PostgresDirectConversationRepository, MessageCursorCodec, MessageContextResolver, ConfigService],
+      useFactory: (pool: Pool, conversations: PostgresDirectConversationRepository, cursors: MessageCursorCodec, contexts: MessageContextResolver, config: ConfigService) =>
+        new PostgresDirectMessageRepository(pool, conversations, cursors, contexts, config.get('attachments')) },
     { provide: PostgresMessageStreamRepository, inject: [MESSAGING_POOL, PostgresDirectConversationRepository],
       useFactory: (pool: Pool, conversations: PostgresDirectConversationRepository) => new PostgresMessageStreamRepository(pool, conversations) },
     { provide: MessageStreamService, inject: [PostgresMessageStreamRepository],
