@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   MembershipPaymentProviderError,
   type CreateMembershipCheckoutInput,
@@ -112,7 +112,7 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
     } catch {
       throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
     }
-    return parsePayOsCheckoutResponse(body, input);
+    return parsePayOsCheckoutResponse(body, input, orderCode, this.config.checksumKey!);
   }
 
   private isConfigured(): boolean {
@@ -167,6 +167,8 @@ export function createPayOsPaymentSignature(
 function parsePayOsCheckoutResponse(
   value: unknown,
   input: CreateMembershipCheckoutInput,
+  expectedOrderCode: number,
+  checksumKey: string,
 ): CreatedMembershipCheckout {
   const root = asRecord(value);
   // The PayOS create-link response documents code/desc/data/signature, not success.
@@ -175,6 +177,10 @@ function parsePayOsCheckoutResponse(
     throw new MembershipPaymentProviderError('REJECTED', false);
   }
   const data = asRecord(root.data);
+  verifyPayOsCreateResponseSignature(data, root.signature, checksumKey);
+  if (data.orderCode !== expectedOrderCode || data.status !== 'PENDING') {
+    throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
+  }
   const providerReference = boundedReference(data.paymentLinkId);
   const checkoutUrl = boundedHttpsUrl(data.checkoutUrl);
   const amountMinor = parseResponseAmount(data.amount);
@@ -183,6 +189,32 @@ function parsePayOsCheckoutResponse(
     throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
   }
   return { providerReference, checkoutUrl, amountMinor, currency };
+}
+
+/** The documented create-link response is a flat, signed payment-requests object. */
+function verifyPayOsCreateResponseSignature(
+  data: Record<string, unknown>,
+  signature: unknown,
+  checksumKey: string,
+): void {
+  const invalid = () => new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
+  if (typeof signature !== 'string' || !/^[0-9a-f]{64}$/iu.test(signature)) throw invalid();
+  const keys = Object.keys(data).sort();
+  if (keys.length === 0 || keys.length > 64) throw invalid();
+  const canonical = keys.map((key) => {
+    const value = data[key];
+    if (!/^[A-Za-z][A-Za-z0-9]*$/u.test(key)) throw invalid();
+    if (value === null || value === undefined || value === 'null' || value === 'undefined') return `${key}=`;
+    if (
+      (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') ||
+      (typeof value === 'number' && !Number.isFinite(value)) ||
+      (typeof value === 'string' && value.length > 8192)
+    ) throw invalid();
+    return `${key}=${String(value)}`;
+  }).join('&');
+  const expected = createHmac('sha256', checksumKey).update(canonical, 'utf8').digest();
+  const actual = Buffer.from(signature, 'hex');
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw invalid();
 }
 
 function assertCheckoutInput(input: CreateMembershipCheckoutInput): void {
