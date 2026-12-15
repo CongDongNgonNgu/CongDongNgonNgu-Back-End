@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
-import { CreatePostDto } from './community.dto';
+import { CreatePostDto, UpdatePostDto } from './community.dto';
 import { CommunityService } from './community.service';
 import { InMemoryCommunityRepository } from './community.repository';
 import { InMemoryProfileRepository } from '../profile/profile.repository';
@@ -41,4 +41,17 @@ it('rejects malformed IDs through direct service calls before creating any paren
  const f=await fixture(true),create=jest.spyOn(f.repository,'createPost');
  await expect(f.service.createPost(f.user.id,{...body,attachmentIds:['bad']} as CreatePostDto)).rejects.toMatchObject({response:{code:'ATTACHMENT_INVALID_REQUEST'}});
  expect(create).not.toHaveBeenCalled();
+});
+
+it('validates a complete ordered replacement set at the parent edit boundary',()=>{
+ for(const attachmentIds of [null,'bad',['bad'],Array(5).fill(0).map(()=>randomUUID()),Array(2).fill(randomUUID())])expect(validateSync(plainToInstance(UpdatePostDto,{attachmentIds})).length).toBeGreaterThan(0);
+ for(const attachmentIds of [undefined,[],[randomUUID()]])expect(validateSync(plainToInstance(UpdatePostDto,{attachmentIds}))).toHaveLength(0);
+});
+it('rejects explicit attachment edits when disabled and never pretends memory persistence edits bindings',async()=>{
+ for(const enabled of [false,true]){
+  const f=await fixture(enabled),post=await f.service.createPost(f.user.id,body),update=jest.spyOn(f.repository,'updatePost');
+  await expect(f.service.updatePost(post.id,f.user.id,{attachmentIds:[]})).rejects.toMatchObject({response:{code:'ATTACHMENTS_UNAVAILABLE'}});
+  if(!enabled)expect(update).not.toHaveBeenCalled();
+  expect((await f.repository.findPostById(post.id))!.content).toBe(body.content);
+ }
 });
