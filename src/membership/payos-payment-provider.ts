@@ -227,7 +227,11 @@ function boundedHttpsUrl(value: unknown): string {
   } catch {
     throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
   }
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
+  // Match the trusted checkout hosts used by the EduAI PayOS adapter.
+  if (
+    url.protocol !== 'https:' || url.port || url.username || url.password || url.hash ||
+    (url.hostname !== 'pay.payos.vn' && url.hostname !== 'next.pay.payos.vn')
+  ) {
     throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
   }
   return url.toString();
