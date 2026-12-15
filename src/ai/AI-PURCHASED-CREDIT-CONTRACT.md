@@ -22,3 +22,12 @@ grant/reserve endpoints until the following are proven:
 
 No migration number reserved while Phase 30 migration work is active. No database,
 provider configuration, or production change is authorized by this candidate.
+
+## Persistence candidate
+
+The isolated SQL at `database/candidates/pay324_ai_credit.sql` and repository
+implement owner-row locking, unique purchase grants and request reservation
+transitions. They are not applied or registered in the runtime. The integration
+PR targets dev in draft mode so the existing dev/main-only CI can evaluate the
+combined source. Do not merge until all gates are satisfied. A separate actual
+PostgreSQL proof and cross-product settlement identity are still required.
