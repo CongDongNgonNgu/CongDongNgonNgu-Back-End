@@ -152,9 +152,12 @@ describe("Swagger disabled", () => {
   afterAll(async () => {
     await app?.close();
   });
-  it("does not expose redirect, UI, spec or assets", async () => {
+  it("keeps documentation unavailable and the root pointing to health", async () => {
+    await request(app.getHttpServer())
+      .get("/")
+      .expect(302)
+      .expect("Location", "/api/v1/health");
     for (const path of [
-      "/",
       "/docs",
       "/docs-json",
       "/docs-yaml",
