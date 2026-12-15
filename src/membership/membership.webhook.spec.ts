@@ -58,6 +58,29 @@ describe('PayOsMembershipWebhookVerifier', () => {
     expect(() => verifier.verify(makePayload({ amount: '0' }))).toThrow('Webhook event is invalid');
   });
 
+  it('requires a signed payment status before accepting an envelope', () => {
+    const verifier = new PayOsMembershipWebhookVerifier(SECRET);
+    const payload = makePayload({ code: undefined });
+    expect(() => verifier.verify({ ...payload, code: '00', success: true }))
+      .toThrow(MembershipWebhookValidationError);
+    expect(() => verifier.verify(makePayload({ code: '' })))
+      .toThrow(MembershipWebhookValidationError);
+  });
+
+  it('rejects contradictory unsigned envelope fields without changing signed facts', () => {
+    const verifier = new PayOsMembershipWebhookVerifier(SECRET);
+    const failed = makePayload({ code: '01' });
+    expect(() => verifier.verify({ ...failed, code: '00', success: true }))
+      .toThrow(MembershipWebhookValidationError);
+    const paid = makePayload();
+    expect(() => verifier.verify({ ...paid, code: '01', success: false }))
+      .toThrow(MembershipWebhookValidationError);
+    expect(() => verifier.verify({ ...paid, success: false }))
+      .toThrow(MembershipWebhookValidationError);
+    expect(verifier.verify(paid).sanitizedFact.providerStatusCode).toBe('00');
+    expect(verifier.verify(failed).sanitizedFact.providerStatusCode).toBe('01');
+  });
+
   it('classifies an explicitly failed provider event without treating it as settlement', () => {
     const result = new PayOsMembershipWebhookVerifier(SECRET).verify(makePayload({ code: '01' }));
     expect(result.eventType).toBe('PAYMENT_FAILED');
