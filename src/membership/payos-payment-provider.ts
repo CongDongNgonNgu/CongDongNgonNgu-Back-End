@@ -5,6 +5,8 @@ import {
   type CreatedMembershipCheckout,
   type MembershipPaymentCapabilities,
   type MembershipPaymentProvider,
+  type InspectMembershipCheckoutInput,
+  type MembershipProviderInspection,
 } from './membership.payment-provider';
 import {
   isSafeMinorAmount,
@@ -23,6 +25,7 @@ export interface PayOsPaymentProviderConfig {
   qrEnabled: boolean;
   timeoutMs?: number;
   fetcher?: PayOsPaymentFetcher;
+  lookupFetcher?: PayOsLookupFetcher;
 }
 
 export interface PayOsPaymentRequestInit {
@@ -41,6 +44,11 @@ export interface PayOsPaymentHttpResponse {
 export type PayOsPaymentFetcher = (
   url: string,
   init: PayOsPaymentRequestInit,
+) => Promise<PayOsPaymentHttpResponse>;
+
+export type PayOsLookupFetcher = (
+  url: string,
+  init: { method: 'GET'; headers: Record<string, string>; signal: AbortSignal; redirect: 'error' },
 ) => Promise<PayOsPaymentHttpResponse>;
 
 export interface PayOsCreatePaymentPayload {
@@ -115,6 +123,56 @@ export class PayOsMembershipPaymentProvider implements MembershipPaymentProvider
     return parsePayOsCheckoutResponse(body, input, orderCode, this.config.checksumKey!);
   }
 
+  /** Read-only provider comparison. Never creates a payment or grants entitlement. */
+  async inspectCheckout(input: InspectMembershipCheckoutInput): Promise<MembershipProviderInspection> {
+    if (!this.isConfigured()) throw new MembershipPaymentProviderError('UNAVAILABLE', false);
+    if (!/^cdn-mpay-[a-z0-9-]{1,120}$/iu.test(input.localAttemptReference) ||
+        !isSafeMinorAmount(input.amountMinor) || input.currency !== MEMBERSHIP_PAYMENT_CURRENCY) {
+      throw new MembershipPaymentProviderError('INVALID_REQUEST', false);
+    }
+    const orderCode = derivePayOsOrderCode(input.localAttemptReference);
+    // Use only the persisted reference, or the same deterministic code sent at creation.
+    const reference = input.providerReference === null ? String(orderCode) : boundedReference(input.providerReference);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const fetcher = this.config.lookupFetcher ?? ((url, init) => globalThis.fetch(url, init));
+      const response = await fetcher(`${this.config.apiUrl}${PAYOS_CREATE_PATH}/${encodeURIComponent(reference)}`, {
+        method: 'GET', redirect: 'error', signal: controller.signal,
+        headers: { 'x-client-id': this.config.clientId!, 'x-api-key': this.config.apiKey! },
+      });
+      if (!response.ok) throw new MembershipPaymentProviderError('REJECTED', true);
+      const root = asRecord(await response.json());
+      if (root.code !== '00' || ('success' in root && root.success !== true)) {
+        throw new MembershipPaymentProviderError('REJECTED', false);
+      }
+      const data = asRecord(root.data);
+      verifyPayOsResponseSignature(data, root.signature, this.config.checksumKey!, true);
+      const identity = boundedReference(data.id);
+      const amountMinor = parseResponseAmount(data.amount);
+      const amountPaidMinor = parseNonNegativeAmount(data.amountPaid);
+      const amountRemainingMinor = parseNonNegativeAmount(data.amountRemaining);
+      const status = data.status;
+      if (data.orderCode !== orderCode ||
+          (input.providerReference !== null && identity !== input.providerReference) ||
+          amountMinor !== input.amountMinor ||
+          (data.currency !== undefined && data.currency !== MEMBERSHIP_PAYMENT_CURRENCY) ||
+          amountRemainingMinor !== (amountPaidMinor >= amountMinor ? 0n : amountMinor - amountPaidMinor) ||
+          (status !== 'PENDING' && status !== 'PROCESSING' && status !== 'PAID' &&
+           status !== 'CANCELLED' && status !== 'EXPIRED') ||
+          (status === 'PAID' && amountPaidMinor < amountMinor)) {
+        throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
+      }
+      return { status, amountMinor, amountPaidMinor, amountRemainingMinor };
+    } catch (error) {
+      if (error instanceof MembershipPaymentProviderError) throw error;
+      if (controller.signal.aborted) throw new MembershipPaymentProviderError('TIMEOUT', true);
+      throw new MembershipPaymentProviderError('UNAVAILABLE', true);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   private isConfigured(): boolean {
     return this.config.qrEnabled === true
       && typeof this.config.apiUrl === 'string'
@@ -177,7 +235,7 @@ function parsePayOsCheckoutResponse(
     throw new MembershipPaymentProviderError('REJECTED', false);
   }
   const data = asRecord(root.data);
-  verifyPayOsCreateResponseSignature(data, root.signature, checksumKey);
+  verifyPayOsResponseSignature(data, root.signature, checksumKey);
   if (data.orderCode !== expectedOrderCode || data.status !== 'PENDING') {
     throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
   }
@@ -191,11 +249,12 @@ function parsePayOsCheckoutResponse(
   return { providerReference, checkoutUrl, amountMinor, currency };
 }
 
-/** The documented create-link response is a flat, signed payment-requests object. */
-function verifyPayOsCreateResponseSignature(
+/** PayOS payment-requests signatures use sorted keys; transaction arrays retain their order. */
+function verifyPayOsResponseSignature(
   data: Record<string, unknown>,
   signature: unknown,
   checksumKey: string,
+  allowTransactions = false,
 ): void {
   const invalid = () => new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
   if (typeof signature !== 'string' || !/^[0-9a-f]{64}$/iu.test(signature)) throw invalid();
@@ -205,6 +264,23 @@ function verifyPayOsCreateResponseSignature(
     const value = data[key];
     if (!/^[A-Za-z][A-Za-z0-9]*$/u.test(key)) throw invalid();
     if (value === null || value === undefined || value === 'null' || value === 'undefined') return `${key}=`;
+    if (allowTransactions && key === 'transactions' && Array.isArray(value)) {
+      if (value.length > 1000) throw invalid();
+      const sorted = value.map((entry: unknown) => {
+        const item = asRecord(entry);
+        const itemKeys = Object.keys(item).sort();
+        if (itemKeys.length > 64) throw invalid();
+        return Object.fromEntries(itemKeys.map((name) => {
+          const field = item[name];
+          if (!/^[A-Za-z][A-Za-z0-9]*$/u.test(name) ||
+              (field !== null && typeof field !== 'string' && typeof field !== 'number' && typeof field !== 'boolean') ||
+              (typeof field === 'number' && !Number.isFinite(field)) ||
+              (typeof field === 'string' && field.length > 8192)) throw invalid();
+          return [name, field];
+        }));
+      });
+      return `${key}=${JSON.stringify(sorted)}`;
+    }
     if (
       (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') ||
       (typeof value === 'number' && !Number.isFinite(value)) ||
@@ -236,6 +312,11 @@ function derivePayOsOrderCode(localAttemptReference: string): number {
   const digest = createHash('sha256').update(localAttemptReference, 'utf8').digest('hex');
   const value = BigInt(`0x${digest.slice(0, 12)}`) % 900_000_000_000n + 100_000_000_000n;
   return Number(value);
+}
+
+function parseNonNegativeAmount(value: unknown): bigint {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
 }
 
 function parseResponseAmount(value: unknown): bigint {

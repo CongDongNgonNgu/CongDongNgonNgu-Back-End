@@ -1,6 +1,7 @@
 import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsString, Matches } from 'class-validator';
+import { IsIn, IsString, IsUUID, Matches } from 'class-validator';
+import { MembershipPaymentService } from './membership.payment.service';
 import { Roles } from '../auth/auth.decorators';
 import { AccessTokenGuard } from '../auth/guards/access-token.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -23,13 +24,34 @@ export class MembershipFinanceQueryDto implements MembershipFinanceQuery {
   granularity!: FinanceGranularity;
 }
 
+export class MembershipFinanceInspectionQueryDto {
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID('4')
+  userId!: string;
+
+  @ApiProperty({ type: String, format: 'uuid' })
+  @IsUUID('4')
+  attemptId!: string;
+}
+
 @ApiTags('Administration')
 @ApiBearerAuth('bearer')
 @Controller('admin/finance/membership')
 @UseGuards(AccessTokenGuard, RolesGuard)
 @Roles('ADMIN')
 export class MembershipFinanceController {
-  constructor(private readonly finance: MembershipFinanceService) {}
+  constructor(
+    private readonly finance: MembershipFinanceService,
+    private readonly payments: MembershipPaymentService,
+  ) {}
+
+  @ApiOperation({ summary: 'Read-only comparison of a membership attempt with PayOS (ADMIN only)' })
+  @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
+  @ApiResponse({ status: 403, description: 'Admin role required', schema: { $ref: '#/components/schemas/ApiError' } })
+  @Get('inspect')
+  async inspect(@Query() query: MembershipFinanceInspectionQueryDto) {
+    return success(await this.payments.inspectPaymentAttempt(query.userId, query.attemptId), 'Membership payment inspection');
+  }
 
   @ApiOperation({ summary: 'Membership settlement summary (ADMIN only)' })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })

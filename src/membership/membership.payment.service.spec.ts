@@ -274,6 +274,23 @@ describe('MembershipPaymentService', () => {
     await expect(service.getAttempt(USER_ID, first.id)).resolves.toMatchObject({ status: 'EXPIRED' });
   });
 
+  it('reports a provider-paid local-pending discrepancy without changing local payment state', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), {
+      inspectCheckout: async () => ({
+        status: 'PAID' as const, amountMinor: 125000n, amountPaidMinor: 125000n, amountRemainingMinor: 0n,
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'inspect-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'inspect-attempt-key');
+    await expect(service.inspectPaymentAttempt(USER_ID, attempt.id)).resolves.toMatchObject({
+      localStatus: 'PENDING', providerStatus: 'PAID', needsReview: true, readOnly: true,
+    });
+    await expect(service.getAttempt(USER_ID, attempt.id)).resolves.toMatchObject({ status: 'PENDING' });
+    await expect(service.inspectPaymentAttempt(OTHER_USER_ID, attempt.id))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_ATTEMPT_NOT_FOUND' } });
+  });
+
   it('keeps order and attempt reads owner-scoped and rejects a key reused for another order', async () => {
     const service = createService();
     const first = await service.createOrder(USER_ID, 'client-key-012', { planVersionId: PLAN_ID, priceId: PRICE_ID });

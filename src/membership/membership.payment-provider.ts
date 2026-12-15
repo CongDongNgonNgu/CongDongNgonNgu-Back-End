@@ -47,11 +47,26 @@ export interface CreatedMembershipCheckout {
   currency?: MembershipPaymentCurrency;
 }
 
+export interface InspectMembershipCheckoutInput {
+  localAttemptReference: string;
+  providerReference: string | null;
+  amountMinor: bigint;
+  currency: MembershipPaymentCurrency;
+}
+
+export interface MembershipProviderInspection {
+  status: 'PENDING' | 'PROCESSING' | 'PAID' | 'CANCELLED' | 'EXPIRED';
+  amountMinor: bigint;
+  amountPaidMinor: bigint;
+  amountRemainingMinor: bigint;
+}
+
 export interface MembershipPaymentProvider {
   readonly code: string;
   isAvailable(): boolean;
   getCapabilities(): MembershipPaymentCapabilities;
   createCheckout(input: CreateMembershipCheckoutInput): Promise<CreatedMembershipCheckout>;
+  inspectCheckout?(input: InspectMembershipCheckoutInput): Promise<MembershipProviderInspection>;
 }
 
 export class DisabledMembershipPaymentProvider implements MembershipPaymentProvider {

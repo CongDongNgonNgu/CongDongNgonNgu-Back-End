@@ -167,6 +167,53 @@ describe('PayOsMembershipPaymentProvider', () => {
     }
   });
 
+  it('looks up the persisted link or original order code and verifies signed transaction arrays', async () => {
+    const request = buildPayOsCreatePaymentPayload(input, 'test-checksum-key', 123);
+    expect(request.amount).toBe(125000);
+    let orderCode = 0;
+    const calls: string[] = [];
+    const provider = new PayOsMembershipPaymentProvider(config({
+      fetcher: async (_url, init) => {
+        orderCode = (JSON.parse(init.body) as { orderCode: number }).orderCode;
+        return response(signedCheckout(init.body));
+      },
+      lookupFetcher: async (url, init) => {
+        calls.push(url);
+        expect(init.method).toBe('GET');
+        expect(init.redirect).toBe('error');
+        const data = { id: 'payment-link-123', orderCode, amount: 125000, amountPaid: 125000,
+          amountRemaining: 0, status: 'PAID', transactions: [{ reference: 'synthetic-txn', amount: 125000 }] };
+        const canonical = 'amount=125000&amountPaid=125000&amountRemaining=0&id=payment-link-123&orderCode=' +
+          orderCode + '&status=PAID&transactions=[{"amount":125000,"reference":"synthetic-txn"}]';
+        const signature = createHmac('sha256', 'test-checksum-key').update(canonical).digest('hex');
+        return response({ code: '00', data, signature });
+      },
+    }));
+    await provider.createCheckout(input);
+    for (const providerReference of ['payment-link-123', null]) {
+      await expect(provider.inspectCheckout({ ...input, providerReference })).resolves.toEqual({
+        status: 'PAID', amountMinor: 125000n, amountPaidMinor: 125000n, amountRemainingMinor: 0n,
+      });
+    }
+    expect(calls).toEqual([
+      'https://api-merchant.payos.vn/v2/payment-requests/payment-link-123',
+      `https://api-merchant.payos.vn/v2/payment-requests/${orderCode}`,
+    ]);
+  });
+
+  it('rejects unsigned lookup facts and never calls the provider when disabled', async () => {
+    const provider = new PayOsMembershipPaymentProvider(config({
+      lookupFetcher: async () => response({ code: '00', data: { status: 'PAID' }, signature: '0'.repeat(64) }),
+    }));
+    await expect(provider.inspectCheckout({ ...input, providerReference: null }))
+      .rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' });
+    const disabled = new PayOsMembershipPaymentProvider(config({ qrEnabled: false, lookupFetcher: async () => {
+      throw new Error('must not call');
+    } }));
+    await expect(disabled.inspectCheckout({ ...input, providerReference: null }))
+      .rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
   it('fails closed when the QR kill switch is off or PayOS configuration is incomplete', async () => {
     const disabled = new PayOsMembershipPaymentProvider(config({ qrEnabled: false }));
     const incomplete = new PayOsMembershipPaymentProvider(config({ apiKey: undefined }));

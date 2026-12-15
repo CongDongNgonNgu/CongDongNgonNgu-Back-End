@@ -270,6 +270,46 @@ export class MembershipPaymentService {
     }
   }
 
+  /** Administrator-only caller; read-only result, not a settlement authorization. */
+  async inspectPaymentAttempt(userId: string, attemptId: string) {
+    this.assertUserId(userId);
+    this.assertIdentifier(attemptId, 'PAYMENT_ATTEMPT_NOT_FOUND');
+    const attempt = await this.repository.findOwnedAttempt(userId, attemptId);
+    if (!attempt) throw this.attemptNotFound();
+    if (attempt.providerCode !== this.provider.code || !this.provider.isAvailable() || !this.provider.inspectCheckout) {
+      throw this.providerUnavailable(false);
+    }
+    try {
+      const inspection = await this.provider.inspectCheckout({
+        localAttemptReference: attempt.localAttemptReference,
+        providerReference: attempt.providerReference,
+        amountMinor: attempt.amountMinor,
+        currency: attempt.currency,
+      });
+      if (inspection.amountMinor !== attempt.amountMinor) {
+        throw new MembershipPaymentProviderError('MALFORMED_RESPONSE', false);
+      }
+      const fullyPaid = inspection.status === 'PAID' &&
+        inspection.amountPaidMinor === attempt.amountMinor && inspection.amountRemainingMinor === 0n;
+      return {
+        attemptId: attempt.id,
+        orderId: attempt.orderId,
+        localStatus: attempt.status,
+        providerStatus: inspection.status,
+        amountMinor: attempt.amountMinor.toString(),
+        amountPaidMinor: inspection.amountPaidMinor.toString(),
+        amountRemainingMinor: inspection.amountRemainingMinor.toString(),
+        currency: attempt.currency,
+        needsReview: inspection.amountPaidMinor > attempt.amountMinor ||
+          (inspection.amountPaidMinor > 0n && !fullyPaid) ||
+          (fullyPaid !== (attempt.status === 'PAID')),
+        readOnly: true,
+      };
+    } catch (error) {
+      throw this.mapProviderError(error);
+    }
+  }
+
   async getOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrderResponse> {
     this.assertUserId(userId);
     this.assertIdentifier(orderId, 'PAYMENT_ORDER_NOT_FOUND');
