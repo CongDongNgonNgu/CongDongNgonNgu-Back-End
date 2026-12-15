@@ -23,6 +23,12 @@ async function main(args=process.argv.slice(2)) {
  const receipt=await owner.observeOriginalClosure();
  const scope=owner.inspectClosure(receipt);
  const identity=owner.identity();
+ // Separate observation preserves the original CLOSED record and its authority.
+ try {
+  const {apiParentMemorySnapshot}=require('../dist/attachments/video-processing/diagnostic-parent-profile');
+  console.log(JSON.stringify({kind:'DIAGNOSTIC_API_TERMINAL_MEMORY',runId:identity.runId,sourceSha:identity.sourceSha,manifestSha256:identity.manifestSha256,...apiParentMemorySnapshot()}));
+ } catch { /* Observation cannot prevent the inspected original closure record. */ }
+
  console.log(JSON.stringify({kind:'DIAGNOSTIC_RUNTIME_CLOSED',scope,runId:identity.runId,waitingNonce:identity.waitingNonce,sourceSha:identity.sourceSha,manifestSha256:identity.manifestSha256}));
 }
 module.exports={main};
