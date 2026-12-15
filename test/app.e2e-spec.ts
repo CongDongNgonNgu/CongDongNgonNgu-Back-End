@@ -18,6 +18,21 @@ describe("foundation API", () => {
     await app.close();
   });
 
+  it("redirects the API hostname root to its versioned health endpoint", async () => {
+    await request(app.getHttpServer())
+      .get("/")
+      .expect(302)
+      .expect("Location", "/api/v1/health")
+      .expect("X-Content-Type-Options", "nosniff");
+  });
+
+  it("keeps the root redirect on this API origin regardless of query input", async () => {
+    await request(app.getHttpServer())
+      .get("/?next=https%3A%2F%2Fexample.invalid")
+      .expect(302)
+      .expect("Location", "/api/v1/health");
+  });
+
   it("serves a versioned health response", async () => {
     await request(app.getHttpServer())
       .get("/api/v1/health")

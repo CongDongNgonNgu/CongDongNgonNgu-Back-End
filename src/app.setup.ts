@@ -1,4 +1,4 @@
-import { ValidationPipe, type INestApplication } from "@nestjs/common";
+import { RequestMethod, ValidationPipe, type INestApplication } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import type { RuntimeConfig } from "./config/configuration";
 import { ApiExceptionFilter } from "./common/http/api-exception.filter";
@@ -8,7 +8,9 @@ export function configureApp(app: INestApplication): void {
   const origins = config.get("app.corsOrigins", { infer: true });
   const environment = config.get("app.environment", { infer: true });
 
-  app.setGlobalPrefix("api/v1");
+  app.setGlobalPrefix("api/v1", {
+    exclude: [{ path: "/", method: RequestMethod.GET }],
+  });
   app.enableCors({
     origin: origins,
     credentials: true,
