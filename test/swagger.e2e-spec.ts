@@ -258,3 +258,27 @@ describe("Production Swagger protection (isolated local configuration)", () => {
     ).rejects.toThrow("Production Swagger requires documentation credentials");
   });
 });
+
+
+describe('Owner-selected public read-only Production Swagger', () => {
+  let app: INestApplication;
+  beforeAll(async () => { app = await makeApp({ enabled: true, publicReadOnly: true, trustLoopbackProxy: false }, true); });
+  afterAll(async () => { await app?.close(); });
+  it('opens root, UI, local assets and specification without documentation credentials', async () => {
+    await request(app.getHttpServer()).get('/').expect(302).expect('Location', '/docs');
+    for (const path of ['/docs', '/docs-json', '/docs/swagger-ui.css', '/docs/swagger-ui-bundle.js', '/docs/swagger-ui-init.js']) {
+      const response = await request(app.getHttpServer()).get(path).expect(200);
+      expect(response.headers['www-authenticate']).toBeUndefined();
+      expect(response.headers['cache-control']).toContain('no-store');
+      for (const secret of forbidden) expect(response.text).not.toContain(secret);
+    }
+  });
+  it('keeps API authorization intact and disables browser execution and credential persistence', async () => {
+    await request(app.getHttpServer()).get('/api/v1/profile').expect(401);
+    await request(app.getHttpServer()).get('/api/v1/profile').auth(username,password).expect(401);
+    await request(app.getHttpServer()).get('/api/v1/health').expect(200);
+    const {text} = await request(app.getHttpServer()).get('/docs/swagger-ui-init.js').expect(200);
+    expect(text).toContain('"supportedSubmitMethods": []');
+    expect(text).toContain('"persistAuthorization": false');
+  });
+});

@@ -55,7 +55,7 @@ export function configureSwagger(app: INestApplication): void {
       queryConfigEnabled: false,
       validatorUrl: null,
       withCredentials: false,
-      ...(environment === "production" ? { supportedSubmitMethods: [] } : {}),
+      ...(environment === "production" || swagger.publicReadOnly ? { supportedSubmitMethods: [] } : {}),
     },
   });
   app
