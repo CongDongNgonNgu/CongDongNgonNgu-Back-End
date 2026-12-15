@@ -55,6 +55,10 @@ class E2ePaymentProvider implements MembershipPaymentProvider {
     return { available: true, qrAvailable: true, provider: this.code };
   }
 
+  async inspectCheckout() {
+    return { status: 'PAID' as const, amountMinor: 125000n, amountPaidMinor: 125000n, amountRemainingMinor: 0n };
+  }
+
   async createCheckout(_input: CreateMembershipCheckoutInput) {
     return {
       providerReference: 'e2e-provider-reference',
@@ -69,6 +73,7 @@ describe('membership checkout/payment API', () => {
   let otherAccessToken: string;
   let adminAccessToken: string;
   let moderatorAccessToken: string;
+  let ownerUserId: string;
 
   beforeAll(async () => {
     const repository = new InMemoryMembershipPaymentRepository({ catalog: [catalogEntry] });
@@ -100,6 +105,7 @@ describe('membership checkout/payment API', () => {
       status: 'ACTIVE',
       emailVerifiedAt: new Date(),
     });
+    ownerUserId = user.id;
     accessToken = (await sessions.issue(user, response())).accessToken;
     otherAccessToken = (await sessions.issue(other, response())).accessToken;
     const admin = await identity.createUser({
@@ -208,6 +214,20 @@ describe('membership checkout/payment API', () => {
       checkoutUrl: 'https://pay.example/e2e-checkout',
     });
     expect(attempt.body.data.providerReference).toBeUndefined();
+
+    const inspectionPath = `/api/v1/admin/finance/membership/inspect?userId=${ownerUserId}&attemptId=${attempt.body.data.id}`;
+    await request(app.getHttpServer()).get(inspectionPath).expect(401);
+    await request(app.getHttpServer()).get(inspectionPath).set('Authorization', `Bearer ${accessToken}`).expect(403);
+    await request(app.getHttpServer()).get(inspectionPath).set('Authorization', `Bearer ${moderatorAccessToken}`).expect(403);
+    const inspected = await request(app.getHttpServer()).get(inspectionPath)
+      .set('Authorization', `Bearer ${adminAccessToken}`).expect(200);
+    expect(inspected.body.data).toMatchObject({
+      attemptId: attempt.body.data.id, localStatus: 'PENDING', providerStatus: 'PAID',
+      amountPaidMinor: '125000', needsReview: true, readOnly: true,
+    });
+    const unchanged = await request(app.getHttpServer()).get(`/api/v1/membership/payment-attempts/${attempt.body.data.id}`)
+      .set('Authorization', `Bearer ${accessToken}`).expect(200);
+    expect(unchanged.body.data.status).toBe('PENDING');
 
     await request(app.getHttpServer()).get('/api/v1/membership/orders').expect(401);
     const history = await request(app.getHttpServer())
