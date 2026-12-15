@@ -17,6 +17,7 @@ import {
   MEMBERSHIP_PAYMENT_REPOSITORY,
 } from '../src/membership/membership.payment.repository';
 import type { MembershipPaymentCatalogEntry } from '../src/membership/membership.payment.types';
+import { MEMBERSHIP_FINANCE_REPOSITORY } from '../src/membership/membership.finance';
 
 const PLAN_ID = '33333333-3333-4333-8333-333333333333';
 const PRICE_ID = '44444444-4444-4444-8444-444444444444';
@@ -66,6 +67,8 @@ describe('membership checkout/payment API', () => {
   let app: INestApplication;
   let accessToken: string;
   let otherAccessToken: string;
+  let adminAccessToken: string;
+  let moderatorAccessToken: string;
 
   beforeAll(async () => {
     const repository = new InMemoryMembershipPaymentRepository({ catalog: [catalogEntry] });
@@ -74,6 +77,8 @@ describe('membership checkout/payment API', () => {
       .useValue(repository)
       .overrideProvider(MEMBERSHIP_PAYMENT_PROVIDER)
       .useClass(E2ePaymentProvider)
+      .overrideProvider(MEMBERSHIP_FINANCE_REPOSITORY)
+      .useValue({ readSettlements: async () => [] })
       .compile();
     app = moduleRef.createNestApplication();
     configureApp(app);
@@ -97,10 +102,33 @@ describe('membership checkout/payment API', () => {
     });
     accessToken = (await sessions.issue(user, response())).accessToken;
     otherAccessToken = (await sessions.issue(other, response())).accessToken;
+    const admin = await identity.createUser({
+      email: 'membership-finance-admin@example.com', displayName: 'Finance Admin',
+      passwordHash: null, status: 'ACTIVE', emailVerifiedAt: new Date(),
+    });
+    const moderator = await identity.createUser({
+      email: 'membership-finance-moderator@example.com', displayName: 'Finance Moderator',
+      passwordHash: null, status: 'ACTIVE', emailVerifiedAt: new Date(),
+    });
+    const adminRole = await identity.replaceUserRoles!(admin.id, ['ADMIN']);
+    const moderatorRole = await identity.replaceUserRoles!(moderator.id, ['MODERATOR']);
+    adminAccessToken = (await sessions.issue(adminRole!, response())).accessToken;
+    moderatorAccessToken = (await sessions.issue(moderatorRole!, response())).accessToken;
   });
 
   afterAll(async () => {
     await app.close();
+  });
+
+  it('limits financial reports to administrators and validates the date range', async () => {
+    const path = '/api/v1/admin/finance/membership/summary?from=2026-12-01&to=2027-01-01&granularity=day';
+    await request(app.getHttpServer()).get(path).expect(401);
+    await request(app.getHttpServer()).get(path).set('Authorization', `Bearer ${accessToken}`).expect(403);
+    await request(app.getHttpServer()).get(path).set('Authorization', `Bearer ${moderatorAccessToken}`).expect(403);
+    const result = await request(app.getHttpServer()).get(path).set('Authorization', `Bearer ${adminAccessToken}`).expect(200);
+    expect(result.body.data).toMatchObject({ currency: 'VND', totals: { settledCount: '0', settledMinor: '0' }, expensesMinor: null });
+    await request(app.getHttpServer()).get('/api/v1/admin/finance/membership/summary?from=2026-02-30&to=2027-01-01&granularity=day')
+      .set('Authorization', `Bearer ${adminAccessToken}`).expect(400);
   });
 
   it('exposes a public server catalog without payment or persistence internals', async () => {
