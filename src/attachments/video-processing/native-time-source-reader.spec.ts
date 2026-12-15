@@ -84,3 +84,30 @@ it.each([false, true])("rejects truncated data below maximum (expected=%s)", asy
     expect(f.count.eofReadCalls).toBe(1); expect(f.count.closeObserved).toBe(true);
   });
 });
+
+it.each(["append", "truncate", "corrupt"])("rejects %s in the pinned nonretained reader with original close", async mutation => {
+  await withFixture({ retainBytes: false, mutation, maxChunk: 32768 }, async f => {
+    await expect(f.run()).rejects.toThrow("PROCESSING_UNAVAILABLE");
+    expect(f.count.closeObserved).toBe(true); expect(f.facts.sourceFiles.size).toBe(0);
+  });
+});
+
+it("hashes all forced short reads in the nonretained branch using bounded private storage", async () => {
+  await withFixture({ retainBytes: false, maxChunk: 32768 }, async f => {
+    expect((await f.run()).length).toBe(0);
+    expect(f.count.readCalls).toBe(81); expect(f.count.readBytes).toBe(f.original.length);
+    expect(f.count.eofReadCalls).toBe(1); expect(f.count.allocBytes).toBe(1048576);
+    expect(f.count.fromCalls).toBe(0); expect(f.count.concatCalls).toBe(0);
+    expect(f.count.closeObserved).toBe(true);
+  });
+});
+
+it("keeps the nonretained scratch borrow pending until the original read settles after cancellation", async () => {
+  await withFixture({ retainBytes: false, holdReadAt: 1 }, async f => {
+    const task = f.run(); void task.catch(() => {});
+    await f.enteredRead.promise; f.state.stop = "PROCESSING_CANCELLED";
+    expect(f.facts.preflightReads.close()).toBe(false); expect(f.count.closeCalls).toBe(0);
+    f.releaseRead.resolve(); await expect(task).rejects.toThrow("PROCESSING_CANCELLED");
+    expect(f.count.closeObserved).toBe(true); expect(f.facts.preflightReads.close()).toBe(true);
+  });
+});

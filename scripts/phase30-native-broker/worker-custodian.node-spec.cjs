@@ -95,6 +95,7 @@ async function init(args) {
       "../../dist/attachments/video-processing/controlled-video-worker-custody.js",
     );
     assert.equal(hash(fs.readFileSync(parentFile)), manifest.parentSha256);
+    assert.equal(hash(fs.readFileSync(path.join(path.dirname(parentFile), "owned-preflight-scratch.js"))), manifest.parentScratchSha256);
     assert.equal(hash(fs.readFileSync(path.join(path.dirname(parentFile), "diagnostic-parent-profile.js"))), manifest.parentProfileSha256);
     const { createControlledVideoWorkerCustody } = require(
       path.resolve(
@@ -488,6 +489,7 @@ else {
     const manifest = {
       members,
       nodeSha256: hash(fs.readFileSync(process.execPath)),
+      parentScratchSha256: hash(fs.readFileSync(path.join(dist, "video-processing/owned-preflight-scratch.js"))),
       parentProfileSha256: hash(fs.readFileSync(path.join(dist, "video-processing/diagnostic-parent-profile.js"))),
       parentSha256: hash(
         fs.readFileSync(

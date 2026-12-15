@@ -1,3 +1,4 @@
+import { createOwnedPreflightScratch } from "./owned-preflight-scratch";
 import { createParentObservedProfile, type ParentObservedProfile } from "./diagnostic-parent-profile";
 import { verifyJobArchives } from "./job-archival-verification";
 import { strictNativeRootCpuObservation, type NativeRootCpuObservation, strictNativeResourceObservation, strictNativeScratchObservation, type NativeScratchObservation, type NativeResourceObservation } from "./video-resource-observation";
@@ -103,6 +104,7 @@ function deferred<T>() {
 interface Challenge { nonce: string; clockUs: number; guardUs: number; receivedAt: number }
 interface Terminal { kind: "NO_COMMAND_FORK" | "COMMAND_CLOSED"; ok: boolean }
 interface Facts {
+  preflightReads: ReturnType<typeof createOwnedPreflightScratch>;
   profile?: ParentObservedProfile;
   state: NativeSourceState;
   began: number;
@@ -258,6 +260,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     if (f.state === "CLOSED") return true;
     if (f.state === "UNKNOWN") return false;
     if (f.brokerHandle || f.brokerClosing || f.preflightPending || f.sourceFiles.size || f.gatePending) return false;
+    if (!f.preflightReads.close()) return false;
     const receipt = Object.freeze({}) as NativeSourceClosure;
     receipts.set(receipt, { facts: f, kind: closureKind });
     f.state = "CLOSED";
@@ -519,17 +522,22 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.size < 1 || info.size > maximum || expected && info.size !== expected.bytes) return unavailable();
-      const hash = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, info.size + 1)), chunks: Buffer[] = [];
+      const hash = createHash("sha256"), chunks: Buffer[] = [];
       let size = 0;
-      for (;;) {
-        live(f);
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
-        if (!bytesRead) break;
-        size += bytesRead;
-        if (size > maximum) return unavailable();
-        hash.update(buffer.subarray(0, bytesRead));
-        if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
-      }
+      const read = async (buffer: Buffer) => {
+        for (;;) {
+          live(f);
+          const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, maximum + 1 - size), null);
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > maximum) return unavailable();
+          hash.update(buffer.subarray(0, bytesRead));
+          if (!expected || retainBytes) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+        }
+      };
+      const capacity = Math.min(1048576, info.size + 1);
+      if (expected && !retainBytes) await f.preflightReads.run(capacity, read);
+      else await read(Buffer.alloc(capacity));
       if (size !== info.size || expected && (size !== expected.bytes || hash.digest("hex") !== expected.sha256)) return unavailable();
       return expected && !retainBytes ? Buffer.alloc(0) : Buffer.concat(chunks);
     } finally {
@@ -542,15 +550,17 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
     f.sourceFiles.add(handle);
     const info = await handle.stat();
     if (!info.isFile() || info.size !== pin.bytes) return unavailable();
-    const digest = createHash("sha256"), buffer = Buffer.alloc(Math.min(1048576, pin.bytes));
-    let at = 0;
-    while (at < pin.bytes) {
+    const digest = createHash("sha256");
+    await f.preflightReads.run(Math.min(1048576, pin.bytes), async buffer => {
+      let at = 0;
+      while (at < pin.bytes) {
+        live(f);
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, pin.bytes - at), at);
+        if (!bytesRead) return unavailable(); digest.update(buffer.subarray(0, bytesRead)); at += bytesRead;
+      }
       live(f);
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, pin.bytes - at), at);
-      if (!bytesRead) return unavailable(); digest.update(buffer.subarray(0, bytesRead)); at += bytesRead;
-    }
-    live(f);
-    if ((await handle.read(buffer, 0, 1, at)).bytesRead !== 0 || digest.digest("hex") !== pin.sha256) return unavailable();
+      if ((await handle.read(buffer, 0, 1, at)).bytesRead !== 0 || digest.digest("hex") !== pin.sha256) return unavailable();
+    });
     return handle;
   }
   function closeOriginal(f: Facts, handle: FileHandle): Promise<void> {
@@ -640,6 +650,7 @@ function createFixedSourceObserver(configuration: NativeSourceObserverConfigurat
       if (parentArtifact && (artifactInvocation || now >= parentArtifact.deadline)) return unavailable();
       artifactInvocation = true;
       const f: Facts = {
+        preflightReads: createOwnedPreflightScratch(),
         state: "ISSUED", began: now, signal: raw.signal, deadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admittedDeadline: Math.min(raw.deadline, now + 15000, parentArtifact?.deadline ?? Infinity),
         admitBroker: raw.admitBroker as NativeSourcePreparation["admitBroker"], admitCommand: raw.admitCommand as NativeSourcePreparation["admitCommand"],
