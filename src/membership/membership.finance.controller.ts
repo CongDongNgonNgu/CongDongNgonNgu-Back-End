@@ -65,6 +65,14 @@ export class MembershipFinanceController {
     return success(await this.fulfillment.processVerifiedEvidence(evidence), 'Membership payment recovery');
   }
 
+  @ApiOperation({ summary: 'Release confirmed terminal unpaid PayOS link (ADMIN only)' })
+  @ApiResponse({ status: 201, description: 'Release result', schema: { $ref: '#/components/schemas/ApiSuccess' } })
+  @ApiResponse({ status: 409, description: 'Manual review required', schema: { $ref: '#/components/schemas/ApiError' } })
+  @Post('release')
+  async release(@Body() input: MembershipFinanceInspectionQueryDto, @CurrentUser() admin: UserRecord) {
+    return success(await this.payments.releaseUnpaidPaymentAttempt(input.userId, input.attemptId, admin.id), 'Membership payment release');
+  }
+
   @ApiOperation({ summary: 'Membership settlement summary (ADMIN only)' })
   @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
   @ApiResponse({ status: 400, description: 'Invalid report range', schema: { $ref: '#/components/schemas/ApiError' } })

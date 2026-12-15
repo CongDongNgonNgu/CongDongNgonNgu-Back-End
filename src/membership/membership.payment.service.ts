@@ -315,6 +315,39 @@ export class MembershipPaymentService {
     }
   }
 
+  /** Release a blocked link only when a fresh signed lookup proves it is terminal and unpaid. */
+  async releaseUnpaidPaymentAttempt(userId: string, attemptId: string, adminId: string) {
+    this.assertUserId(userId);
+    this.assertUserId(adminId);
+    this.assertIdentifier(attemptId, 'PAYMENT_ATTEMPT_NOT_FOUND');
+    const attempt = await this.repository.findOwnedAttempt(userId, attemptId);
+    if (!attempt) throw this.attemptNotFound();
+    const conflict = () => new ConflictException({
+      code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED', message: 'Manual review of the payment is required.',
+    });
+    if (attempt.providerCode !== 'payos' || !attempt.providerReference ||
+        !['PENDING', 'EXPIRED', 'CANCELLED'].includes(attempt.status)) throw conflict();
+    if (this.provider.code !== 'payos' || !this.provider.isAvailable() || !this.provider.inspectCheckout) {
+      throw this.providerUnavailable(false);
+    }
+    let inspection;
+    try {
+      inspection = await this.provider.inspectCheckout({
+        localAttemptReference: attempt.localAttemptReference, providerReference: attempt.providerReference,
+        amountMinor: attempt.amountMinor, currency: attempt.currency,
+      });
+    } catch (error) { throw this.mapProviderError(error); }
+    if ((inspection.status !== 'CANCELLED' && inspection.status !== 'EXPIRED') ||
+        inspection.amountMinor !== attempt.amountMinor || inspection.amountPaidMinor !== 0n ||
+        inspection.amountRemainingMinor !== attempt.amountMinor) throw conflict();
+    const released = await this.repository.confirmUnpaidPayOsAttempt({
+      userId, attemptId, adminId, providerReference: attempt.providerReference,
+      providerStatus: inspection.status, now: this.currentTime(),
+    });
+    if (!released) throw conflict();
+    return this.toAttemptResponse(released);
+  }
+
   /** Construct recovery evidence only from a fresh signed provider lookup, never client claims. */
   async prepareRecoveryEvidence(userId: string, attemptId: string, adminId: string): Promise<VerifiedMembershipWebhook> {
     this.assertUserId(userId);

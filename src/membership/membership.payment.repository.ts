@@ -51,6 +51,15 @@ export interface CreateMembershipAttemptResult {
   shouldCallProvider: boolean;
 }
 
+export interface ConfirmUnpaidPayOsAttemptInput {
+  userId: string;
+  attemptId: string;
+  providerReference: string;
+  providerStatus: 'CANCELLED' | 'EXPIRED';
+  adminId: string;
+  now: Date;
+}
+
 export interface MembershipPaymentRepository {
   listPurchasableCatalogEntries(now: Date): Promise<MembershipPaymentCatalogEntry[]>;
   findPurchasableCatalogEntry(
@@ -78,6 +87,7 @@ export interface MembershipPaymentRepository {
     now: Date;
   }): Promise<MembershipPaymentAttempt | null>;
   findOwnedAttempt(userId: string, attemptId: string): Promise<MembershipPaymentAttempt | null>;
+  confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null>;
 }
 
 export type MembershipPaymentRepositoryErrorCode =
@@ -304,6 +314,22 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
   async findOwnedAttempt(userId: string, attemptId: string): Promise<MembershipPaymentAttempt | null> {
     const attempt = this.attempts.get(attemptId);
     return attempt?.userId === userId ? clonePaymentAttempt(attempt) : null;
+  }
+
+  confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null> {
+    return this.withMutation(async () => {
+      const attempt = this.attempts.get(input.attemptId);
+      if (!attempt || attempt.userId !== input.userId || attempt.providerCode !== 'payos' ||
+          attempt.providerReference !== input.providerReference ||
+          this.orders.get(attempt.orderId)?.status !== 'PENDING_PAYMENT') return null;
+      if (attempt.status === 'CANCELLED' && attempt.failureCode === 'PROVIDER_CONFIRMED_UNPAID') return clonePaymentAttempt(attempt);
+      if (!['PENDING', 'EXPIRED'].includes(attempt.status)) return null;
+      attempt.status = 'CANCELLED';
+      attempt.checkoutUrl = null;
+      attempt.failureCode = 'PROVIDER_CONFIRMED_UNPAID';
+      attempt.updatedAt = new Date(input.now);
+      return clonePaymentAttempt(attempt);
+    });
   }
 
   snapshot(): {
@@ -754,6 +780,54 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
       [attemptId, userId],
     );
     return result.rows[0] ? mapAttemptRow(result.rows[0]) : null;
+  }
+
+  async confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null> {
+    assertIdentifiers(input.userId, input.attemptId, input.adminId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [input.userId]);
+      const locked = await client.query(
+        `SELECT a.* FROM membership_payment_attempts a
+          WHERE a.id = $1::uuid AND a.user_id = $2::uuid
+            AND a.provider_code = 'payos' AND a.provider_reference = $3
+          FOR UPDATE`, [input.attemptId, input.userId, input.providerReference],
+      );
+      if (!locked.rows[0]) { await client.query('COMMIT'); return null; }
+      const before = mapAttemptRow(locked.rows[0]);
+      const order = await client.query(
+        `SELECT status FROM membership_checkout_orders WHERE id = $1::uuid AND user_id = $2::uuid FOR UPDATE`,
+        [before.orderId, input.userId],
+      );
+      if (order.rows[0]?.status !== 'PENDING_PAYMENT') { await client.query('COMMIT'); return null; }
+      if (before.status === 'CANCELLED' && before.failureCode === 'PROVIDER_CONFIRMED_UNPAID') {
+        await client.query('COMMIT'); return before;
+      }
+      if (!['PENDING', 'EXPIRED'].includes(before.status)) { await client.query('COMMIT'); return null; }
+      const result = await client.query(
+        `UPDATE membership_payment_attempts
+            SET status = 'CANCELLED'::membership_payment_attempt_status, checkout_url = NULL,
+                failure_code = 'PROVIDER_CONFIRMED_UNPAID', updated_at = $2
+          WHERE id = $1::uuid RETURNING *`,
+        [before.id, input.now],
+      );
+      if (!result.rows[0]) throw referenceInvalid();
+      // Persist the administrative decision atomically with the state transition.
+      await client.query(
+        `INSERT INTO admin_audit_log (actor_user_id, action, target_type, target_id, reason,
+           correlation_id, before_state, after_state, metadata, created_at)
+         VALUES ($1, 'PAYMENT_RECONCILIATION_RELEASE', 'MEMBERSHIP_PAYMENT_ATTEMPT', $2,
+           'Signed PayOS lookup confirmed terminal unpaid link', $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)`,
+        [input.adminId, before.id, randomUUID(), JSON.stringify({ status: before.status }),
+         JSON.stringify({ status: 'CANCELLED' }), JSON.stringify({ providerStatus: input.providerStatus, amountPaidMinor: '0' }), input.now],
+      );
+      await client.query('COMMIT');
+      return mapAttemptRow(result.rows[0]);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw mapRepositoryError(error);
+    } finally { client.release(); }
   }
 
   private async updateAttempt(

@@ -361,6 +361,30 @@ describe('MembershipPaymentService', () => {
     expect((await service.getAttempt(USER_ID, attempt.id)).status).toBe('PENDING');
   });
 
+  it('releases only a verified terminal unpaid link and permits another attempt', async () => {
+    let paid = 1n;
+    const provider = Object.assign(new TestPaymentProvider(), {
+      code: 'payos',
+      inspectCheckout: async () => ({
+        status: 'EXPIRED' as const, amountMinor: 125000n,
+        amountPaidMinor: paid, amountRemainingMinor: 125000n - paid,
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'release-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'release-attempt-key');
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED' } });
+    paid = 0n;
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .resolves.toMatchObject({ status: 'CANCELLED', checkoutUrl: null });
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .resolves.toMatchObject({ status: 'CANCELLED' });
+    const next = await service.createPaymentAttempt(USER_ID, order.id, 'release-attempt-next');
+    expect(next.id).not.toBe(attempt.id);
+    expect(provider.calls).toBe(2);
+  });
+
   it('keeps order and attempt reads owner-scoped and rejects a key reused for another order', async () => {
     const service = createService();
     const first = await service.createOrder(USER_ID, 'client-key-012', { planVersionId: PLAN_ID, priceId: PRICE_ID });
