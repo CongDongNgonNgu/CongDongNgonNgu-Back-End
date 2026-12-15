@@ -1,3 +1,4 @@
+import type { CommunityAttachmentMetadataPatch } from '../attachments/binding/community-attachment-edit';
 import type { AttachmentFormat } from '../attachments/attachment-policy';
 import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
 import { communityFailure } from './community.errors';
@@ -48,6 +49,7 @@ export interface CreateCommunityPostInput {
 }
 
 export interface UpdateCommunityPostInput {
+  attachmentMetadata?:readonly CommunityAttachmentMetadataPatch[];
   attachmentIds?: readonly string[];
   permittedAttachmentFormats?: readonly AttachmentFormat[];
   attachmentActorId?: string;
@@ -199,7 +201,7 @@ export class InMemoryCommunityRepository implements CommunityRepository {
   }
 
   async updatePost(id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null> {
-    if (input.attachmentIds !== undefined) throw new AttachmentInitiationUnavailable();
+    if (input.attachmentIds !== undefined || input.attachmentMetadata !== undefined) throw new AttachmentInitiationUnavailable();
     const post = this.posts.get(id);
     if (!post) return null;
     if (input.targetLanguageCode !== undefined) post.targetLanguageCode = input.targetLanguageCode;

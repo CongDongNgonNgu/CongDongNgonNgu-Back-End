@@ -50,7 +50,8 @@ describe('Phase30 actual Group send attachment identity',()=>{
   const sent=await service.createText(actor,group,payload);
   await transaction(db.pool,client=>new AttachmentLifecycleLedger().deleteOwned(client,actor,ids[0]));
   const after=await stamp();
-  const replay=await service.createText(actor,group,payload);expect(replay.id).toBe(sent.id);expect(replay.attachments?.map(ref=>ref.id)).toEqual([ids[1]]);
+  const replay=await service.createText(actor,group,payload);expect(replay.id).toBe(sent.id);expect(replay.attachments?.map(ref=>ref.id)).toEqual([ids[1]]);expect(replay.hasRemovedAttachments).toBe(true);
+  expect((await service.listTexts(member,group)).items[0].hasRemovedAttachments).toBe(true);
   await expect(service.createText(actor,group,{...payload,attachmentIds:[...ids].reverse()})).rejects.toMatchObject({response:{code:'GROUP_SEND_CONFLICT'}});
   await expect(service.createText(actor,group,{...payload,attachmentIds:[]})).rejects.toMatchObject({response:{code:'GROUP_SEND_CONFLICT'}});
   expect(await stamp()).toEqual(after);

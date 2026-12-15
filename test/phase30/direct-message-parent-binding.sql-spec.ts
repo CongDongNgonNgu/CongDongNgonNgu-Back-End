@@ -56,6 +56,7 @@ describe('Phase30 actual canonical DM attachment binding',()=>{
   await transaction(db.pool,client=>new AttachmentLifecycleLedger().deleteOwned(client,actor,ids[0]));
   const after=await stamp(),counters=(await db.pool.query('SELECT bucket,hits FROM direct_message_rate_limits WHERE actor_id=$1 ORDER BY bucket',[actor])).rows;
   expect((await messages.send(actor,conversationId,payload)).attachments?.map(ref=>ref.id)).toEqual([ids[1]]);
+  expect((await messages.history(partner,conversationId,{})).items[0]).toMatchObject({hasRemovedAttachments:true});
   for(const changed of [[],[...ids].reverse()])await expect(messages.send(actor,conversationId,{...payload,attachmentIds:changed})).rejects.toMatchObject({code:'MESSAGE_IDEMPOTENCY_CONFLICT'});
   expect(await stamp()).toEqual(after);expect((await db.pool.query('SELECT bucket,hits FROM direct_message_rate_limits WHERE actor_id=$1 ORDER BY bucket',[actor])).rows).toEqual(counters);
   expect((await db.pool.query('SELECT state FROM attachments WHERE id=$1',[ids[0]])).rows[0].state).toBe('DELETED');

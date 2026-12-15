@@ -166,18 +166,18 @@ export class PostgresDirectMessageRepository {
   private async projectMessage(client: PoolClient, actor: string, row: MessageRow, context: MessageContextCard | null): Promise<DirectMessage> {
     const message=project(row,context);
     if(!this.attachmentFormats.length)return message;
-    return {...message,attachments:await this.attachmentReferences(client,actor,row.conversation_id,row.id)};
+    return {...message,...await this.attachmentReferences(client,actor,row.conversation_id,row.id,row.original_attachment_ids??[])};
   }
   // Bounded parent references only; full file/status routes keep their own quotas.
-  private async attachmentReferences(client: PoolClient, actor: string, conversationId: string, messageId: string): Promise<DirectMessageAttachment[]> {
+  private async attachmentReferences(client: PoolClient, actor: string, conversationId: string, messageId: string, originalIds: readonly string[]): Promise<{attachments:DirectMessageAttachment[];hasRemovedAttachments?:boolean}> {
     try {
       await authorizeBoundParent(client,actor,{kind:'DIRECT_MESSAGE',conversationId,messageId});
       const rows=(await client.query<{attachment_id:string;position:number}>("SELECT b.attachment_id,b.position FROM attachment_bindings b JOIN attachments a ON a.id=b.attachment_id WHERE b.scope_id=$1 AND b.direct_message_id=$2 AND b.removed_at IS NULL AND a.state='READY' AND a.first_bound_at IS NOT NULL ORDER BY b.attachment_id LIMIT 5 FOR SHARE OF b",[conversationId,messageId])).rows;
       if(rows.length>4)throw opaqueAttachmentAuthorizationError();
       const refs:{position:number;value:DirectMessageAttachment}[]=[];
       for(const row of rows){const metadata=await selectAttachmentMetadata(client,actor,row.attachment_id);if(this.attachmentFormats.includes(metadata.format))refs.push({position:row.position,value:{id:metadata.id,format:metadata.format,caption:metadata.caption,alt:metadata.alt}});}
-      return refs.sort((a,b)=>a.position-b.position).map(row=>row.value);
-    }catch(error){if(error instanceof AttachmentAuthorizationError)return [];throw error;}
+      return {attachments:refs.sort((a,b)=>a.position-b.position).map(row=>row.value),...(originalIds.length>rows.length?{hasRemovedAttachments:true}: {})};
+    }catch(error){if(error instanceof AttachmentAuthorizationError)return {attachments:[]};throw error;}
   }
 
   private async resolveContext(actor: string, context: MessageContextReference | null): Promise<MessageContextCard | null> {

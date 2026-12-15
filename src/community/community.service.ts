@@ -1,3 +1,6 @@
+import { parseCommunityAttachmentMetadata } from '../attachments/binding/community-attachment-edit';
+import { AttachmentDraftConflict } from '../attachments/initiation/attachment-draft-repository';
+import { AttachmentValidationError } from '../attachments/validation/validation-error';
 import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
 import { AttachmentBindingError } from '../attachments/binding/attachment-binding';
 import { AttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
@@ -213,7 +216,7 @@ export class CommunityService {
           400,
         );
       }
-      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable || error instanceof AttachmentDraftConflict || error instanceof AttachmentValidationError) throw attachmentHttpError(error);
       throw error;
     }
     return this.toPostResponseOrThrow(post, userId);
@@ -327,21 +330,23 @@ export class CommunityService {
   ): Promise<CommunityPostResponse> {
     const current = await this.requireMutablePost(id, userId);
     const normalized = await this.normalizePostUpdate(input);
-    if (input.attachmentIds !== undefined) {
+    let metadata: ReturnType<typeof parseCommunityAttachmentMetadata>;
+    try { metadata=parseCommunityAttachmentMetadata(input.attachmentMetadata); } catch(error) { throw attachmentHttpError(error); }
+    if (input.attachmentIds !== undefined || metadata !== undefined) {
       this.attachmentCreateOptions(input.attachmentIds);
       if (!this.attachmentFormats.length) throw attachmentHttpError(new AttachmentInitiationUnavailable());
     }
-    if (Object.keys(normalized).length === 0 && input.attachmentIds === undefined) {
+    if (Object.keys(normalized).length === 0 && input.attachmentIds === undefined && metadata === undefined) {
       return communityFailure('COMMUNITY_UPDATE_EMPTY', 'At least one post field must be changed');
     }
     const now = new Date();
     const post = await this.repository.updatePost(id, {
       ...normalized,
-      ...(this.attachmentFormats.length ? { attachmentActorId: userId, permittedAttachmentFormats: this.attachmentFormats, ...(input.attachmentIds !== undefined ? { attachmentIds: [...input.attachmentIds] } : {}) } : {}),
+      ...(this.attachmentFormats.length ? { attachmentActorId: userId, permittedAttachmentFormats: this.attachmentFormats, ...(metadata !== undefined ? {attachmentMetadata:metadata} : {}), ...(input.attachmentIds !== undefined ? { attachmentIds: [...input.attachmentIds] } : {}) } : {}),
       updatedAt: now,
       editedAt: now,
     }).catch(error => {
-      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable) throw attachmentHttpError(error);
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable || error instanceof AttachmentDraftConflict || error instanceof AttachmentValidationError) throw attachmentHttpError(error);
       throw error;
     });
     if (!post) {

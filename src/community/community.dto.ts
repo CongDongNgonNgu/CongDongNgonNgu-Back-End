@@ -5,6 +5,7 @@ import {
   ArrayUnique,
   IsArray,
   ValidateIf,
+  ValidateNested,
   IsInt,
   IsOptional,
   IsString,
@@ -59,7 +60,17 @@ export class CreatePostDto {
   visibility?: string;
 }
 
+export class CommunityAttachmentMetadataDto {
+ @ApiProperty({format:'uuid'}) @IsUUID('4') id!:string;
+ @ApiProperty({minimum:0}) @IsInt() @Min(0) expectedMetadataVersion!:number;
+ @ApiProperty({maxLength:500}) @IsString() @MaxLength(500) caption!:string;
+ @ApiProperty({maxLength:300}) @IsString() @MaxLength(300) alt!:string;
+}
 export class UpdatePostDto {
+  @ApiPropertyOptional({type:[CommunityAttachmentMetadataDto],maxItems:4,description:'Safe metadata edits committed atomically with this author post update'})
+  @ValidateIf((_object,value)=>value!==undefined) @IsArray() @ArrayMaxSize(4)
+  @ValidateNested({each:true}) @Type(()=>CommunityAttachmentMetadataDto)
+  attachmentMetadata?:CommunityAttachmentMetadataDto[];
   @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Complete ordered attachment set to retain/add; omission preserves current files' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsArray()
