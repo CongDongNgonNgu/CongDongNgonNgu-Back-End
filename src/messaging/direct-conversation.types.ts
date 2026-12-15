@@ -27,6 +27,8 @@ export interface DirectConversationRow {
 }
 
 export interface DirectMessage {
+  /** Generic removal marker; never exposes original attachment IDs or metadata. */
+  hasRemovedAttachments?:boolean;
   attachments?: DirectMessageAttachment[];
   id: string;
   conversationId: string;

@@ -19,6 +19,8 @@ export interface MemberResponse {
   joinedAt: string;
 }
 export interface TextResponse {
+  /** Generic removal marker; never exposes original attachment IDs or metadata. */
+  hasRemovedAttachments?:boolean;
   attachments?: GroupTextAttachment[];
   sequence: string;
   context: MessageContextCard | null;

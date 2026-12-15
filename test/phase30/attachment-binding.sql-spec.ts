@@ -468,4 +468,23 @@ describe("Phase30 internal atomic initial binding", () => {
     await expect(transaction(db.pool,async c=>{await c.query('SET CONSTRAINTS phase30_community_live_attachment_position DEFERRED');await c.query('UPDATE attachment_bindings SET position=0 WHERE community_post_id=$1',[created.id]);})).rejects.toThrow();
     expect((await db.pool.query('SELECT position FROM attachment_bindings WHERE community_post_id=$1 ORDER BY position',[created.id])).rows.map(row=>row.position)).toEqual([0,1]);
   });
+  it('commits safe retained metadata, parent text and order in one transaction without rebinding',async()=>{
+    const ids=[await ready(),await ready()],{repo,created}=await editablePost(ids);
+    const original=(await db.pool.query('SELECT id,first_bound_at,init_fingerprint FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows;
+    await repo.updatePost(created.id,{...editClock(),content:'Metadata and body together',attachmentIds:[...ids].reverse(),attachmentMetadata:[{id:ids[0],expectedMetadataVersion:0,caption:'  Safe caption  ',alt:'  Description  '}]});
+    expect((await repo.findPostById(created.id))!.content).toBe('Metadata and body together');
+    expect((await db.pool.query('SELECT caption,alt,metadata_version FROM attachments WHERE id=$1',[ids[0]])).rows[0]).toEqual({caption:'Safe caption',alt:'Description',metadata_version:'1'});
+    expect((await db.pool.query('SELECT id,first_bound_at,init_fingerprint FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows).toEqual(original);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY position',[created.id])).rows.map(row=>row.attachment_id)).toEqual([...ids].reverse());
+  });
+  it('stale or foreign metadata rolls back all captions, parent edits and reordered bindings',async()=>{
+    const ids=(await Promise.all([ready(),ready()])).sort(),foreign=await ready({owner:other}),{repo,created}=await editablePost(ids);
+    const original=(await db.pool.query('SELECT id,caption,alt,metadata_version,state FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows;
+    await expect(repo.updatePost(created.id,{...editClock(),content:'Must roll back',attachmentIds:[...ids].reverse(),attachmentMetadata:ids.map((id,index)=>({id,expectedMetadataVersion:index===0?0:99,caption:'Must roll back',alt:''}))})).rejects.toThrow();
+    await expect(repo.updatePost(created.id,{...editClock(),content:'Foreign must roll back',attachmentMetadata:[{id:foreign,expectedMetadataVersion:0,caption:'Forbidden',alt:''}]})).rejects.toThrow();
+    expect((await repo.findPostById(created.id))!.content).toBe('Original synthetic body');
+    expect((await db.pool.query('SELECT id,caption,alt,metadata_version,state FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows).toEqual(original);
+    expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY position',[created.id])).rows.map(row=>row.attachment_id)).toEqual(ids);
+  });
+
 });

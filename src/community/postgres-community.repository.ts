@@ -152,7 +152,7 @@ export class PostgresCommunityRepository implements CommunityRepository {
         const result = await this.updatePostRow(client, id, input);
         if (!result) throw opaqueAttachmentAuthorizationError();
         return result;
-      },
+      }, input.attachmentMetadata,
     ));
   }
 

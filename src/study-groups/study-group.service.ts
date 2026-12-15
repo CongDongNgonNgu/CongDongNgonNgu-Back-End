@@ -729,7 +729,7 @@ export class StudyGroupService {
     return Promise.all(rows.map(async (row, index) => ({
       ...this.textResponse(row),
       context: cards[index],
-      ...(client && groupId && this.attachmentFormats.length ? {attachments:await this.attachmentReferences(client,actorId,groupId,row.id)} : {}),
+      ...(client && groupId && this.attachmentFormats.length ? await this.attachmentReferences(client,actorId,groupId,row.id,row.original_attachment_ids??[]) : {}),
     })));
   }
   private async projectText(
@@ -747,22 +747,22 @@ export class StudyGroupService {
         : null;
     return {
       ...this.textResponse(row),
-      ...(client && groupId && this.attachmentFormats.length ? {attachments:await this.attachmentReferences(client,actorId,groupId,row.id)} : {}),
+      ...(client && groupId && this.attachmentFormats.length ? await this.attachmentReferences(client,actorId,groupId,row.id,row.original_attachment_ids??[]) : {}),
       context:
         context ?? (row.context_id ? { availability: 'UNAVAILABLE' } : null),
     };
   }
   // Parent references only; full attachment routes keep their own rates/egress.
   // Caller holds ordered UPDATE account/group locks before these attachment locks.
-  private async attachmentReferences(client: PoolClient, actor: string, groupId: string, textId: string): Promise<GroupTextAttachment[]> {
+  private async attachmentReferences(client: PoolClient, actor: string, groupId: string, textId: string, originalIds: readonly string[]): Promise<{attachments:GroupTextAttachment[];hasRemovedAttachments?:boolean}> {
     try {
       await authorizeBoundParent(client,actor,{kind:'STUDY_GROUP',groupId,textId});
       const bindings = (await client.query<{attachment_id:string;position:number}>("SELECT b.attachment_id,b.position FROM attachment_bindings b JOIN attachments a ON a.id=b.attachment_id WHERE b.scope_id=$1 AND b.group_text_id=$2 AND b.removed_at IS NULL AND a.state='READY' AND a.first_bound_at IS NOT NULL ORDER BY b.attachment_id LIMIT 5 FOR SHARE OF b",[groupId,textId])).rows;
       if (bindings.length > 4) throw opaqueAttachmentAuthorizationError();
       const refs: {position:number;value:GroupTextAttachment}[]=[];
       for(const binding of bindings){const metadata=await selectAttachmentMetadata(client,actor,binding.attachment_id);if(this.attachmentFormats.includes(metadata.format))refs.push({position:binding.position,value:{id:metadata.id,format:metadata.format,caption:metadata.caption,alt:metadata.alt}});}
-      return refs.sort((a,b)=>a.position-b.position).map(row=>row.value);
-    } catch(error){if(error instanceof AttachmentAuthorizationError)return [];throw error;}
+      return {attachments:refs.sort((a,b)=>a.position-b.position).map(row=>row.value),...(originalIds.length>bindings.length?{hasRemovedAttachments:true}: {})};
+    } catch(error){if(error instanceof AttachmentAuthorizationError)return {attachments:[]};throw error;}
   }
 
   private textResponse(row: TextRow): TextResponse {

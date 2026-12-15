@@ -1,3 +1,5 @@
+import { parseDraftMetadata, AttachmentDraftConflict } from '../initiation/attachment-draft-repository';
+import { AttachmentValidationError } from '../validation/validation-error';
 import type { SqlClient } from '../../common/sql.port';
 import { authorizeBoundParent, opaqueAttachmentAuthorizationError } from '../authorization/attachment-authorization';
 import { assertParentBudget, type AttachmentFormat } from '../attachment-policy';
@@ -8,7 +10,18 @@ interface FileRow {
   id: string; uploader_id: string; scope: string; scope_id: string;
   community_post_type: string | null; community_visibility: string | null;
   state: string; first_bound_at: Date | null; valid: boolean;
-  format: AttachmentFormat; expected_bytes: string;
+  format: AttachmentFormat; expected_bytes: string; metadata_version: number;
+}
+export interface CommunityAttachmentMetadataPatch { id:string; expectedMetadataVersion:number; caption:string; alt:string; }
+export function parseCommunityAttachmentMetadata(input:unknown):CommunityAttachmentMetadataPatch[]|undefined {
+ if(input===undefined)return undefined;
+ if(!Array.isArray(input)||input.length>4)throw new AttachmentValidationError('ATTACHMENT_INVALID_METADATA');
+ const patches=input.map(item=>{
+  if(!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).some(key=>!['id','expectedMetadataVersion','caption','alt'].includes(key))||typeof item.id!=='string'||!uuid(item.id))throw new AttachmentValidationError('ATTACHMENT_INVALID_METADATA');
+  return{id:item.id,...parseDraftMetadata({expectedMetadataVersion:item.expectedMetadataVersion,caption:item.caption,alt:item.alt})};
+ });
+ if(new Set(patches.map(item=>item.id)).size!==patches.length)throw new AttachmentValidationError('ATTACHMENT_INVALID_METADATA');
+ return patches;
 }
 const deny = (): never => { throw opaqueAttachmentAuthorizationError(); };
 const uuid = (id: string) => /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
@@ -20,6 +33,7 @@ export async function editCommunityAttachments<T>(
   client: SqlClient, actor: string, postId: string,
   requestedIds: readonly string[] | undefined, permittedFormats: readonly AttachmentFormat[],
   updateParent: (client: SqlClient) => Promise<T>,
+  metadataInput?:readonly CommunityAttachmentMetadataPatch[],
 ): Promise<T> {
   if (!uuid(actor) || !uuid(postId)) return deny();
   if (requestedIds !== undefined && (!Array.isArray(requestedIds) || requestedIds.length > 4 || new Set(requestedIds).size !== requestedIds.length || requestedIds.some(id => typeof id !== 'string' || !uuid(id)))) throw new AttachmentBindingError();
@@ -31,6 +45,8 @@ export async function editCommunityAttachments<T>(
   )).rows;
   if (current.length > 4) return deny();
   const ids = requestedIds === undefined ? current.map(row => row.attachment_id) : [...requestedIds];
+  const metadata = parseCommunityAttachmentMetadata(metadataInput) ?? [];
+  if(metadata.some(patch=>!ids.includes(patch.id)))return deny();
   const existing = new Set(current.map(row => row.attachment_id));
   const allIds = [...new Set([...existing, ...ids])].sort();
   const rows = allIds.length ? (await client.query<FileRow>(
@@ -50,6 +66,13 @@ export async function editCommunityAttachments<T>(
     else if (!row.valid || row.first_bound_at || row.scope_id !== final.intent.languageId || row.community_post_type !== final.intent.postType || row.community_visibility !== final.intent.visibility) return deny();
   }
   if (additions.length && (await client.query('SELECT 1 FROM attachment_bindings WHERE attachment_id=ANY($1::uuid[])', [additions])).rowCount) throw new AttachmentBindingError();
+  for(const patch of [...metadata].sort((a,b)=>a.id.localeCompare(b.id))) {
+    if(Number(files.get(patch.id)!.metadata_version)!==patch.expectedMetadataVersion)throw new AttachmentDraftConflict();
+    // A bound READY file has completed physical production. Its ordinary row
+    // version advances under the existing guard; unbound metadata keeps its
+    // independent CAS so an in-flight PUT is never canceled by a caption edit.
+    await client.query('UPDATE attachments SET caption=$2,alt=$3,metadata_version=metadata_version+1,version=version+CASE WHEN first_bound_at IS NULL THEN 0 ELSE 1 END WHERE id=$1',[patch.id,patch.caption,patch.alt]);
+  }
   if (!current.length && !ids.length) return result;
   assertParentBudget('COMMUNITY', final.intent.postType, ids.map(id => ({format: files.get(id)!.format, sourceBytes: Number(files.get(id)!.expected_bytes)})));
   // End-of-transaction uniqueness permits a full four-file permutation. The
