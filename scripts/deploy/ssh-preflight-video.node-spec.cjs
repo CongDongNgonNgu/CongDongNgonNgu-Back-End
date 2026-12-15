@@ -104,7 +104,7 @@ test('foreign/unknown/residual teardown cannot delete stage or impersonate pipel
 });
 test('Linux software tar roundtrip rejects escapes/links/inventory tampering and seals native member modes',{skip:process.platform!=='linux'},()=>{
  const code=String.raw`
-import importlib.util, pathlib, tempfile, tarfile, io, os, stat
+import importlib.util, pathlib, tempfile, tarfile, io, os, stat, gzip
 spec=importlib.util.spec_from_file_location('bundle',__import__('sys').argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 with tempfile.TemporaryDirectory(prefix='offline-bundle-test-') as temp:
  base=pathlib.Path(temp); root=base/'source';root.mkdir()
@@ -118,8 +118,12 @@ with tempfile.TemporaryDirectory(prefix='offline-bundle-test-') as temp:
  assert stat.S_IMODE((out/'runtime').stat().st_mode)==0o700
  for index,(name,kind,size) in enumerate([('../escape',tarfile.REGTYPE,0),('/tmp/escape',tarfile.REGTYPE,0),('runtime/node',tarfile.SYMTYPE,0),('runtime/node',tarfile.LNKTYPE,0),('compiled/.env',tarfile.REGTYPE,0),('compiled/node_modules/a',tarfile.REGTYPE,0),('compiled/huge',tarfile.REGTYPE,m.MAX_FILE+1)]):
   target=base/('bad'+str(index));target.mkdir();bad=target/'bundle.tgz'
-  with tarfile.open(bad,'w:gz') as t:
-   info=tarfile.TarInfo(name);info.type=kind;info.size=size;info.linkname='/tmp/escape' if kind in [tarfile.SYMTYPE,tarfile.LNKTYPE] else '';t.addfile(info)
+  info=tarfile.TarInfo(name);info.type=kind;info.size=size;info.linkname='/tmp/escape' if kind in [tarfile.SYMTYPE,tarfile.LNKTYPE] else ''
+  if size > m.MAX_FILE:
+   # An oversized header must reject before any payload read; do not allocate the declared body.
+   with gzip.open(bad,'wb') as stream: stream.write(info.tobuf(format=tarfile.USTAR_FORMAT));stream.write(bytes(1024))
+  else:
+   with tarfile.open(bad,'w:gz') as t: t.addfile(info)
   try:m.extract(bad,target,m.digest(bad));raise AssertionError('accepted unsafe member')
   except ValueError:pass
  target=base/'wrong';target.mkdir();(target/'bundle.tgz').write_bytes(archive.read_bytes())
