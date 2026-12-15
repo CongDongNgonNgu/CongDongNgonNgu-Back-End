@@ -1,0 +1,39 @@
+name: PAY-324 isolated PostgreSQL credit proof
+on:
+  pull_request:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  credit-proof:
+    if: github.head_ref == 'feat/pay-324-ai-credit-ledger'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: pay324_ai_credit_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pay324_ai_credit_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.18.1'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Real PostgreSQL18 credit concurrency and restart proof
+        run: node scripts/pay324-ai-credit-postgres-proof.cjs
+        env:
+          PAY324_AI_CREDIT_TEST_ONLY: isolated-ci
+          PAY324_AI_CREDIT_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/pay324_ai_credit_ci
