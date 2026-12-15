@@ -84,6 +84,66 @@ describe('PayOsMembershipPaymentProvider', () => {
     expect(JSON.stringify(calls[0].init.body)).not.toContain('test-checksum-key');
   });
 
+  it('accepts the documented create-link envelope without a webhook success flag', async () => {
+    const provider = new PayOsMembershipPaymentProvider(config({
+      fetcher: async (_url, init) => {
+        const request = JSON.parse(init.body) as { orderCode: number };
+        return response({
+          code: '00',
+          desc: 'success',
+          data: {
+            orderCode: request.orderCode,
+            paymentLinkId: 'payment-link-123',
+            checkoutUrl: 'https://pay.payos.vn/web/abc',
+            amount: 125000,
+            currency: 'VND',
+            status: 'PENDING',
+          },
+          signature: 'synthetic-response-signature',
+        });
+      },
+    }));
+
+    await expect(provider.createCheckout(input)).resolves.toMatchObject({
+      providerReference: 'payment-link-123',
+      amountMinor: 125000n,
+      currency: 'VND',
+    });
+  });
+
+  it('rejects an explicitly contradictory or invalid success flag', async () => {
+    for (const success of [false, null, 'true']) {
+      const provider = new PayOsMembershipPaymentProvider(config({
+        fetcher: async () => response({
+          code: '00',
+          success,
+          data: {
+            paymentLinkId: 'payment-link-123',
+            checkoutUrl: 'https://pay.payos.vn/web/abc',
+            amount: 125000,
+            currency: 'VND',
+          },
+        }),
+      }));
+      await expect(provider.createCheckout(input)).rejects.toMatchObject({ code: 'REJECTED' });
+    }
+  });
+
+  it('still rejects missing data and mismatched payment facts without a success flag', async () => {
+    const validData = {
+      paymentLinkId: 'payment-link-123',
+      checkoutUrl: 'https://pay.payos.vn/web/abc',
+      amount: 125000,
+      currency: 'VND',
+    };
+    for (const data of [undefined, { ...validData, amount: 1 }, { ...validData, currency: 'USD' }]) {
+      const provider = new PayOsMembershipPaymentProvider(config({
+        fetcher: async () => response({ code: '00', desc: 'success', data }),
+      }));
+      await expect(provider.createCheckout(input)).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' });
+    }
+  });
+
   it('fails closed when the QR kill switch is off or PayOS configuration is incomplete', async () => {
     const disabled = new PayOsMembershipPaymentProvider(config({ qrEnabled: false }));
     const incomplete = new PayOsMembershipPaymentProvider(config({ apiKey: undefined }));
