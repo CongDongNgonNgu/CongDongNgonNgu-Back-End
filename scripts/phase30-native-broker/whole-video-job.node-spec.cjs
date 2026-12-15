@@ -149,6 +149,7 @@ async function prepareFixture(bundleDir) {
     const boundary=fs.readFileSync(path.resolve(__dirname,'../../src/attachments/runtime-probe/assets/boundary.mp4'));
     assert.equal(boundary.length,2918996);assert.equal(sha(boundary),'598f6d9aa585d9e2922bc28ef919960f6bd57ad14244051ba132e6ff97acfd98');
     put('boundary.mp4',boundary);
+    if(bundleDir)boundarySupport.verifyMembers(root,sri);
     const wire=Buffer.from(JSON.stringify({processors:bundleDir?'processors':processors,nativePins,workerFaults,...(!bundleDir?{unknownPin:sha(unknownBytes)}:{}),workerPin:process.env.PHASE30_WORKER_BROKER_SHA256,nodeSha256:bundleDir?sri['runtime/node']:sha(fs.readFileSync(process.execPath)),members:sri}));
     fs.writeFileSync(path.join(root,'fixture.json'),wire,{flag:'wx',mode:0o444});fixturePin=sha(wire);
 

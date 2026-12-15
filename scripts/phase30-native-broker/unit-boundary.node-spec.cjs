@@ -61,3 +61,15 @@ test('default test hook rejects non-Linux before accessing getuid',async()=>{
  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'whole-video-job.node-spec.cjs'),'utf8'),{require:name=>name==='node:test'?{test:()=>{},before:callback=>{beforeHook=callback;},after:()=>{}}:require(name),process:{argv:['node','harness'],platform:'win32'},Buffer,console});
  await assert.rejects(beforeHook,/NOT_RUN_LINUX/);
 });
+
+
+test('approved software license filenames retain version dots and plus signs without traversal',()=>{
+ const {verifyMembers}=require('./unit-boundary.cjs'),root=fs.mkdtempSync(path.join(os.tmpdir(),'unit-license-path-'));
+ try{
+  const members={};
+  for(const name of ['processors/source/glibc/glibc_2.36-9+deb12u10.dsc','processors/source/time-1.9/LICENSE']){
+   const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'approved source notice',{mode:0o444});members[name]=hashFile(file);
+  }
+  assert.doesNotThrow(()=>verifyMembers(root,members));
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
