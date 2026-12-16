@@ -50,7 +50,9 @@ describe('Phase30 actual canonical DM attachment binding',()=>{
   expect(refreshed.items).toEqual([]);expect(refreshed.renderedItems).toHaveLength(2);
   expect(refreshed.renderedItems[0]).toMatchObject({id:sent.id,text:'Retained DM text',hasRemovedAttachments:true,attachments:[{id:ids[1]}]});
   expect(refreshed.renderedItems[1]).toEqual(unchanged);
-  expect({...refreshed,renderedItems:[]}).toEqual(ordinary);expect(await stamp()).toEqual(after);
+  expect({...refreshed,renderedItems:[],beforeCursor:undefined,afterCursor:undefined}).toEqual({...ordinary,beforeCursor:undefined,afterCursor:undefined});
+  for(const key of ['beforeCursor','afterCursor'] as const)expect(cursors.readHistory(refreshed[key],partner,conversationId)).toBe(cursors.readHistory(ordinary[key],partner,conversationId));
+  expect(await stamp()).toEqual(after);
   await db.pool.query("INSERT INTO language_exchange_connections(participant_a_id,participant_b_id,requester_id,status) VALUES($1,$2,$1,'CONNECTED')",[actor,outsider]);
   const foreignConversation=(await conversations.open(actor,outsider)).id,foreignMessage=await messages.send(actor,foreignConversation,{clientMessageId:randomUUID(),text:'Other conversation'});
   for(const foreign of [randomUUID(),foreignMessage.id])await expect(messages.history(partner,conversationId,{renderedIds:[foreign]})).rejects.toMatchObject({code:'MESSAGE_UNAVAILABLE'});
