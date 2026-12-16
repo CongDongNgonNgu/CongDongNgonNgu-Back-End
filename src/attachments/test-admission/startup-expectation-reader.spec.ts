@@ -48,6 +48,9 @@ import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixtu
 const create = createDiagnosticStartupExpectation as any;
 const keys = [
   "NODE_ENV",
+  "PHASE30_TEST_RUNTIME",
+  "PHASE30_TEST_ARTIFACT_SHA",
+  "INVOCATION_ID",
   "RENDER_SERVICE_ID",
   "RENDER_GIT_BRANCH",
   "RENDER_GIT_COMMIT",
@@ -1100,4 +1103,9 @@ it('ordinary absent activation never samples observer CPU',()=>{
 it('actual live guard preserves startup failure when observer CPU throws and keeps strict reader snapshot',()=>{
  const o=owner(),cpu=jest.spyOn(process,'cpuUsage').mockImplementation(()=>{throw Error('observer-private');});
  const before=Object.keys(o.snapshot()).sort();expect(()=>o.claimDelivery({})).toThrow('TEST_STARTUP_EXPECTATION');expect(cpu).toHaveBeenCalledTimes(2);expect(Object.keys(o.snapshot()).sort()).toEqual(before);expect(JSON.stringify(o.snapshot())).not.toContain('observer-private');
+});
+
+it('binds VPS startup observations to the original actual invocation and fences drift before PG connect',async()=>{
+ const i=input(),source=i.activation.expectedSourceSha,invocation='1'.repeat(32);delete process.env.RENDER_SERVICE_ID;delete process.env.RENDER_GIT_BRANCH;delete process.env.RENDER_GIT_COMMIT;Object.assign(process.env,{PHASE30_TEST_RUNTIME:'vps',PHASE30_TEST_ARTIFACT_SHA:source,INVOCATION_ID:invocation});const o=owner(i);expect(o.identity().service).toBe('cdnn-phase30-test');const {task}=await tx(o,[selected(o,{expectedDeploymentId:'vps-'+invocation})]);const token=await task;expect(o.claimDelivery(token).expectedDeploymentId).toBe('vps-'+invocation);
+ const next=owner(i);process.env.INVOCATION_ID='2'.repeat(32);const pools=driver.pools.map(p=>p.pending.length);await expect(next.read()).rejects.toThrow();expect(driver.pools.map(p=>p.pending.length)).toEqual(pools);
 });

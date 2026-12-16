@@ -111,3 +111,10 @@ CREATE CONSTRAINT TRIGGER check_control_consumption AFTER UPDATE ON phase30_test
 CREATE CONSTRAINT TRIGGER check_control_consumption AFTER UPDATE ON phase30_test_execution.runs
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION phase30_test_execution.check_control_consumption();
 `;
+
+/** Inert opt-in variant only. Historical DDL above stays immutable for reproduction.
+ * No installer or startup selects this export; existing TEST schema is unchanged. */
+export const VPS_TEST_COMPATIBLE_ACTIVATION_CONTROL_DDL = ACTIVATION_CONTROL_DDL
+ .replace("CHECK(service_id='srv-dahnerh594qs73fp3420')",()=>"CHECK(service_id IN ('srv-dahnerh594qs73fp3420','cdnn-phase30-test'))")
+ .replace("CHECK(deployment_id ~ '^dep-[a-z0-9-]{1,80}$')",()=>"CHECK((service_id='srv-dahnerh594qs73fp3420' AND deployment_id ~ '^dep-[a-z0-9-]{1,80}$') OR (service_id='cdnn-phase30-test' AND deployment_id ~ '^vps-[a-f0-9]{32}$'))")
+ .replace("OR NEW.branch<>'dev' OR NEW.deployment_id !~ '^dep-[a-z0-9-]{1,80}$'",()=>"OR NEW.branch<>'dev' OR NOT ((NEW.service_id='srv-dahnerh594qs73fp3420' AND NEW.deployment_id ~ '^dep-[a-z0-9-]{1,80}$') OR (NEW.service_id='cdnn-phase30-test' AND NEW.deployment_id ~ '^vps-[a-f0-9]{32}$'))");

@@ -1,3 +1,4 @@
+import {diagnosticService} from './diagnostic-runtime-identity';
 import {ControlledAttachmentReads} from "./controlled-attachment-reads";
 import {ControlledFinalizationSelector,finalizationProcessors,type FinalizationProcessors} from "./controlled-finalization-selector";
 import {ControlledCompletedUploadReplays} from './controlled-completed-upload-replay';
@@ -25,7 +26,7 @@ export interface NormalizedCleanupPreparation {kind:'NORMALIZED';format:'TEXT'|'
 export interface ThumbnailCleanupPreparation extends Omit<NormalizedCleanupPreparation,'kind'|'format'>{kind:'THUMBNAIL';format:'IMAGE'|'VIDEO';}
 export type CanonicalCleanupPreparation=SourceCleanupPreparation|NormalizedCleanupPreparation|ThumbnailCleanupPreparation;
 export type InternalCleanupPreparation=InternalSourceCleanup|CanonicalCleanupPreparation;
-export interface PreparedRun {runId:string;activationId:string;manifestSha256:string;sourceSha:string;
+export interface PreparedRun {service?:'cdnn-phase30-test';runId:string;activationId:string;manifestSha256:string;sourceSha:string;
  notBefore:string;expiresAt:string;limits:Record<Counter,number>;slots:RunSlot[];requests?:RequestPreparation;bindings?:BindingPreparation;activationControlRequired?:boolean;internalCleanup?:InternalCleanupPreparation[];}
 export interface RequestCandidate {key:string;method:'GET'|'HEAD'|'POST'|'PUT'|'PATCH'|'DELETE';path:string;authClass:'AUTH'|'ANON';ingressBytes:number;egressBytes:number;}
 export interface RequestAttempt {key:string;candidateKey:string;}
@@ -185,7 +186,7 @@ export class RunLedger {
       active.expiresAt,
     ];
     const runExact =
-      "run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND $6::text='dev' AND $7::text ~ '^dep-[a-z0-9-]{1,80}$' AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
+      "run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND $6::text='dev' AND $7::text ~ '^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$' AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
     const controlExact =
       "run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND branch=$6 AND deployment_id=$7 AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
     const work = this.transaction(async (c) => {
@@ -258,6 +259,9 @@ export class RunLedger {
   const controlField=Object.getOwnPropertyDescriptor(plan,'activationControlRequired');
   if(controlField&&(!controlField.enumerable||!('value'in controlField)||typeof controlField.value!=='boolean'))return fail();
   const activationControlRequired=controlField?.value??false;
+  const serviceField=Object.getOwnPropertyDescriptor(plan,'service');
+  if(serviceField&&(!serviceField.enumerable||!('value'in serviceField)||serviceField.value!=='cdnn-phase30-test'||!activationControlRequired))return fail();
+  const service=serviceField?.value??'srv-dahnerh594qs73fp3420';if(!diagnosticService(service))return fail();
   const slots=plan.slots.map(s=>({...s})),limits={...plan.limits};
   const facts={runId:plan.runId,activationId:plan.activationId,manifestSha256:plan.manifestSha256,sourceSha:plan.sourceSha,notBefore:plan.notBefore,expiresAt:plan.expiresAt};
   if(new Set(slots.map(s=>s.key)).size!==slots.length||new Set(slots.map(s=>s.id)).size!==slots.length
@@ -273,7 +277,7 @@ export class RunLedger {
   validateCleanupPreparation(internalCleanup,bindings,httpSlots,activationControlRequired);
   await this.transaction(async c=>{
    await c.query(`INSERT INTO phase30_test_execution.runs(run_id,activation_id,manifest_sha256,source_sha,service_id,not_before,expires_at,limits,slot_count,candidate_count,request_count,operation_count,edge_count,operation_slot_count,activation_control_required,internal_cleanup_count,internal_slot_count)
-    VALUES($1,$2,$3,$4,'srv-dahnerh594qs73fp3420',$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,[facts.runId,facts.activationId,facts.manifestSha256,facts.sourceSha,facts.notBefore,facts.expiresAt,JSON.stringify(limits),slots.length,requests?.candidates.length??0,requests?.attempts.length??0,bindings?.operations.length??0,bindings?.edges.length??0,bindings?httpSlots.length:0,activationControlRequired,internalCleanup.length,internalCleanup.length]);
+    VALUES($1,$2,$3,$4,$17,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,[facts.runId,facts.activationId,facts.manifestSha256,facts.sourceSha,facts.notBefore,facts.expiresAt,JSON.stringify(limits),slots.length,requests?.candidates.length??0,requests?.attempts.length??0,bindings?.operations.length??0,bindings?.edges.length??0,bindings?httpSlots.length:0,activationControlRequired,internalCleanup.length,internalCleanup.length,service]);
    for(const s of slots.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0))await c.query(`INSERT INTO phase30_test_execution.slots(run_id,slot_key,operation_key,role,id,attachment_id) VALUES($1,$2,$3,$4,$5,$6)`,[facts.runId,s.key,s.operationKey,s.role,s.id,s.attachmentId??null]);
    for(const cnd of requests?.candidates??[])await c.query('INSERT INTO phase30_test_execution.request_candidates(run_id,candidate_key,method,path,auth_class,ingress_bytes,egress_bytes) VALUES($1,$2,$3,$4,$5,$6,$7)',[facts.runId,cnd.key,cnd.method,cnd.path,cnd.authClass,cnd.ingressBytes,cnd.egressBytes]);
    for(const a of requests?.attempts??[])await c.query('INSERT INTO phase30_test_execution.request_attempts(run_id,attempt_key,candidate_key) VALUES($1,$2,$3)',[facts.runId,a.key,a.candidateKey]);
@@ -292,7 +296,7 @@ export class RunLedger {
    const t=parseControlTuple(input),v=[t.runId,t.activationId,t.sourceSha,t.manifestSha256,t.service,t.branch,t.deploymentId,t.bootId,t.notBefore,t.expiresAt];
    const exact="run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND branch=$6 AND deployment_id=$7 AND boot_id=$8 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz";
    await this.transaction(async c=>{
-    const run=await c.query("SELECT run_id FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND $6::text='dev' AND $7::text ~ '^dep-[a-z0-9-]{1,80}$' AND $8::uuid IS NOT NULL AND not_before=$9::timestamptz AND expires_at=$10::timestamptz AND activation_control_required AND preparation_sealed AND state='PREPARED' FOR UPDATE",v);if(run.rowCount!==1)return fail();
+    const run=await c.query("SELECT run_id FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND $6::text='dev' AND $7::text ~ '^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$' AND $8::uuid IS NOT NULL AND not_before=$9::timestamptz AND expires_at=$10::timestamptz AND activation_control_required AND preparation_sealed AND state='PREPARED' FOR UPDATE",v);if(run.rowCount!==1)return fail();
     const control=await c.query("SELECT run_id FROM phase30_test_execution.activation_controls WHERE "+exact+" AND state='RECEIPT_STORED' FOR UPDATE",v);if(control.rowCount!==1)return fail();
     // SQL guards check current database time after the two row locks.
     const consumed=await c.query("UPDATE phase30_test_execution.activation_controls SET state='CONSUMED' WHERE "+exact+" AND state='RECEIPT_STORED'",v);if(consumed.rowCount!==1)return fail();

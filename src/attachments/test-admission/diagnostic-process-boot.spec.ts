@@ -7,6 +7,9 @@ import { createPinnedPlanOptions } from "../../../test/phase30/pinned-plan-fixtu
 const API = DiagnosticProcessBoot as any;
 const envKeys = [
   "NODE_ENV",
+  "PHASE30_TEST_RUNTIME",
+  "PHASE30_TEST_ARTIFACT_SHA",
+  "INVOCATION_ID",
   "RENDER_SERVICE_ID",
   "RENDER_GIT_BRANCH",
   "RENDER_GIT_COMMIT",
@@ -1426,3 +1429,9 @@ it.each(["COMPLETE", "INTERRUPTED"])(
     }
   },
 );
+
+it('carries genuine VPS identity into prepared controls and private composition, and fences invocation drift',async()=>{
+ const o=options(),source=o.activation.expectedSourceSha,invocation='1'.repeat(32);delete process.env.RENDER_SERVICE_ID;delete process.env.RENDER_GIT_BRANCH;delete process.env.RENDER_GIT_COMMIT;Object.assign(process.env,{PHASE30_TEST_RUNTIME:'vps',PHASE30_TEST_ARTIFACT_SHA:source,INVOCATION_ID:invocation});o.activation.expectedDeploymentId='vps-'+invocation;
+ const b=create(o);expect(b.identity()).toMatchObject({service:'cdnn-phase30-test',deploymentId:o.activation.expectedDeploymentId,sourceSha:source});await b.start();expect(prepare.mock.calls[0][0].service).toBe('cdnn-phase30-test');inspect.mockResolvedValue(ready(b));const ticket=await b.activate(),composition=b.claimComposition(ticket);expect(composition.active.service).toBe('cdnn-phase30-test');expect(composition.declarations.runtimeIdentity.deploymentId).toBe(o.activation.expectedDeploymentId);expect(()=>b.claimComposition(ticket)).toThrow();
+ const next=create(o);await next.start();inspect.mockClear();process.env.INVOCATION_ID='2'.repeat(32);await expect(next.activate()).rejects.toThrow();expect(inspect).not.toHaveBeenCalled();
+});

@@ -32,3 +32,9 @@ CREATE TRIGGER startup_expectation_immutable BEFORE UPDATE OR DELETE ON phase30_
 CREATE TRIGGER startup_expectation_no_truncate BEFORE TRUNCATE ON phase30_test_execution.startup_expectations
  FOR EACH STATEMENT EXECUTE FUNCTION phase30_test_execution.reject_startup_expectation_mutation();
 `;
+
+/** Inert opt-in variant only. Historical DDL above stays immutable for reproduction.
+ * No installer or startup selects this export; existing TEST schema is unchanged. */
+export const VPS_TEST_COMPATIBLE_STARTUP_EXPECTATION_DDL = STARTUP_EXPECTATION_DDL
+ .replace("CHECK(service='srv-dahnerh594qs73fp3420')",()=>"CHECK(service IN ('srv-dahnerh594qs73fp3420','cdnn-phase30-test'))")
+ .replace("CHECK(expected_deployment_id ~ '^dep-[a-z0-9-]{1,80}$')",()=>"CHECK((service='srv-dahnerh594qs73fp3420' AND expected_deployment_id ~ '^dep-[a-z0-9-]{1,80}$') OR (service='cdnn-phase30-test' AND expected_deployment_id ~ '^vps-[a-f0-9]{32}$'))");
