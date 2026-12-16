@@ -34,6 +34,22 @@ describe('Phase30 actual Group send attachment identity',()=>{
   return id;
  }
  async function stamp(){return(await db.pool.query('SELECT text_sequence,change_version FROM study_groups WHERE id=$1',[group])).rows[0];}
+ it('refreshes already rendered texts with current tombstones while retaining pagination and unchanged texts',async()=>{
+  const ids=[await ready(),await ready()],sent=await service.createText(actor,group,{body:'Retained Group text',clientMessageId:randomUUID(),attachmentIds:ids});
+  const unchanged=await service.createText(actor,group,{body:'Unchanged Group text',clientMessageId:randomUUID()});
+  const initial=await service.syncTexts(member,group,{});
+  await transaction(db.pool,client=>new AttachmentLifecycleLedger().deleteOwned(client,actor,ids[0]));
+  const after=await stamp(),ordinary=await service.syncTexts(member,group,{cursor:initial.cursor});
+  const refreshed=await service.syncTexts(member,group,{cursor:initial.cursor,renderedIds:[sent.id,unchanged.id]});
+  expect(refreshed.items).toEqual([]);expect(refreshed.renderedItems).toHaveLength(2);
+  expect(refreshed.renderedItems[0]).toMatchObject({id:sent.id,body:'Retained Group text',hasRemovedAttachments:true,attachments:[{id:ids[1]}]});
+  expect(refreshed.renderedItems[1]).toEqual(unchanged);
+  expect({...refreshed,renderedItems:[],stillVisibleIds:[]}).toEqual(ordinary);expect(await stamp()).toEqual(after);
+  await expect(service.syncTexts(member,group,{renderedIds:[randomUUID()]})).rejects.toMatchObject({response:{code:'GROUP_UNAVAILABLE'}});
+  await service.hideText(actor,group,unchanged.id);
+  expect((await service.syncTexts(member,group,{renderedIds:[unchanged.id]})).renderedItems).toEqual([]);
+  expect((await service.syncTexts(actor,group,{renderedIds:[unchanged.id]})).renderedItems[0]).toMatchObject({id:unchanged.id,hidden:true});
+ });
  it('commits ordered bindings with the actual send and retries without inserting or incrementing sequence',async()=>{
   const ids=[await ready(),await ready()].sort().reverse(),clientMessageId=randomUUID(),payload={body:'Original Group text',clientMessageId,attachmentIds:ids};
   const sent=await service.createText(actor,group,payload),after=await stamp();

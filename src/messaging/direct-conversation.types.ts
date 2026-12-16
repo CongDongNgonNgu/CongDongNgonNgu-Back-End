@@ -40,9 +40,10 @@ export interface DirectMessage {
   context?: MessageContextCard | null;
 }
 
-export interface MessageHistoryInput { limit?: number; before?: string; after?: string }
+export interface MessageHistoryInput { limit?: number; before?: string; after?: string; renderedIds?: string[] }
 export interface MessageHistoryPage {
   items: DirectMessage[];
+  renderedItems: DirectMessage[];
   nextCursor: string | null;
   beforeCursor: string;
   afterCursor: string;
