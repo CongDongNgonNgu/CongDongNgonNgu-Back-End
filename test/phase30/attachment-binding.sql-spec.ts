@@ -1,3 +1,6 @@
+import {AttachmentLifecycleLedger} from '../../src/attachments/lifecycle/attachment-lifecycle-ledger';
+import {AttachmentQuotaLedger} from '../../src/attachments/attachment-quota-ledger';
+import {authorizeBoundParent} from '../../src/attachments/authorization/attachment-authorization';
 import { PostgresCorrectionsRepository } from '../../src/corrections/postgres-corrections.repository';
 import { PostgresCommunityRepository } from '../../src/community/postgres-community.repository';
 ﻿import { randomUUID } from "node:crypto";
@@ -485,6 +488,50 @@ describe("Phase30 internal atomic initial binding", () => {
     expect((await repo.findPostById(created.id))!.content).toBe('Original synthetic body');
     expect((await db.pool.query('SELECT id,caption,alt,metadata_version,state FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[ids])).rows).toEqual(original);
     expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY position',[created.id])).rows.map(row=>row.attachment_id)).toEqual(ids);
+  });
+
+  async function deletionFixture(count=2) {
+    const ids=[] as string[];for(let i=0;i<count;i++){ids.push(await ready());await transaction(db.pool,c=>new AttachmentQuotaLedger().changeReservation(c,actor,65541,1));}
+    const {repo,created}=await editablePost(ids),objects=[] as string[];
+    for(const id of ids)for(const variant of ['source','normalized']){const objectId=randomUUID();objects.push(objectId);await db.pool.query("INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type,status,put_claim,put_claimed_at,put_settled_at,put_uncertain,etag) VALUES($1,$2,$3,$4,$5,5,'application/octet-stream','WRITTEN',$6,clock_timestamp(),clock_timestamp(),false,'synthetic-etag')",[objectId,id,randomUUID(),variant,'b'.repeat(64),randomUUID()]);}
+    return {ids,objects,repo,created};
+  }
+  const retainedCounters=async()=> (await db.pool.query('SELECT kind,subject,action,window_start,used FROM attachment_quota_counters ORDER BY kind,subject,action,window_start')).rows;
+  it('owner parent deletion atomically tombstones all files, retains quota/TTL/audit and queues exact objects only once',async()=>{
+    const f=await deletionFixture(4),before=(await db.pool.query('SELECT id,expires_at,first_bound_at,reserved_bytes FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows,counters=await retainedCounters();
+    await f.repo.softDeletePost(f.created.id,actor,new Date());
+    expect((await f.repo.findPostById(f.created.id))!.moderationState).toBe('DELETED');
+    expect((await db.pool.query('SELECT state,physical_cleanup_at FROM attachments WHERE id=ANY($1::uuid[])',[f.ids])).rows.every(r=>r.state==='DELETED'&&r.physical_cleanup_at===null)).toBe(true);
+    expect((await db.pool.query('SELECT removed_at FROM attachment_bindings WHERE community_post_id=$1',[f.created.id])).rows.every(r=>r.removed_at!==null)).toBe(true);
+    expect((await db.pool.query('SELECT object_id FROM attachment_cleanup_jobs WHERE attachment_id=ANY($1::uuid[]) AND completed_at IS NULL ORDER BY object_id',[f.ids])).rows.map(r=>r.object_id)).toEqual([...f.objects].sort());
+    expect((await db.pool.query('SELECT id,expires_at,first_bound_at,reserved_bytes FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows).toEqual(before);expect(await retainedCounters()).toEqual(counters);
+    const jobs=(await db.pool.query('SELECT id,object_id,created_at FROM attachment_cleanup_jobs WHERE attachment_id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows;
+    await f.repo.softDeletePost(f.created.id,actor,new Date());expect((await db.pool.query('SELECT id,object_id,created_at FROM attachment_cleanup_jobs WHERE attachment_id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows).toEqual(jobs);
+    await expect(transaction(db.pool,c=>authorizeBoundParent(c,actor,{kind:'COMMUNITY',postId:f.created.id}))).rejects.toThrow();expect(await f.repo.listPostAttachments(f.created.id,actor,['TEXT'])).toEqual([]);
+  });
+  it('admin removal of hidden parent uses the same lifecycle without uploader impersonation and leaves other parents intact',async()=>{
+    const f=await deletionFixture(),otherId=await ready(),otherPost=await editablePost([otherId]);await f.repo.setPostModerationState(f.created.id,'HIDDEN',new Date());await f.repo.softDeletePost(f.created.id,other,new Date());
+    expect((await f.repo.findPostById(f.created.id))!).toMatchObject({moderationState:'DELETED',deletedByUserId:other});expect((await db.pool.query('SELECT state FROM attachments WHERE id=ANY($1::uuid[])',[f.ids])).rows.every(r=>r.state==='DELETED')).toBe(true);
+    expect((await db.pool.query('SELECT state FROM attachments WHERE id=$1',[otherId])).rows[0].state).toBe('READY');expect((await otherPost.repo.findPostById(otherPost.created.id))!.moderationState).toBe('ACTIVE');
+  });
+  it('any cleanup job allocation failure rolls parent, every file/binding/object and quota back together',async()=>{
+    const f=await deletionFixture(),counters=await retainedCounters();const before=(await db.pool.query('SELECT id,state,version FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows;
+    await db.pool.query("CREATE FUNCTION phase30_test_delete_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic cleanup allocation failure'; END $$");await db.pool.query('CREATE TRIGGER phase30_test_delete_failure BEFORE INSERT ON attachment_cleanup_jobs FOR EACH ROW EXECUTE FUNCTION phase30_test_delete_failure()');
+    try{await expect(f.repo.softDeletePost(f.created.id,actor,new Date())).rejects.toThrow('synthetic cleanup allocation failure');}finally{await db.pool.query('DROP TRIGGER phase30_test_delete_failure ON attachment_cleanup_jobs');await db.pool.query('DROP FUNCTION phase30_test_delete_failure()');}
+    expect((await f.repo.findPostById(f.created.id))!.moderationState).toBe('ACTIVE');expect((await db.pool.query('SELECT id,state,version FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id',[f.ids])).rows).toEqual(before);expect((await db.pool.query('SELECT removed_at FROM attachment_bindings WHERE community_post_id=$1',[f.created.id])).rows.every(r=>r.removed_at===null)).toBe(true);expect((await db.pool.query('SELECT status FROM attachment_objects WHERE id=ANY($1::uuid[])',[f.objects])).rows.every(r=>r.status==='WRITTEN')).toBe(true);expect((await db.pool.query('SELECT id FROM attachment_cleanup_jobs WHERE attachment_id=ANY($1::uuid[])',[f.ids])).rowCount).toBe(0);expect(await retainedCounters()).toEqual(counters);
+  });
+  it('repairs only the exact already-deleted legacy parent without restoring it or bypassing public owner deletion',async()=>{
+    const f=await deletionFixture(),retained=await deletionFixture(1);await db.pool.query("UPDATE community_posts SET moderation_state='DELETED',deleted_at=clock_timestamp(),deleted_by_user_id=$2 WHERE id=$1",[f.created.id,actor]);
+    await expect(transaction(db.pool,c=>new AttachmentLifecycleLedger().deleteOwned(c,actor,f.ids[0]))).rejects.toThrow();await transaction(db.pool,c=>new AttachmentLifecycleLedger().retireCommunityParent(c,f.created.id));
+    expect((await f.repo.findPostById(f.created.id))!.moderationState).toBe('DELETED');expect((await db.pool.query('SELECT state FROM attachments WHERE id=ANY($1::uuid[])',[f.ids])).rows.every(r=>r.state==='DELETED')).toBe(true);expect((await db.pool.query('SELECT state FROM attachments WHERE id=ANY($1::uuid[])',[retained.ids])).rows[0].state).toBe('READY');
+  });
+  it('serializes parent deletion with a concurrent attachment edit/bind without a live file under a deleted parent',async()=>{
+    const f=await deletionFixture(1),addition=await ready();const result=await Promise.allSettled([f.repo.updatePost(f.created.id,{...editClock(),attachmentIds:[f.ids[0],addition],content:'Concurrent edit'}),f.repo.softDeletePost(f.created.id,actor,new Date())]);expect(result[1].status).toBe('fulfilled');
+    expect((await f.repo.findPostById(f.created.id))!.moderationState).toBe('DELETED');expect((await db.pool.query('SELECT attachment_id FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL',[f.created.id])).rowCount).toBe(0);expect((await db.pool.query('SELECT state FROM attachments WHERE id=$1',[f.ids[0]])).rows[0].state).toBe('DELETED');const extra=(await db.pool.query('SELECT state,first_bound_at FROM attachments WHERE id=$1',[addition])).rows[0];expect(extra.first_bound_at?extra.state==='DELETED':extra.state==='READY').toBe(true);
+  });
+  it('permits a previously admitted read to settle then denies every fresh authorization after committed deletion',async()=>{
+    const f=await deletionFixture(1),client=await db.pool.connect();try{await client.query('BEGIN');await authorizeBoundParent(client,actor,{kind:'COMMUNITY',postId:f.created.id});const deletion=f.repo.softDeletePost(f.created.id,actor,new Date());await client.query('COMMIT');await deletion;}finally{client.release();}
+    await expect(transaction(db.pool,c=>authorizeBoundParent(c,actor,{kind:'COMMUNITY',postId:f.created.id}))).rejects.toThrow();await expect(transaction(db.pool,c=>authorizeBoundParent(c,null,{kind:'COMMUNITY',postId:f.created.id}))).rejects.toThrow();
   });
 
 });
