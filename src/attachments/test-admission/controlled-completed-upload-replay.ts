@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import { Readable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import type { SqlPool, SqlClient } from "../../common/sql.port";
@@ -157,7 +158,7 @@ export class ControlledCompletedUploadReplays {
         activationId: d.envelope.activationId,
         sourceSha: d.sourceSha,
         manifestSha256: d.manifestSha256,
-        service: "srv-dahnerh594qs73fp3420",
+        service: diagnosticDeploymentProfile(d.deploymentId).service,
         branch: "dev",
         deploymentId: d.deploymentId,
         notBefore: d.envelope.notBefore,

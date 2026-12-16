@@ -30,7 +30,7 @@ const snapshot = () => ({
     liveSockets: 0,
   },
 });
-const keys = ["NODE_ENV", "RENDER_SERVICE_ID", "RENDER_GIT_BRANCH"];
+const keys = ["NODE_ENV", "RENDER_SERVICE_ID", "RENDER_GIT_BRANCH", "PHASE30_TEST_RUNTIME", "PHASE30_TEST_ARTIFACT_SHA", "INVOCATION_ID", "RENDER_GIT_COMMIT"];
 let saved: Record<string, string | undefined>;
 beforeEach(() => {
   saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
@@ -160,3 +160,5 @@ it("logger exceptions stay inert", () => {
     emitDiagnosticProviderClosed(identity, snapshot()),
   ).not.toThrow();
 });
+
+it('emits VPS closure only for genuine explicit captured source/invocation without Render disguise',()=>{delete process.env.RENDER_SERVICE_ID;delete process.env.RENDER_GIT_BRANCH;delete process.env.RENDER_GIT_COMMIT;Object.assign(process.env,{PHASE30_TEST_RUNTIME:'vps',PHASE30_TEST_ARTIFACT_SHA:identity.sourceSha,INVOCATION_ID:'1'.repeat(32)});emitDiagnosticProviderClosed(identity,snapshot());expect(console.info).toHaveBeenCalledTimes(1);process.env.RENDER_SERVICE_ID='srv-dahnerh594qs73fp3420';emitDiagnosticProviderClosed(identity,snapshot());expect(console.info).toHaveBeenCalledTimes(1);});

@@ -56,6 +56,9 @@ export function captureColdInputs(
   r.activation = data(a.value, ["expectedSourceSha", "expectedManifestSha256"]);
   const envKeys = [
     "NODE_ENV",
+    "PHASE30_TEST_RUNTIME",
+    "PHASE30_TEST_ARTIFACT_SHA",
+    "INVOCATION_ID",
     "RENDER_SERVICE_ID",
     "RENDER_GIT_BRANCH",
     "RENDER_GIT_COMMIT",

@@ -1,3 +1,4 @@
+import {diagnosticListenerHost} from './diagnostic-runtime-identity';
 import {types} from 'node:util';
 import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
 import type {Socket} from 'node:net';
@@ -23,6 +24,7 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  if(used.has(capsule)||capsule.signal.aborted)throw unavailable();
  const raw=process.env.PORT;
  if(typeof raw!=='string'||!/^[1-9][0-9]{0,4}$/.test(raw)||Number(raw)>65535)throw unavailable();
+ const host=diagnosticListenerHost(capsule.identity.service);
  used.add(capsule);
  const sockets=new Set<Socket>(),requests=new Set<IncomingMessage>(),responses=new Set<ServerResponse>(),pairs=new WeakMap<IncomingMessage,ServerResponse>();
  let sealed=false,unknown=false,closed=false,listenSettled=false,readySettled=false,closeRequested=false;
@@ -59,7 +61,7 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  server.on('error',(error:Error)=>{
   const own=(key:string)=>{const descriptor=Object.getOwnPropertyDescriptor(error,key);return descriptor&&'value'in descriptor?descriptor.value:undefined;};
   const knownFailedBind=!listenSettled&&!closed&&!types.isProxy(error)&&types.isNativeError(error)&&
-   own('code')==='EADDRINUSE'&&own('syscall')==='listen'&&own('address')==='0.0.0.0'&&own('port')===Number(raw);
+   own('code')==='EADDRINUSE'&&own('syscall')==='listen'&&own('address')===host&&own('port')===Number(raw);
   // Startup rejection and original transport closure are separate outcomes.
   // Stock Node closes/nulls a failed bind handle before emitting this exact error.
   if(!knownFailedBind)unknown=true;
@@ -94,7 +96,7 @@ export function createOriginalDiagnosticHttpRuntime(capsule:OriginalStartupRunti
  originalHttpStates.set(capsule,{server,requests,responses,pairs,transportClose,inspectTransport(value){if(!receipt||value!==receipt||unknown)throw unavailable();},publish(application,handler){if(sealed||activeHandler||capsule.signal.aborted||application.waiting!==capsule)throw unavailable();activeHandler=handler;}});
  capsule.signal.addEventListener('abort',stop,{once:true});
  // The original listen lifetime is registered by state before dispatch/reentrancy.
- try{server.listen({port:Number(raw),host:'0.0.0.0',exclusive:true},()=>{closed=false;if(receipt)unknown=true;listenSettled=true;try{assertOriginalStartupRuntimeCapsule(capsule);if(sealed||capsule.signal.aborted)throw unavailable();settleReady();}catch{settleReady(unavailable());stop();}complete();});}
+ try{server.listen({port:Number(raw),host,exclusive:true},()=>{closed=false;if(receipt)unknown=true;listenSettled=true;try{assertOriginalStartupRuntimeCapsule(capsule);if(sealed||capsule.signal.aborted)throw unavailable();settleReady();}catch{settleReady(unavailable());stop();}complete();});}
  catch{unknown=true;listenSettled=true;settleReady(unavailable());stop();}
  if(capsule.signal.aborted)stop();
  return Object.freeze({ready,identity:()=>capsule.identity,snapshot:()=>Object.freeze({state:unknown?'UNKNOWN':receipt?'CLOSED':sealed?'STOPPING':'WAITING',pendingListen:!listenSettled,sockets:sockets.size,requests:requests.size,responses:responses.size}),stop,observeOriginalClosure:()=>closure,

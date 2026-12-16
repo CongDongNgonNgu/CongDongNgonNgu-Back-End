@@ -87,7 +87,7 @@ export function createDiagnosticUploadObservation(options: Options) {
     uuid.test(id.runId) &&
     /^[a-f0-9]{40}$/.test(id.sourceSha) &&
     /^[a-f0-9]{64}$/.test(id.manifestSha256) &&
-    /^dep-[a-z0-9-]{1,80}$/.test(id.deploymentId);
+    /^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$/.test(id.deploymentId);
   const identity = identityValid
     ? Object.freeze({
         runId: id.runId,

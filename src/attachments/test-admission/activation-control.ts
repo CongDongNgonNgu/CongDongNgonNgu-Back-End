@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import type { SqlPool, SqlClient } from "../../common/sql.port";
 export interface ControlTuple {
   readonly runId: string;
@@ -111,12 +112,12 @@ export function parseControlTuple(value: unknown): ControlTuple {
     !/^[a-f0-9]{40}$/.test(r.sourceSha) ||
     typeof r.manifestSha256 !== "string" ||
     !/^[a-f0-9]{64}$/.test(r.manifestSha256) ||
-    r.service !== "srv-dahnerh594qs73fp3420" ||
     r.branch !== "dev" ||
     typeof r.deploymentId !== "string" ||
-    !/^dep-[a-z0-9-]{1,80}$/.test(r.deploymentId)
+    !/^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$/.test(r.deploymentId)
   )
     return fail();
+  if(r.service!==diagnosticDeploymentProfile(r.deploymentId).service)return fail();
   const start = Date.parse(canonical(r.notBefore)),
     end = Date.parse(canonical(r.expiresAt));
   if (end <= start || end - start > 600000) return fail();
@@ -143,7 +144,7 @@ const values = (t: ControlTuple) => tupleKeys.map((k) => t[k]);
 const exact =
   "c.run_id=$1 AND c.activation_id=$2 AND c.source_sha=$3 AND c.manifest_sha256=$4 AND c.service_id=$5 AND c.branch=$6 AND c.deployment_id=$7 AND c.boot_id=$8 AND c.not_before=$9::timestamptz AND c.expires_at=$10::timestamptz";
 const runLock =
-  "SELECT run_id FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz AND $6::text='dev' AND $7::text ~ '^dep-[a-z0-9-]{1,80}$' AND $8::uuid IS NOT NULL AND activation_control_required AND preparation_sealed AND state='PREPARED' FOR UPDATE";
+  "SELECT run_id FROM phase30_test_execution.runs WHERE run_id=$1 AND activation_id=$2 AND source_sha=$3 AND manifest_sha256=$4 AND service_id=$5 AND not_before=$9::timestamptz AND expires_at=$10::timestamptz AND $6::text='dev' AND $7::text ~ '^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$' AND $8::uuid IS NOT NULL AND activation_control_required AND preparation_sealed AND state='PREPARED' FOR UPDATE";
 /** Inert operator storage only. Trusted injected pool; no connection/DDL on import.
  * Receipt booleans record procedure, not cryptographic upstream attestation.
  * No consume/activate/poll/worker API, runtime grant, provider or fixture operation. */
