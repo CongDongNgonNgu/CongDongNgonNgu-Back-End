@@ -1,3 +1,4 @@
+import type {VpsTestIdentity} from './diagnostic-runtime-identity';
 import { captureColdInputs } from "./cold-inputs";
 import {
   validateSourceCleanupDeclarations,
@@ -39,6 +40,7 @@ export type StructuralPinnedDeclarations = Omit<
   "deploymentId"
 >;
 export interface PinnedDeclarations {
+  readonly runtimeIdentity?:Readonly<VpsTestIdentity>;
   readonly sourceSha: string;
   readonly deploymentId: string;
   readonly manifestSha256: string;
@@ -150,7 +152,7 @@ export function validatePinnedDeclarations(
 function validateStructure(
   pinned: Pick<
     ColdPinnedLiteral,
-    "sourceSha" | "manifestSha256" | "nowMs" | "value"
+    "sourceSha" | "manifestSha256" | "nowMs" | "value" | "runtimeIdentity"
   >,
 ): StructuralPinnedDeclarations {
   const raw = root(pinned.value);
@@ -271,6 +273,7 @@ function validateStructure(
   );
   return Object.freeze({
     sourceSha: pinned.sourceSha,
+    ...(pinned.runtimeIdentity?{runtimeIdentity:pinned.runtimeIdentity}:{}),
     manifestSha256: pinned.manifestSha256,
     envelope,
     inventory,

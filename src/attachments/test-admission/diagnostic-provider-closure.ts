@@ -1,3 +1,4 @@
+import {diagnosticRuntimeIdentity} from './diagnostic-runtime-identity';
 import { types } from "node:util";
 import type { StartupWaitingIdentity } from "./startup-expectation-reader";
 type ClosedIdentity = Readonly<
@@ -10,12 +11,6 @@ export function emitDiagnosticProviderClosed(
   snapshot: unknown,
 ): void {
   try {
-    if (
-      process.env.NODE_ENV !== "test" ||
-      process.env.RENDER_SERVICE_ID !== "srv-dahnerh594qs73fp3420" ||
-      process.env.RENDER_GIT_BRANCH !== "dev"
-    )
-      return;
     const id = data(identity, ["runId", "sourceSha", "manifestSha256"]);
     if (
       !id ||
@@ -29,6 +24,10 @@ export function emitDiagnosticProviderClosed(
       !/^[a-f0-9]{64}$/.test(id.manifestSha256)
     )
       return;
+    if(process.env.NODE_ENV!=="test")return;
+    if(process.env.PHASE30_TEST_RUNTIME==='vps'){
+      diagnosticRuntimeIdentity(process.env,id.sourceSha);
+    }else if(process.env.PHASE30_TEST_RUNTIME!==undefined||process.env.PHASE30_TEST_ARTIFACT_SHA!==undefined||process.env.RENDER_SERVICE_ID!=='srv-dahnerh594qs73fp3420'||process.env.RENDER_GIT_BRANCH!=='dev')return;
     const value = data(snapshot, ["state", "sdk", "operations", "transport"]);
     if (!value || value.state !== "CLOSED") return;
     const sdk = data(value.sdk, [

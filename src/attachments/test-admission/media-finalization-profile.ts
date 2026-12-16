@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import { isDeepStrictEqual } from "node:util";
 import type { PinnedDeclarations } from "./pinned-declarations";
 import {
@@ -150,7 +151,7 @@ export function resolveMediaFinalizationData<F extends MediaFinalizationFormat>(
       activationId: d.envelope.activationId,
       sourceSha: d.sourceSha,
       manifestSha256: d.manifestSha256,
-      service: "srv-dahnerh594qs73fp3420",
+      service: diagnosticDeploymentProfile(d.deploymentId).service,
       branch: "dev",
       deploymentId: d.deploymentId,
       notBefore: d.envelope.notBefore,

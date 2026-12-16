@@ -1,3 +1,4 @@
+import {diagnosticRuntimeIdentity,diagnosticDeploymentProfile,type VpsTestIdentity} from './diagnostic-runtime-identity';
 import {createHash} from 'node:crypto';
 import {strictJson} from './strict-json';
 
@@ -19,11 +20,11 @@ export type ColdActivationInputs = Omit<ActivationInputs,'activation'|'receipt'>
 };
 export interface ColdPinnedLiteral {
   readonly nowMs:number;
+  readonly runtimeIdentity?:Readonly<VpsTestIdentity>;
   readonly sourceSha:string;
   readonly manifestSha256:string;
   readonly value:unknown;
 }
-const SERVICE = 'srv-dahnerh594qs73fp3420';
 const MAXIMA = Object.freeze({durationMs:600000,attachments:4,videos:1,declaredBytes:16777216,
   authenticatedRequests:120,anonymousRequests:20,ingressBytes:33554432,
   authenticatedEgressBytes:67108864,anonymousEgressBytes:16777216,
@@ -68,6 +69,7 @@ const uuid = (value: unknown): value is string => typeof value === 'string' &&
 /** Identity-checked parsed literal only; no full-manifest schema or capability. */
 export interface PinnedLiteral {
   readonly nowMs: number;
+  readonly runtimeIdentity?:Readonly<VpsTestIdentity>;
   readonly sourceSha: string;
   readonly deploymentId: string;
   readonly manifestSha256: string;
@@ -84,8 +86,7 @@ type LocalIdentityInputs = Pick<ActivationInputs,'env'|'config'|'platform'|'arch
 /** Both APIs use identical local identity checks and one bounded byte copy. */
 function localLiteral(options:LocalIdentityInputs,sha:string,hash:string):{literal:Buffer;nowMs:number}{
   const {env,config,platform,arch,execArgv,manifest,nowMs}=options;
-    if (!env || !config || env.NODE_ENV !== 'test' || env.RENDER_SERVICE_ID !== SERVICE ||
-        env.RENDER_GIT_BRANCH !== 'dev' || env.RENDER_GIT_COMMIT !== sha ||
+    if (!env || !config || env.NODE_ENV !== 'test' ||
         config.environment !== 'test' || platform !== 'linux' || arch !== 'x64' ||
         !Array.isArray(execArgv) || execArgv.length !== 0 ||
         ['NODE_OPTIONS','NODE_PATH','LD_PRELOAD','LD_LIBRARY_PATH'].some(key => env[key] !== undefined && env[key] !== '') ||
@@ -93,19 +94,22 @@ function localLiteral(options:LocalIdentityInputs,sha:string,hash:string):{liter
         !config.attachments || (['enabled','image','video','text'] as const).some(key => config.attachments[key] !== false) ||
         !Number.isSafeInteger(nowMs) || !Number.isFinite(nowMs) ||
         !Buffer.isBuffer(manifest) || manifest.length < 1 || manifest.length > 65536) return reject();
+    diagnosticRuntimeIdentity(env,sha);
     const literal = Buffer.from(manifest);
     if (createHash('sha256').update(literal).digest('hex') !== hash) return reject();
   return {literal,nowMs:nowMs!};
 }
 /** Fresh local identity/full literal hash only. Reuses the exact guard; no parse/lowering or admission grant.
  * Original pins must come from the caller's private previously compiled graph, never the fresh input itself. */
-export function validateColdPinnedIdentity(options:ColdActivationInputs|undefined,originalSourceSha:string,originalManifestSha256:string):Readonly<{sourceSha:string;manifestSha256:string;nowMs:number}>|null{
+export function validateColdPinnedIdentity(options:ColdActivationInputs|undefined,originalSourceSha:string,originalManifestSha256:string,originalRuntimeIdentity?:Readonly<VpsTestIdentity>):Readonly<{sourceSha:string;manifestSha256:string;nowMs:number}>|null{
  try{
   const activation=options?.activation;if(activation===undefined)return null;
   const active=record(activation,['expectedSourceSha','expectedManifestSha256']);
   const sha=active.expectedSourceSha,hash=active.expectedManifestSha256;
   if(typeof sha!=='string'||!/^[a-f0-9]{40}$/.test(sha)||typeof hash!=='string'||!/^[a-f0-9]{64}$/.test(hash)||sha!==originalSourceSha||hash!==originalManifestSha256)return reject();
   const checked=localLiteral(options!,sha,hash);
+  const identity=diagnosticRuntimeIdentity(options!.env!,sha),runtimeIdentity=identity.service==='cdnn-phase30-test'?identity:undefined;
+  if(JSON.stringify(runtimeIdentity)!==JSON.stringify(originalRuntimeIdentity))return reject();
   return Object.freeze({sourceSha:sha,manifestSha256:hash,nowMs:checked.nowMs});
  }catch{return reject();}
 }
@@ -122,7 +126,8 @@ export function validateColdPinnedLiteral(options?:ColdActivationInputs):ColdPin
     const {env,config,platform,arch,execArgv,manifest,nowMs}=options!;
     const checked=localLiteral({env,config,platform,arch,execArgv,manifest,nowMs},sha,hash);
     const value=freezeParsed(strictJson(checked.literal));
-    return Object.freeze({sourceSha:sha,manifestSha256:hash,nowMs:checked.nowMs,value});
+    const identity=diagnosticRuntimeIdentity(env!,sha);
+    return Object.freeze({sourceSha:sha,manifestSha256:hash,nowMs:checked.nowMs,value,...(identity.service==='cdnn-phase30-test'?{runtimeIdentity:identity}:{})});
   } catch {return reject();}
 }
 /** Hash and parse the same complete literal copy; never derive an external pin. */
@@ -133,15 +138,17 @@ export function validatePinnedLiteral(options?: ActivationInputs): PinnedLiteral
     const active = record(activation,['expectedSourceSha','expectedManifestSha256','expectedDeploymentId']);
     const sha = active.expectedSourceSha, hash = active.expectedManifestSha256, deployment = active.expectedDeploymentId;
     if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha) || typeof hash !== 'string' ||
-        !/^[a-f0-9]{64}$/.test(hash) || typeof deployment !== 'string' || !/^dep-[a-z0-9-]{1,80}$/.test(deployment)) return reject();
+        !/^[a-f0-9]{64}$/.test(hash) || typeof deployment !== 'string') return reject();
     const {env,config,platform,arch,execArgv,manifest,receipt,nowMs} = options!;
     const {literal}=localLiteral({env,config,platform,arch,execArgv,manifest,nowMs},sha,hash);
     const checkedReceipt = record(receipt,['service','branch','sha','deploymentId','observedAt']);
     const observed = canonicalDate(checkedReceipt.observedAt);
-    if (checkedReceipt.service !== SERVICE || checkedReceipt.branch !== 'dev' || checkedReceipt.sha !== sha ||
+    const identity=diagnosticRuntimeIdentity(env!,sha);
+    if(diagnosticDeploymentProfile(deployment).service!==identity.service||('deploymentId'in identity&&identity.deploymentId!==deployment))return reject();
+    if (checkedReceipt.service !== identity.service || checkedReceipt.branch !== 'dev' || checkedReceipt.sha !== sha ||
         checkedReceipt.deploymentId !== deployment || observed > nowMs! || nowMs! - observed > 300000) return reject();
     const value = freezeParsed(strictJson(literal));
-    return Object.freeze({sourceSha:sha,deploymentId:deployment,manifestSha256:hash,nowMs:nowMs!,value});
+    return Object.freeze({sourceSha:sha,deploymentId:deployment,manifestSha256:hash,nowMs:nowMs!,value,...(identity.service==='cdnn-phase30-test'?{runtimeIdentity:identity}:{})});
   } catch { return reject(); }
 }
 /** Validate an already parsed envelope directly, without serialization or hashing. */

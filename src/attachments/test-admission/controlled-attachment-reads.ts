@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import {
   metadataProjectionEnvelope,
   METADATA_PROJECTION_BYTES,
@@ -378,7 +379,7 @@ export class ControlledAttachmentReads {
     const { handle, active } = this.original(input);
     if (
       active.mode !== "CONTROLLED" ||
-      active.service !== "srv-dahnerh594qs73fp3420" ||
+      active.service !== diagnosticDeploymentProfile(this.anchor.deploymentId).service ||
       active.branch !== "dev" ||
       Object.entries(this.anchor).some(
         ([key, value]) => active[key as keyof ControlledActiveRun] !== value,

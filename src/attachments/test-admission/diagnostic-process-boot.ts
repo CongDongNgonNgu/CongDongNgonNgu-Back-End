@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import { currentDiagnosticColdInputs as current } from "./diagnostic-process-inputs";
 import { AttachmentInitiationUnavailable } from "../initiation/attachment-initiation-error";
 import {
@@ -555,7 +556,7 @@ function revalidate(f: Facts): ColdActivationInputs {
   const cold=f.cold;
   if(!cold)return fail();
   try {
-    const checked=validateColdPinnedIdentity(input,cold.declarations.sourceSha,cold.declarations.manifestSha256);
+    const checked=validateColdPinnedIdentity(input,cold.declarations.sourceSha,cold.declarations.manifestSha256,cold.declarations.runtimeIdentity);
     if(!checked)return fail();
     validateEnvelopeValue(cold.declarations.envelope,checked.nowMs);
   } catch {
@@ -658,7 +659,7 @@ export class DiagnosticProcessBoot {
       ]);
       if (
         typeof a.expectedDeploymentId !== "string" ||
-        !/^dep-[a-z0-9-]{1,80}$/.test(a.expectedDeploymentId)
+        !/^((dep-[a-z0-9-]{1,80})|(vps-[a-f0-9]{32}))$/.test(a.expectedDeploymentId)
       )
         return fail();
       const started = performance.now();
@@ -676,6 +677,8 @@ export class DiagnosticProcessBoot {
       const cold = compileColdPinnedManifest(input!);
       if (!input || !cold) return fail();
       const envelope = cold.declarations.envelope;
+      const profile=diagnosticDeploymentProfile(a.expectedDeploymentId);
+      if(profile.service!==(cold.declarations.runtimeIdentity?.service??'srv-dahnerh594qs73fp3420')||(cold.declarations.runtimeIdentity&&a.expectedDeploymentId!==cold.declarations.runtimeIdentity.deploymentId))return fail();
       const deadline =
         started +
         Math.max(0, Date.parse(envelope.expiresAt) - input.nowMs! - 1);
@@ -689,7 +692,7 @@ export class DiagnosticProcessBoot {
         activationId: envelope.activationId,
         sourceSha: cold.declarations.sourceSha,
         manifestSha256: cold.declarations.manifestSha256,
-        service: "srv-dahnerh594qs73fp3420",
+        service: profile.service,
         branch: "dev",
         deploymentId: a.expectedDeploymentId,
         bootId: randomUUID(),

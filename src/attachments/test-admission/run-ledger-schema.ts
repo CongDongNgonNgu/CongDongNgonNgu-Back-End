@@ -536,3 +536,8 @@ END $$;
 CREATE CONSTRAINT TRIGGER check_internal_cleanup_consistency AFTER INSERT OR UPDATE ON phase30_test_execution.internal_cleanup_entries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION phase30_test_execution.check_internal_cleanup_consistency();
 CREATE CONSTRAINT TRIGGER check_internal_cleanup_consistency AFTER INSERT OR UPDATE ON phase30_test_execution.slots DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION phase30_test_execution.check_internal_cleanup_consistency();
 `;
+
+/** Inert opt-in variant only. Historical DDL above stays immutable for reproduction.
+ * No installer or startup selects this export; existing TEST schema is unchanged. */
+export const VPS_TEST_COMPATIBLE_RUN_LEDGER_DDL = RUN_LEDGER_DDL
+ .replace("CHECK(service_id='srv-dahnerh594qs73fp3420')",()=>"CHECK(service_id IN ('srv-dahnerh594qs73fp3420','cdnn-phase30-test'))");

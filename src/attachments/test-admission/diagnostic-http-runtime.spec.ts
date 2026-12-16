@@ -8,7 +8,7 @@ const tick=()=>new Promise<void>(r=>setImmediate(r));
 async function freePort(){const server=createServer();await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const port=(server.address() as AddressInfo).port;await new Promise<void>(r=>server.close(()=>r()));return port;}
 const get=(port:number,path:string,method='GET')=>new Promise<{status:number;body:string;headers:any}>(resolve=>{const req=request({host:'127.0.0.1',port,path,method,agent:false},res=>{let body='';res.on('data',c=>body+=c);res.on('end',()=>resolve({status:res.statusCode!,body,headers:res.headers}));});req.end();});
 let previous:string|undefined;beforeEach(()=>{previous=process.env.PORT;jest.mocked(assertOriginalStartupRuntimeCapsule).mockReset();});afterEach(()=>{if(previous===undefined)delete process.env.PORT;else process.env.PORT=previous;});
-const capsule=()=>({reader:Object.freeze({stop:jest.fn()}),sql:{},identity:Object.freeze({waitingNonce:'synthetic'}),signal:new AbortController().signal}) as unknown as OriginalStartupRuntimeCapsule;
+const capsule=()=>({reader:Object.freeze({stop:jest.fn()}),sql:{},identity:Object.freeze({waitingNonce:'synthetic',service:'srv-dahnerh594qs73fp3420'}),signal:new AbortController().signal}) as unknown as OriginalStartupRuntimeCapsule;
 it('serves fixed health on one actual server and denies attachment aliases before any application',async()=>{
  process.env.PORT=String(await freePort());const owner=load().createOriginalDiagnosticHttpRuntime(capsule());await owner.ready;
  try{const health=await get(Number(process.env.PORT),'/api/v1/health');expect(health.status).toBe(200);expect(JSON.parse(health.body).data.status).toBe('ok');

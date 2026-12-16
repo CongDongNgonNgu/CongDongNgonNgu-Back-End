@@ -424,6 +424,7 @@ export function lowerPinnedRequestPlan(
       runId: declarations.envelope.runId,
       activationId: declarations.envelope.activationId,
       sourceSha: declarations.sourceSha,
+      ...(declarations.runtimeIdentity?{service:declarations.runtimeIdentity.service}:{}),
       manifestSha256: declarations.manifestSha256,
       notBefore: declarations.envelope.notBefore,
       expiresAt: declarations.envelope.expiresAt,

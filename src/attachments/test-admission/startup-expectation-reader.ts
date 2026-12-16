@@ -1,3 +1,4 @@
+import {diagnosticDeploymentProfile} from './diagnostic-runtime-identity';
 import { createFreshnessCostObserver, type FreshnessCostSnapshot } from "./freshness-cost-observer";
 import { preflightDiagnosticDatabase } from "./diagnostic-database-preflight";
 import {
@@ -246,7 +247,7 @@ export function createDiagnosticStartupExpectation(
       activationId: env.activationId,
       sourceSha: d.sourceSha,
       manifestSha256: d.manifestSha256,
-      service: "srv-dahnerh594qs73fp3420",
+      service: d.runtimeIdentity?.service??"srv-dahnerh594qs73fp3420",
       branch: "dev",
       notBefore: env.notBefore,
       expiresAt: env.expiresAt,
@@ -315,7 +316,7 @@ export function createDiagnosticStartupExpectation(
         )
           return fail();
         const now = currentDiagnosticColdInputs(original);
-        const checked = validateColdPinnedIdentity(now, identity.sourceSha, identity.manifestSha256);
+        const checked = validateColdPinnedIdentity(now, identity.sourceSha, identity.manifestSha256,structural.declarations.runtimeIdentity);
         if (!checked) return fail();
         validateEnvelopeValue(structural.declarations.envelope, checked.nowMs);
       } catch {
@@ -343,7 +344,8 @@ export function createDiagnosticStartupExpectation(
       r.schema !== 1 ||
       fields.some((k) => r[k] !== identity[k]) ||
       typeof r.expectedDeploymentId !== "string" ||
-      !/^dep-[a-z0-9-]{1,80}$/.test(r.expectedDeploymentId) ||
+      diagnosticDeploymentProfile(r.expectedDeploymentId).service!==identity.service ||
+      (structural.declarations.runtimeIdentity!==undefined&&r.expectedDeploymentId!==structural.declarations.runtimeIdentity.deploymentId) ||
       typeof r.processorResourcesSha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(r.processorResourcesSha256)
     )
