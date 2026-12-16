@@ -8,8 +8,9 @@ test('unknown modes and extra arguments reject before credentials or SSH',()=>{f
 test('transient mode accepts only bounded positive decimal GitHub run identity before credentials',()=>{for(const value of ['', '0','01','-1','../1','1;id','1\n2','1'.repeat(20)]){const r=denied(['bounded-resource-namespace'],{GITHUB_RUN_ID:value,GITHUB_RUN_ATTEMPT:'1'});assert.equal(r.status,2,r.stderr);assert.match(r.stderr,/PREFLIGHT_RUN_ID_INVALID/);}});
 test('fixed transient execution retains all requested limits and no privileged fallback',()=>{const t=source();for(const property of ['CPUQuota=100%','MemoryMax=512M','MemorySwapMax=0','TasksMax=64','RuntimeMaxSec=10s','TimeoutStopSec=1s','SendSIGKILL=yes','KillMode=control-group','NoNewPrivileges=yes'])assert.ok(t.includes(property),property);assert.match(t,/--user/);assert.match(t,/--collect/);assert.doesNotMatch(t,/\bsudo\b|--privileged|unshare[^\n]*\|\| true/);});
 
-test('the original read-only remote payload remains byte-equivalent',()=>{
-  const body=source().split("<<'REMOTE'\n")[1].split('\nREMOTE')[0];
+test('the original read-only payload remains byte-equivalent outside the added Docker block',()=>{
+  const raw=source().split("<<'REMOTE'\n")[1].split('\nREMOTE')[0],start=raw.indexOf('// BEGIN READONLY DOCKER FEASIBILITY\n'),end=raw.indexOf('// END READONLY DOCKER FEASIBILITY\n');
+  const body=start<0?raw:raw.slice(0,start)+raw.slice(end+'// END READONLY DOCKER FEASIBILITY\n'.length);
   assert.equal(crypto.createHash('sha256').update(body).digest('hex'),'093755bff5102df8054e446a379206805d93b79debb2d35a61e8f3f7824e3370');
 });
 const os=require('node:os');
@@ -99,4 +100,37 @@ test('both fixed remote programs parse with Bash without execution',()=>{
     const result=spawnSync(bash,['--noprofile','--norc','-n'],{input:body,encoding:'utf8',timeout:3000,windowsHide:true});
     assert.equal(result.status,0,result.stderr);
   }
+});
+const vm=require('node:vm');
+function dockerFacts(scenario={}){
+ const block=source().split('// BEGIN READONLY DOCKER FEASIBILITY\n')[1]?.split('// END READONLY DOCKER FEASIBILITY')[0];assert.ok(block,'bounded Docker block exists');
+ const calls=[],logs=[];const value={ServerVersion:'27.5.1',CgroupVersion:'2',CgroupDriver:'systemd',Driver:'overlay2',SecurityOptions:['name=seccomp,profile=builtin','name=apparmor','name=cgroupns']};
+ vm.runInNewContext(block,{Buffer,fs:{lstatSync:file=>{assert.equal(file,'/nonexistent/phase30-readonly-docker');if(scenario.configExists)return {};throw scenario.configError??{code:'ENOENT'};}},console:{log:x=>logs.push(JSON.parse(x))},execFileSync:(file,args,options)=>{calls.push({file,args:[...args],options});if(file==='/usr/bin/systemctl'){if(scenario.serviceError)throw scenario.serviceError;return scenario.active??'active\n';}if(scenario.error)throw scenario.error;return scenario.output??JSON.stringify(value);}});
+ return {calls,result:logs[0]?.readonlyDockerFeasibility,logs};
+}
+test('Docker feasibility requires exactly active service before contacting fixed local daemon',()=>{
+ for(const active of ['inactive\n','activating\n','active\nextra','active']){const f=dockerFacts({active});assert.equal(f.calls.length,active==='active'?2:1);if(active!=='active')assert.equal(f.result.status,'NOT_ASSESSED');}
+ const absent=dockerFacts({serviceError:{code:'ENOENT',stderr:'PRIVATE'}});assert.equal(absent.calls.length,1);assert.equal(absent.result.status,'NOT_ASSESSED');
+});
+test('Docker read-only info has fixed endpoint, no inherited context/auth and bounded output whitelist',()=>{
+ const f=dockerFacts();assert.equal(f.calls.length,2);assert.equal(f.calls[0].file,'/usr/bin/systemctl');assert.deepEqual(f.calls[0].args,['is-active','docker.service']);
+ const c=f.calls[1];assert.equal(c.file,'/usr/bin/docker');assert.deepEqual(c.args.slice(0,6),['--host','unix:///var/run/docker.sock','--config','/nonexistent/phase30-readonly-docker','info','--format']);
+ assert.equal(c.args.length,7);assert.ok(c.args[6].includes('.ServerVersion'));for(const x of f.calls){assert.equal(x.options.timeout,5000);assert.equal(x.options.killSignal,'SIGKILL');assert.equal(x.options.maxBuffer,16384);assert.equal(x.options.stdio[0],'ignore');assert.deepEqual({...x.options.env},{PATH:'/usr/bin:/bin',HOME:'/nonexistent/phase30-readonly-home',DOCKER_CONFIG:'/nonexistent/phase30-readonly-docker'});}
+ assert.equal(f.result.status,'ASSESSED');assert.deepEqual(f.result.security,{seccomp:true,apparmor:true,selinux:false,rootless:false,cgroupns:true,noNewPrivileges:false});assert.equal(f.result.serverVersion,'27.5.1');assert.doesNotMatch(JSON.stringify(f.logs),/SecurityOptions|profile=builtin/);
+});
+test('Docker errors and invalid responses expose only fixed sanitized classifications',()=>{
+ for(const [error,status]of [[{code:'ETIMEDOUT',stderr:'PRIVATE'},'TIMEOUT'],[{code:'EACCES',stderr:'PRIVATE'},'PERMISSION'],[{status:1,stderr:'permission denied PRIVATE'},'PERMISSION'],[{code:'ENOENT',stderr:'PRIVATE'},'UNSUPPORTED']]){const f=dockerFacts({error});assert.equal(f.result.status,status);assert.doesNotMatch(JSON.stringify(f.logs),/PRIVATE/);}
+ for(const output of ['not json','x'.repeat(16385),JSON.stringify({ServerVersion:'PRIVATE',CgroupVersion:'2',CgroupDriver:'systemd',Driver:'overlay2',SecurityOptions:[]}),JSON.stringify({ServerVersion:'27.1.0',CgroupVersion:'2',CgroupDriver:'systemd',Driver:'overlay2',SecurityOptions:['PRIVATE']}),JSON.stringify({ServerVersion:'27.1.0',CgroupVersion:'2',CgroupDriver:'systemd',Driver:'overlay2',SecurityOptions:[],HttpProxy:'PRIVATE'})]){const f=dockerFacts({output});assert.equal(f.result.status,'UNSUPPORTED');assert.doesNotMatch(JSON.stringify(f.logs),/PRIVATE/);}
+});
+
+test('Docker unknown enums and oversized security lists remain unsupported; unconfined seccomp is false',()=>{
+ const base={ServerVersion:'27.5.1',CgroupVersion:'2',CgroupDriver:'systemd',Driver:'overlay2',SecurityOptions:[]};
+ for(const patch of [{CgroupVersion:'3'},{CgroupDriver:'PRIVATE'},{Driver:'PRIVATE'},{SecurityOptions:Array(17).fill('name=seccomp')},{SecurityOptions:[null]}]){const f=dockerFacts({output:JSON.stringify({...base,...patch})});assert.equal(f.result.status,'UNSUPPORTED');assert.doesNotMatch(JSON.stringify(f.logs),/PRIVATE/);}
+ const f=dockerFacts({output:JSON.stringify({...base,SecurityOptions:['name=seccomp,profile=unconfined','name=rootless','name=no-new-privileges']})});assert.equal(f.result.security.seccomp,false);assert.equal(f.result.security.rootless,true);assert.equal(f.result.security.noNewPrivileges,true);
+});
+test('complete preflight shell parses without executing any remote program',()=>{const r=spawnSync(bash,['--noprofile','--norc','-n',script],{encoding:'utf8',timeout:3000,windowsHide:true});assert.equal(r.status,0,r.stderr);});
+
+test('Docker never loads an existing or metadata-inaccessible configuration path',()=>{
+ for(const scenario of [{configExists:true},{configError:{code:'EACCES'}},{configError:{code:'ELOOP'}}]){const f=dockerFacts(scenario);assert.equal(f.calls.length,1);assert.equal(f.result.status,'NOT_ASSESSED');}
+ const absent=dockerFacts({configError:{code:'ENOENT'}});assert.equal(absent.calls.length,2);assert.equal(absent.result.status,'ASSESSED');
 });
