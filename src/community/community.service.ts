@@ -296,6 +296,16 @@ export class CommunityService {
   }
 
   async getPost(id: string, viewerUserId: string | null = null): Promise<CommunityPostResponse> {
+    return this.getPostProjection(id,viewerUserId,true);
+  }
+
+  /** Internal context-card read: no attachment references leave this boundary. */
+  async getPostForLearningContext(id: string, viewerUserId: string): Promise<Pick<CommunityPostResponse,'id'|'visibility'|'postType'|'targetLanguage'|'content'>> {
+    const post=await this.getPostProjection(id,viewerUserId,false);
+    return {id:post.id,visibility:post.visibility,postType:post.postType,targetLanguage:post.targetLanguage,content:post.content};
+  }
+
+  private async getPostProjection(id: string, viewerUserId: string | null, includeAttachmentReferences: boolean): Promise<CommunityPostResponse> {
     const post = await this.repository.findPostById(id);
     if (!post || post.moderationState !== 'ACTIVE') {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
@@ -303,7 +313,7 @@ export class CommunityService {
     if (post.visibility === 'PRIVATE' && post.authorUserId !== viewerUserId) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
     }
-    return this.toPostResponseOrThrow(post, viewerUserId);
+    return this.toPostResponseOrThrow(post, viewerUserId, includeAttachmentReferences);
   }
 
   async getShareLink(id: string): Promise<CommunityShareResponse> {
@@ -801,8 +811,9 @@ export class CommunityService {
   private async toPostResponseOrThrow(
     post: CommunityPostRecord,
     viewerUserId: string | null,
+    includeAttachmentReferences = true,
   ): Promise<CommunityPostResponse> {
-    const response = await this.toPostResponse(post, viewerUserId);
+    const response = await this.toPostResponse(post, viewerUserId, includeAttachmentReferences);
     if (!response) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
     }
@@ -846,6 +857,7 @@ export class CommunityService {
   private async toPostResponse(
     post: CommunityPostRecord,
     viewerUserId: string | null,
+    includeAttachmentReferences = true,
   ): Promise<CommunityPostResponse | null> {
     const [language] = await this.profiles.findByCodes([post.targetLanguageCode]);
     const author = await this.identities.findUserById(post.authorUserId);
@@ -860,7 +872,7 @@ export class CommunityService {
     const isShareable = post.visibility === 'PUBLIC';
     return {
       id: post.id,
-      ...(this.attachmentFormats.length ? { attachments: await this.repository.listPostAttachments(post.id, viewerUserId, this.attachmentFormats) } : {}),
+      ...(includeAttachmentReferences && this.attachmentFormats.length ? { attachments: await this.repository.listPostAttachments(post.id, viewerUserId, this.attachmentFormats) } : {}),
       author: { id: author.id, displayName: author.displayName },
       targetLanguage: toLanguageResponse(language),
       postType: post.postType,

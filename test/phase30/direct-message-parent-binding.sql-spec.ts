@@ -9,6 +9,13 @@ import { selectAttachmentMetadata } from '../../src/attachments/access/attachmen
 import { PostgresDirectConversationRepository } from '../../src/messaging/postgres-direct-conversation.repository';
 import { PostgresDirectMessageRepository } from '../../src/messaging/postgres-direct-message.repository';
 import { MessageCursorCodec } from '../../src/messaging/message-cursor';
+import { ConfigService } from '@nestjs/config';
+import { CommunityService } from '../../src/community/community.service';
+import { CommunityRateLimiter } from '../../src/community/community.rate-limiter';
+import { PostgresCommunityRepository } from '../../src/community/postgres-community.repository';
+import { PostgresIdentityRepository } from '../../src/identity/postgres-identity.repository';
+import { PostgresProfileRepository } from '../../src/profile/postgres-profile.repository';
+import { MessageContextResolver } from '../../src/communication/learning-context-resolver';
 const enabled={enabled:true,image:false,video:false,text:true};
 
 describe('Phase30 actual canonical DM attachment binding',()=>{
@@ -40,6 +47,21 @@ describe('Phase30 actual canonical DM attachment binding',()=>{
   await db.pool.query("INSERT INTO attachments(id,uploader_id,scope,scope_id,conversation_id,scope_generation,client_upload_id,init_fingerprint,format,declared_mime,expected_bytes,display_filename,reserved_bytes,state,expires_at) VALUES($1,$2,'DIRECT_MESSAGE',$3,$3,$4,$5,$6,'TEXT','text/plain',5,'synthetic.txt',65541,'READY',clock_timestamp()+interval '1 hour')",[id,owner,conversationId,scopeGeneration,randomUUID(),'a'.repeat(64)]);return id;
  }
  async function stamp(){return{conversation:(await db.pool.query('SELECT next_sequence,change_version FROM direct_conversations WHERE id=$1',[conversationId])).rows[0],intents:(await db.pool.query('SELECT recipient_user_id,generation FROM direct_message_notification_intents ORDER BY recipient_user_id')).rows};}
+ it('resolves ordinary and retained Community cards inside DM account locks without re-entering attachment ACL locks',async()=>{
+  const url=new URL(db.scopedUrl);url.searchParams.set('options',(url.searchParams.get('options')??'')+' -c lock_timeout=1000');
+  const pool=new Pool({connectionString:url.toString(),max:4});
+  try{
+   const posts=new PostgresCommunityRepository(pool),community=new CommunityService(posts,new PostgresProfileRepository(pool),new PostgresIdentityRepository(pool),new CommunityRateLimiter(),undefined,new ConfigService({attachments:enabled,auth:{accessSecret:'synthetic-learning-context-secret-32'}}));
+   const resolver=new MessageContextResolver({getPublicResource:async()=>null},community);
+   const repository=new PostgresDirectMessageRepository(pool,new PostgresDirectConversationRepository(pool,cursors),cursors,resolver,enabled);
+   const post=await posts.createPost({authorUserId:actor,targetLanguageCode:'en',postType:'DISCUSSION',content:'Public canonical context',visibility:'PUBLIC',cefrLevel:null,topic:null,createdAt:new Date()});
+   const sent=await repository.send(actor,conversationId,{clientMessageId:randomUUID(),text:'Message with current context',contextType:'COMMUNITY_POST',contextId:post.id});
+   const initial=await repository.history(partner,conversationId,{});expect(initial.items[0].context).toMatchObject({availability:'AVAILABLE',id:post.id});
+   const retained=await repository.history(partner,conversationId,{after:initial.afterCursor,renderedIds:[sent.id]});expect(retained.items).toEqual([]);expect(retained.renderedItems[0].context).toMatchObject({availability:'AVAILABLE',id:post.id});
+   await posts.updatePost(post.id,{visibility:'PRIVATE',updatedAt:new Date(),editedAt:new Date()});
+   const revoked=await repository.history(partner,conversationId,{after:initial.afterCursor,renderedIds:[sent.id]});expect(revoked.renderedItems[0].context).toEqual({availability:'UNAVAILABLE'});
+  }finally{await pool.end();}
+ });
  it('refreshes retained rendered messages after another tab removes an attachment without moving history cursors',async()=>{
   const ids=[await ready(),await ready()],sent=await messages.send(actor,conversationId,{clientMessageId:randomUUID(),text:'Retained DM text',attachmentIds:ids});
   const unchanged=await messages.send(actor,conversationId,{clientMessageId:randomUUID(),text:'Unchanged DM text'});

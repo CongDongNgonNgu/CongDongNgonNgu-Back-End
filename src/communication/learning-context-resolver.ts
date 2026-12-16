@@ -20,7 +20,7 @@ export type MessageContextCard = { availability: 'UNAVAILABLE' } | {
 export class MessageContextResolver {
   private readonly logger = new Logger(MessageContextResolver.name);
   constructor(private readonly library: Pick<LibraryService, 'getPublicResource'>,
-    private readonly community: Pick<CommunityService, 'getPost'>) {}
+    private readonly community: Pick<CommunityService, 'getPostForLearningContext'>) {}
 
   async resolve(actor: string, input: MessageContextReference): Promise<MessageContextCard> {
     let reference: MessageContextReference;
@@ -42,7 +42,7 @@ export class MessageContextResolver {
         canonicalPath: '/library/' + reference.id };
     }
     try {
-      const post = await this.community.getPost(reference.id, actor);
+      const post = await this.community.getPostForLearningContext(reference.id, actor);
       if (post.id !== reference.id || post.visibility !== 'PUBLIC'
         || (post.postType !== 'DISCUSSION' && post.postType !== 'QUESTION')) return { availability: 'UNAVAILABLE' };
       return { availability: 'AVAILABLE', ...reference, category: post.postType,

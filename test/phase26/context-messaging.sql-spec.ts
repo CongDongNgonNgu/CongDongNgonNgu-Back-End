@@ -43,7 +43,7 @@ describe('Phase26 context send and current history SQL integration', () => {
       id: target, resourceType: 'VOCABULARY', primaryLanguageCode: 'en',
       details: { resourceType: 'VOCABULARY', term: 'Current public word', definition: 'Definition' },
     } as LibraryPublicResource : null) };
-    const resolver = new MessageContextResolver(library, { getPost: jest.fn() });
+    const resolver = new MessageContextResolver(library, { getPostForLearningContext: jest.fn() });
     const cursors = new MessageCursorCodec('synthetic-context-messaging-secret');
     const conversations = new PostgresDirectConversationRepository(db.pool, cursors);
     const messages = new PostgresDirectMessageRepository(db.pool, conversations, cursors, resolver);
