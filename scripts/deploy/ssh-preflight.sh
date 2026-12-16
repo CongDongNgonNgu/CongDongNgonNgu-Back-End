@@ -60,6 +60,38 @@ if(processGroup&&processGroup.startsWith('/')&&!processGroup.split('/').includes
 const toolNames=['systemd-run','systemctl','prlimit','unshare','bwrap','timeout','taskset','docker','podman','cc','ffmpeg','ffprobe'];
 const tools=Object.fromEntries(toolNames.map(name=>[name,command('/bin/sh',['-c','command -v '+name])]));
 console.log(JSON.stringify({readonlyIsolationFacts:{glibc:command('getconf',['GNU_LIBC_VERSION']),tools,cgroupAncestry,userServiceActive:command('systemctl',['is-active','user@'+uid+'.service']),userServiceDelegate:command('systemctl',['show','user@'+uid+'.service','--property=Delegate','--value']),userManagerState:command('systemctl',['--user','is-system-running']),productionMutation:false,applicationCredentialValuesRead:false,providersContacted:false}}));
+// BEGIN READONLY DOCKER FEASIBILITY
+// Never touch the socket unless the already-running system service is active.
+const dockerEnvironment={PATH:'/usr/bin:/bin',HOME:'/nonexistent/phase30-readonly-home',DOCKER_CONFIG:'/nonexistent/phase30-readonly-docker'};
+const dockerRead=(file,args)=>execFileSync(file,args,{encoding:'utf8',timeout:5000,killSignal:'SIGKILL',maxBuffer:16384,env:dockerEnvironment,stdio:['ignore','pipe','pipe']});
+let dockerFacts={status:'NOT_ASSESSED'};
+let dockerActive=false;
+try{const active=dockerRead('/usr/bin/systemctl',['is-active','docker.service']);dockerActive=active==='active\n'||active==='active';}catch{}
+let dockerConfigAbsent=false;
+if(dockerActive){try{fs.lstatSync('/nonexistent/phase30-readonly-docker');}catch(error){dockerConfigAbsent=error?.code==='ENOENT';}}
+if(dockerActive&&dockerConfigAbsent){
+ try{
+  const format='{"ServerVersion":{{json .ServerVersion}},"CgroupVersion":{{json .CgroupVersion}},"CgroupDriver":{{json .CgroupDriver}},"Driver":{{json .Driver}},"SecurityOptions":{{json .SecurityOptions}}}';
+  const raw=dockerRead('/usr/bin/docker',['--host','unix:///var/run/docker.sock','--config','/nonexistent/phase30-readonly-docker','info','--format',format]);
+  if(typeof raw!=='string'||Buffer.byteLength(raw)>16384)throw Error('UNSUPPORTED');
+  const value=JSON.parse(raw),keys=['ServerVersion','CgroupVersion','CgroupDriver','Driver','SecurityOptions'];
+  if(!value||Array.isArray(value)||Object.keys(value).length!==keys.length||keys.some(k=>!Object.hasOwn(value,k))||typeof value.ServerVersion!=='string'||!/^\d{1,3}\.\d{1,3}\.\d{1,3}(?:-[a-z0-9.-]{1,24})?$/.test(value.ServerVersion)||!['1','2'].includes(value.CgroupVersion)||!['systemd','cgroupfs'].includes(value.CgroupDriver)||!['overlay2','overlayfs','fuse-overlayfs','btrfs','zfs','vfs','devicemapper','aufs'].includes(value.Driver)||!Array.isArray(value.SecurityOptions)||value.SecurityOptions.length>16)throw Error('UNSUPPORTED');
+  const security={seccomp:false,apparmor:false,selinux:false,rootless:false,cgroupns:false,noNewPrivileges:false};
+  for(const option of value.SecurityOptions){
+   if(typeof option!=='string'||option.length>128)throw Error('UNSUPPORTED');
+   const match=/^name=(seccomp|apparmor|selinux|rootless|cgroupns|no-new-privileges)(?:,profile=(?:builtin|unconfined))?$/.exec(option);
+   if(!match)throw Error('UNSUPPORTED');
+   // Unconfined seccomp is not an enabled filter.
+   security[match[1]==='no-new-privileges'?'noNewPrivileges':match[1]]=!(match[1]==='seccomp'&&option.endsWith(',profile=unconfined'));
+  }
+  dockerFacts={status:'ASSESSED',serverVersion:value.ServerVersion,cgroupVersion:value.CgroupVersion,cgroupDriver:value.CgroupDriver,storageDriver:value.Driver,security};
+ }catch(error){
+  const code=error?.code,stderr=typeof error?.stderr==='string'?error.stderr:Buffer.isBuffer(error?.stderr)?error.stderr.toString('utf8'):'';
+  dockerFacts={status:code==='ETIMEDOUT'?'TIMEOUT':code==='EACCES'||code==='EPERM'||stderr.length<=16384&&/permission denied/i.test(stderr)?'PERMISSION':'UNSUPPORTED'};
+ }
+}
+console.log(JSON.stringify({readonlyDockerFeasibility:{...dockerFacts,scope:'READONLY_DAEMON_FACTS_NOT_ISOLATION_OR_ACTIVATION_APPROVAL',productionMutation:false,applicationCredentialValuesRead:false,providersContacted:false}}));
+// END READONLY DOCKER FEASIBILITY
 for(const app of ['backend','frontend']){
  const base='/var/www/congdongngonngu/'+app;
  const report={app};
