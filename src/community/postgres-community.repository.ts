@@ -1,3 +1,4 @@
+import {AttachmentLifecycleLedger} from '../attachments/lifecycle/attachment-lifecycle-ledger';
 import { editCommunityAttachments } from '../attachments/binding/community-attachment-edit';
 import type { SqlQuery } from '../common/sql.port';
 import { transaction } from '../study-groups/study-group.store';
@@ -208,7 +209,9 @@ export class PostgresCommunityRepository implements CommunityRepository {
     deletedByUserId: string,
     now: Date,
   ): Promise<CommunityPostRecord | null> {
-    const result = await this.pool.query(
+    return transaction(this.pool,async client=>{
+    if(!await new AttachmentLifecycleLedger().retireCommunityParent(client,id))return null;
+    const result = await client.query(
       `WITH deleted AS (
          UPDATE community_posts
          SET moderation_state = 'DELETED'::community_moderation_state,
@@ -224,7 +227,11 @@ export class PostgresCommunityRepository implements CommunityRepository {
       [id, now, deletedByUserId],
     );
     if (result.rows[0]) return mapPost(result.rows[0]);
-    return this.findPostById(id);
+    const retained=await client.query(
+      'SELECT p.*, l.code AS target_language_code FROM community_posts p INNER JOIN languages l ON l.id=p.target_language_id WHERE p.id=$1',[id],
+    );
+    return retained.rows[0]?mapPost(retained.rows[0]):null;
+    });
   }
 
   async setPostModerationState(

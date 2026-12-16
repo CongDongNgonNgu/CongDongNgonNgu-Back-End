@@ -91,6 +91,37 @@ export class AttachmentLifecycleLedger {
   const lease=(await client.query<{owner:string|null;attachment_id:string|null}>('SELECT owner,attachment_id FROM attachment_processing_lease WHERE singleton FOR UPDATE')).rows[0];
   return !!lease&&lease.owner===owner&&lease.attachment_id===id;
  }
+ /** Internal exact Community parent retirement only. Caller owns READ COMMITTED
+  * and upstream owner/moderator authorization. No public removal grant: account
+  * eligibility and ACTIVE visibility are irrelevant to retiring retained debt.
+  * Supports bounded repair of an already deleted parent without restoring it. */
+ async retireCommunityParent(client:SqlClient,postId:string):Promise<boolean>{
+  uuid(postId);
+  const candidate=(await client.query<{author_user_id:string;target_language_id:string}>('SELECT author_user_id,target_language_id FROM community_posts WHERE id=$1',[postId])).rows[0];
+  if(!candidate)return false;
+  uuid(candidate.author_user_id);uuid(candidate.target_language_id);
+  if((await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE',[candidate.author_user_id])).rowCount!==1)return conflict();
+  if((await client.query('SELECT id FROM languages WHERE id=$1 FOR SHARE',[candidate.target_language_id])).rowCount!==1)return conflict();
+  const current=(await client.query<{id:string;author_user_id:string;target_language_id:string;moderation_state:string}>('SELECT id,author_user_id,target_language_id,moderation_state FROM community_posts WHERE id=$1 FOR UPDATE',[postId])).rows[0];
+  if(!current||current.id!==postId||current.author_user_id!==candidate.author_user_id||current.target_language_id!==candidate.target_language_id||!['ACTIVE','HIDDEN','DELETED'].includes(current.moderation_state))return conflict();
+  const selected=(await client.query<Binding>('SELECT * FROM attachment_bindings WHERE community_post_id=$1 AND removed_at IS NULL ORDER BY attachment_id LIMIT 5',[postId])).rows;
+  if(selected.length>4)return conflict();
+  const ids=selected.map(b=>b.attachment_id).sort();if(new Set(ids).size!==ids.length)return conflict();
+  if(!ids.length)return true;
+  for(const id of ids)uuid(id);
+  // Acquire every attachment before any object/job or quota/singleton lock.
+  const rows=(await client.query<Row>('SELECT *,expires_at<=clock_timestamp() AS expired FROM attachments WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE',[ids])).rows;
+  const bindings=(await client.query<Binding>('SELECT * FROM attachment_bindings WHERE attachment_id=ANY($1::uuid[]) ORDER BY attachment_id FOR UPDATE',[ids])).rows;
+  if(rows.length!==ids.length||bindings.length!==ids.length||rows.some((row,i)=>row.id!==ids[i]||row.uploader_id!==candidate.author_user_id||row.scope!=='COMMUNITY'||row.scope_id!==candidate.target_language_id||!row.first_bound_at||!['READY','DELETED'].includes(row.state)||row.upload_slot_held||row.pending_slot_held||row.lease_owner!==null)||bindings.some((b,i)=>b.attachment_id!==ids[i]||b.scope!=='COMMUNITY'||b.community_post_id!==postId||b.scope_id!==rows[i].scope_id||b.group_text_id!==null||b.direct_message_id!==null||b.removed_at!==null))return conflict();
+  for(let i=0;i<rows.length;i++){
+   if(rows[i].state==='DELETED'){
+    // Repair only the exact legacy retained binding; do not retombstone or renew TTL.
+    await client.query('UPDATE attachment_bindings SET removed_at=clock_timestamp() WHERE attachment_id=$1',[rows[i].id]);
+    await scheduleTerminalCleanup(client,rows[i].id,'REMOVED');
+   }else await this.tombstone(client,rows[i],bindings[i],'REMOVED');
+  }
+  return true;
+ }
  async deleteOwned(client:SqlClient,actor:string,id:string):Promise<{state:'DELETED'}>{
   try{const {row,binding}=await this.locked(client,id,actor);return await this.tombstone(client,row,binding,'REMOVED');}
   catch(error){if(error instanceof AttachmentLifecycleError)throw opaqueAttachmentAuthorizationError();throw error;}
