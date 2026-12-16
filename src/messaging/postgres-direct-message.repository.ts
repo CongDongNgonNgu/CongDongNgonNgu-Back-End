@@ -35,6 +35,10 @@ export class PostgresDirectMessageRepository {
     const cursors = this.cursors;
     if (!cursors) throw new Error('Messaging cursor configuration is required');
     const limit = input.limit ?? 30;
+    const renderedIds = input.renderedIds === undefined ? [] : input.renderedIds;
+    if (!Array.isArray(renderedIds) || renderedIds.length > 20 || renderedIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id)) || new Set(renderedIds.map(id => id.toLowerCase())).size !== renderedIds.length) {
+      throw new MessageFailure('MESSAGE_INVALID_PAGINATION', 400, 'Message pagination is invalid');
+    }
     if (!Number.isInteger(limit) || limit < 1 || limit > 50 || (input.before !== undefined && input.after !== undefined)) {
       throw new MessageFailure('MESSAGE_INVALID_PAGINATION', 400, 'Message pagination is invalid');
     }
@@ -52,12 +56,21 @@ export class PostgresDirectMessageRepository {
       if (references.some(Boolean) && !this.contexts) throw new Error('Messaging context resolver is required');
       const cards = this.contexts ? await this.contexts.resolvePage(actor, references) : references.map(() => null);
       const items = await Promise.all(selected.map((message, index) => this.projectMessage(client, actor, message, cards[index])));
+      const rendered = renderedIds.length ? (await client.query<MessageRow>(
+        'SELECT * FROM direct_messages WHERE conversation_id=$1 AND id=ANY($2::uuid[]) ORDER BY sequence',
+        [conversationId, renderedIds],
+      )).rows : [];
+      if (rendered.length !== renderedIds.length) throw new MessageFailure('MESSAGE_UNAVAILABLE', 404, 'Message is not available');
+      const renderedReferences = rendered.map(reference);
+      if (renderedReferences.some(Boolean) && !this.contexts) throw new Error('Messaging context resolver is required');
+      const renderedCards = this.contexts ? await this.contexts.resolvePage(actor, renderedReferences) : renderedReferences.map(() => null);
+      const renderedItems = await Promise.all(rendered.map((message,index) => this.projectMessage(client,actor,message,renderedCards[index])));
       const first = items[0]?.sequence ?? boundary ?? row.next_sequence;
       const last = items[items.length - 1]?.sequence ?? (ascending ? boundary ?? '0'
         : (parseSequence(row.next_sequence) - 1n).toString());
       const beforeCursor = cursors.history(actor, conversationId, first);
       const afterCursor = cursors.history(actor, conversationId, last);
-      return { items, beforeCursor, afterCursor,
+      return { items, renderedItems, beforeCursor, afterCursor,
         nextCursor: result.rows.length > limit ? (ascending ? afterCursor : beforeCursor) : null };
     });
   }

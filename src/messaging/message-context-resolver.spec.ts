@@ -23,7 +23,7 @@ function fixture() {
     targetLanguage: { code: 'vi' },
   } as CommunityPostResponse;
   const library = { getPublicResource: jest.fn(async () => resource) };
-  const community = { getPost: jest.fn(async (_id: string, _actor: string | null = null) => post) };
+  const community = { getPostForLearningContext: jest.fn(async (_id: string, _actor: string | null = null) => post) };
   return { library, community, resolver: new MessageContextResolver(library, community),
     revokeLibrary: () => { resource = null; }, mutatePost: (values: Partial<CommunityPostResponse>) => { post = { ...post, ...values }; } };
 }
@@ -50,7 +50,7 @@ describe('Current canonical message-context projection', () => {
     expect(card).toEqual({ availability: 'AVAILABLE', type: 'COMMUNITY_POST', id,
       category: 'QUESTION', languageCode: 'vi', previewText: expect.any(String), canonicalPath: '/community/posts/' + id });
     if (card.availability === 'AVAILABLE') expect([...card.previewText].length).toBeLessThanOrEqual(120);
-    expect(community.getPost).toHaveBeenCalledWith(id, 'actor-b');
+    expect(community.getPostForLearningContext).toHaveBeenCalledWith(id, 'actor-b');
     expect(card).not.toHaveProperty('author');expect(card).not.toHaveProperty('content');
   });
 
@@ -62,9 +62,9 @@ describe('Current canonical message-context projection', () => {
 
   it('maps genuine current Community unavailability but propagates infrastructure failures', async () => {
     const { resolver, community } = fixture();
-    community.getPost.mockRejectedValueOnce(new CommunityFailure('COMMUNITY_POST_UNAVAILABLE', 404, 'Unavailable'));
+    community.getPostForLearningContext.mockRejectedValueOnce(new CommunityFailure('COMMUNITY_POST_UNAVAILABLE', 404, 'Unavailable'));
     expect(await resolver.resolve('actor-b', communityRef)).toEqual({ availability: 'UNAVAILABLE' });
-    community.getPost.mockRejectedValueOnce(new Error('Database offline'));
+    community.getPostForLearningContext.mockRejectedValueOnce(new Error('Database offline'));
     await expect(resolver.resolve('actor-b', communityRef)).rejects.toThrow('Database offline');
   });
 
@@ -84,7 +84,7 @@ describe('Current canonical message-context projection', () => {
     const { resolver, library, community } = fixture();
     library.getPublicResource.mockRejectedValueOnce(new Error('Database offline'));
     await expect(resolver.resolve('actor-a', libraryRef)).rejects.toThrow('Database offline');
-    community.getPost.mockRejectedValueOnce(new CommunityFailure('OTHER_FAILURE', 404, 'Unexpected'));
+    community.getPostForLearningContext.mockRejectedValueOnce(new CommunityFailure('OTHER_FAILURE', 404, 'Unexpected'));
     await expect(resolver.resolve('actor-a', communityRef)).rejects.toMatchObject({ code: 'OTHER_FAILURE' });
   });
 

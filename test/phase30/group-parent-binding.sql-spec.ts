@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Pool } from 'pg';
 import { SqlHarness } from '../phase22/sql-harness';
 import { StudyGroupService } from '../../src/study-groups/study-group.service';
+import { GroupSyncCursor } from '../../src/study-groups/group-sync-cursor';
 const enabled={enabled:true,image:false,video:false,text:true};
 describe('Phase30 actual Group send attachment identity',()=>{
  const db=new SqlHarness();let actor:string,member:string,group:string,service:StudyGroupService;
@@ -34,6 +35,25 @@ describe('Phase30 actual Group send attachment identity',()=>{
   return id;
  }
  async function stamp(){return(await db.pool.query('SELECT text_sequence,change_version FROM study_groups WHERE id=$1',[group])).rows[0];}
+ it('refreshes already rendered texts with current tombstones while retaining pagination and unchanged texts',async()=>{
+  const cursors=new GroupSyncCursor('synthetic-rendered-group-cursor-secret');service=new StudyGroupService(db.pool,undefined,cursors,enabled);
+  const ids=[await ready(),await ready()],sent=await service.createText(actor,group,{body:'Retained Group text',clientMessageId:randomUUID(),attachmentIds:ids});
+  const unchanged=await service.createText(actor,group,{body:'Unchanged Group text',clientMessageId:randomUUID()});
+  const initial=await service.syncTexts(member,group,{});
+  await transaction(db.pool,client=>new AttachmentLifecycleLedger().deleteOwned(client,actor,ids[0]));
+  const after=await stamp(),ordinary=await service.syncTexts(member,group,{cursor:initial.cursor});
+  const refreshed=await service.syncTexts(member,group,{cursor:initial.cursor,renderedIds:[sent.id,unchanged.id]});
+  expect(refreshed.items).toEqual([]);expect(refreshed.renderedItems).toHaveLength(2);
+  expect(refreshed.renderedItems[0]).toMatchObject({id:sent.id,body:'Retained Group text',hasRemovedAttachments:true,attachments:[{id:ids[1]}]});
+  expect(refreshed.renderedItems[1]).toEqual(unchanged);
+  expect({...refreshed,renderedItems:[],stillVisibleIds:[],cursor:undefined}).toEqual({...ordinary,cursor:undefined});
+  const generation=(await db.pool.query('SELECT generation FROM study_group_memberships WHERE group_id=$1 AND user_id=$2',[group,member])).rows[0].generation;
+  expect(cursors.decode(refreshed.cursor,group,member,generation,20)).toBe(cursors.decode(ordinary.cursor,group,member,generation,20));expect(await stamp()).toEqual(after);
+  await expect(service.syncTexts(member,group,{renderedIds:[randomUUID()]})).rejects.toMatchObject({response:{code:'GROUP_UNAVAILABLE'}});
+  await service.hideText(actor,group,unchanged.id);
+  expect((await service.syncTexts(member,group,{renderedIds:[unchanged.id]})).renderedItems).toEqual([]);
+  expect((await service.syncTexts(actor,group,{renderedIds:[unchanged.id]})).renderedItems[0]).toMatchObject({id:unchanged.id,hidden:true});
+ });
  it('commits ordered bindings with the actual send and retries without inserting or incrementing sequence',async()=>{
   const ids=[await ready(),await ready()].sort().reverse(),clientMessageId=randomUUID(),payload={body:'Original Group text',clientMessageId,attachmentIds:ids};
   const sent=await service.createText(actor,group,payload),after=await stamp();

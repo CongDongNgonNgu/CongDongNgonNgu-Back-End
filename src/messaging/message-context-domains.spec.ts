@@ -8,6 +8,7 @@ import { InMemoryCommunityRepository } from '../community/community.repository';
 import { CommunityService } from '../community/community.service';
 import { CommunityRateLimiter } from '../community/community.rate-limiter';
 import { MessageContextResolver } from './message-context-resolver';
+import { ConfigService } from '@nestjs/config';
 
 // Real canonical services over deterministic in-memory repositories. Persistence,
 // pair authorization and races are covered separately by the PostgreSQL suites.
@@ -16,8 +17,8 @@ function fixture() {
   const identities = new InMemoryIdentityRepository();
   const posts = new InMemoryCommunityRepository();
   const library = new LibraryService(new InMemoryLibraryRepository(), profiles, { findLibraryCandidateById: async () => null });
-  const community = new CommunityService(posts, profiles, identities, new CommunityRateLimiter());
-  return { profiles, identities, posts, library, resolver: new MessageContextResolver(library, community) };
+  const community = new CommunityService(posts, profiles, identities, new CommunityRateLimiter(),undefined,new ConfigService({attachments:{enabled:true,text:true,image:false,video:false},auth:{accessSecret:'synthetic-learning-context-secret-32'}}));
+  return { profiles, identities, posts, library, community, resolver: new MessageContextResolver(library, community) };
 }
 const owner: LibraryActor = { userId: randomUUID(), roles: ['MEMBER'] };
 const reviewer: LibraryActor = { userId: randomUUID(), roles: ['MODERATOR'] };
@@ -36,6 +37,17 @@ async function publicResource(library: LibraryService, resourceType: 'VOCABULARY
 }
 
 describe('message context canonical-domain integration', () => {
+  it('never acquires attachment-reference locks for a learning card but regular reads still do',async()=>{
+    const {identities,posts,community,resolver}=fixture();
+    const author=await identities.createUser({email:randomUUID()+'@context.invalid',displayName:'Synthetic author',passwordHash:null,status:'ACTIVE',emailVerifiedAt:new Date()});
+    const post=await posts.createPost({authorUserId:author.id,targetLanguageCode:'en',postType:'DISCUSSION',content:'Public context without files',cefrLevel:null,topic:null,visibility:'PUBLIC',createdAt:new Date()});
+    const attachments=jest.spyOn(posts,'listPostAttachments').mockRejectedValue(Error('ACTOR_LOCK_ALREADY_HELD'));
+    expect(await resolver.resolve(author.id,{type:'COMMUNITY_POST',id:post.id})).toMatchObject({availability:'AVAILABLE',previewText:post.content});
+    expect(Object.keys(await community.getPostForLearningContext(post.id,author.id)).sort()).toEqual(['content','id','postType','targetLanguage','visibility']);
+    expect(attachments).not.toHaveBeenCalled();
+    await expect(community.getPost(post.id,author.id)).rejects.toThrow('ACTOR_LOCK_ALREADY_HELD');
+    expect(attachments).toHaveBeenCalledTimes(1);
+  });
   it.each(['VOCABULARY', 'SENTENCE'] as const)('uses current public %s and removes rejected content', async type => {
     const { library, resolver } = fixture();const resource = await publicResource(library, type);
     const reference = { type: 'LIBRARY_RESOURCE' as const, id: resource.id };

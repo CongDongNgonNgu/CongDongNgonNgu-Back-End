@@ -22,6 +22,12 @@ export class ConversationListDto extends MessagePageDto {
 }
 
 export class MessageHistoryDto extends MessagePageDto {
+  @ApiPropertyOptional({ type: String, description: 'Comma-separated rendered message UUIDs', maxLength: 739 })
+  @ValidateIf((_object,value) => value !== undefined)
+  @Transform(({value}) => typeof value === 'string' ? value.split(',') : value)
+  @IsArray() @ArrayMaxSize(20) @ArrayUnique((value: unknown) => typeof value === 'string' ? value.toLowerCase() : value) @IsUUID('4',{each:true})
+  renderedIds?: string[];
+
   @ApiPropertyOptional({ type: String, nullable: true, maxLength: 512 })
   @IsOptional() @IsString() @MaxLength(512)
   before?: string;

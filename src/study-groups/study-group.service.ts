@@ -514,13 +514,13 @@ export class StudyGroupService {
           ? String(selected.at(-1)!.sequence)
           : String(group.text_sequence);
         const rendered = (
-          await client.query<{ id: string; hidden: boolean }>(
-            'SELECT id,hidden_at IS NOT NULL AS hidden FROM study_group_texts WHERE group_id=$1 AND id=ANY($2::uuid[]) AND ($3::boolean OR hidden_at IS NULL)',
+          await client.query<TextRow>(
+            'SELECT t.*,u.display_name FROM study_group_texts t JOIN users u ON u.id=t.author_user_id WHERE t.group_id=$1 AND t.id=ANY($2::uuid[]) AND ($3::boolean OR t.hidden_at IS NULL) ORDER BY t.sequence',
             [groupId, query.renderedIds, privileged],
           )
         ).rows;
         const stillVisibleIds = rendered.map((row) => row.id);
-        const hiddenIds = rendered.filter((row) => row.hidden).map((row) => row.id);
+        const hiddenIds = rendered.filter((row) => row.hidden_at !== null).map((row) => row.id);
         const unreadCount = (
           await client.query<{ count: number }>(
             'SELECT count(*)::int AS count FROM study_group_texts WHERE group_id=$1 AND sequence>$2::bigint AND author_user_id<>$3 AND hidden_at IS NULL',
@@ -536,6 +536,7 @@ export class StudyGroupService {
         );
         return {
           items: await this.projectTexts(actorId, selected, client, groupId),
+          renderedItems: await this.projectTexts(actorId, rendered, client, groupId),
           stillVisibleIds,
           hiddenIds,
           cursor,
