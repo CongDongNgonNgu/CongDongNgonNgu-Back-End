@@ -2,13 +2,18 @@
 set -euo pipefail
 umask 077
 mode=${1:-read-only}
-if (( $# > 1 )) || [[ "$mode" != read-only && "$mode" != bounded-resource-namespace ]]; then
+if (( $# > 1 )) || [[ "$mode" != read-only && "$mode" != bounded-resource-namespace && "$mode" != bounded-original-video ]]; then
   printf 'PREFLIGHT_MODE_INVALID\n' >&2; exit 2
 fi
-if [[ "$mode" == bounded-resource-namespace ]]; then
+if [[ "$mode" != read-only ]]; then
   if [[ ! "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,17}$ || ! "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]{0,17}$ ]]; then
     printf 'PREFLIGHT_RUN_ID_INVALID\n' >&2; exit 2
   fi
+fi
+if [[ "$mode" == bounded-original-video ]]; then
+  [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${PREFLIGHT_DEV_SHA:-}" =~ ^[a-f0-9]{40}$ && "${PREFLIGHT_CI_RUN_ID:-}" =~ ^[1-9][0-9]{0,17}$ ]] || { printf 'PREFLIGHT_VIDEO_SOURCE_INVALID\n' >&2; exit 2; }
+  [[ "${PREFLIGHT_BUNDLE_TAR_SHA256:-}" =~ ^[a-f0-9]{64}$ && "${PREFLIGHT_FIXTURE_MANIFEST_SHA256:-}" =~ ^[a-f0-9]{64}$ && "${PREFLIGHT_BUNDLE_TAR:-}" == /* && -f "$PREFLIGHT_BUNDLE_TAR" && ! -L "$PREFLIGHT_BUNDLE_TAR" ]] || { printf 'PREFLIGHT_BUNDLE_INVALID\n' >&2; exit 2; }
+  [[ "$(stat -c %s "$PREFLIGHT_BUNDLE_TAR")" -le 201326592 && "$(sha256sum "$PREFLIGHT_BUNDLE_TAR" | cut -d' ' -f1)" == "$PREFLIGHT_BUNDLE_TAR_SHA256" ]] || { printf 'PREFLIGHT_BUNDLE_INVALID\n' >&2; exit 2; }
 fi
 : "${CDNN_SSH_PRIVATE_KEY:?Existing production SSH key is missing}"
 : "${CDNN_KNOWN_HOSTS:?Existing pinned host key is missing}"
@@ -77,6 +82,103 @@ systemctl is-active pm2-cdnn-deploy || true
 printf 'READONLY_PREFLIGHT=COMPLETE; NO_RESTART_OR_FILESYSTEM_MUTATION\n'
 REMOTE
 exit 0
+fi
+
+if [[ "$mode" == bounded-original-video ]]; then
+  # Control program is from the main checkout. The software bytes came only from
+  # the workflow's exact successful current-dev SHA; no arbitrary source input.
+  remote=$(
+    cat <<'VIDEO_REMOTE_HEAD'
+set -Eeuo pipefail
+umask 077
+[[ $# == 4 && "$1" =~ ^[1-9][0-9]{0,17}$ && "$2" =~ ^[1-9][0-9]{0,17}$ && "$3" =~ ^[a-f0-9]{64}$ && "$4" =~ ^[a-f0-9]{64}$ ]]
+[[ "$(id -un)" == cdnn-deploy ]]
+uid=$(id -u); [[ "$uid" =~ ^[1-9][0-9]*$ ]]
+export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+unit="cdnn-phase30-video-$1-$2.service"
+expected="/user.slice/user-$uid.slice/user@$uid.service/app.slice/$unit"
+cgroup="/sys/fs/cgroup$expected"
+marker="phase30-original-video:$1:$2"
+root= owned=0
+safe_root(){ [[ "$root" =~ ^/tmp/phase30-whole-video-unit-[0-9]+-[0-9]+\.[[:alnum:]]{6}$ && -d "$root" && ! -L "$root" && "$(readlink -f "$root")" == "$root" && "$(stat -c %u "$root")" == "$uid" ]]; }
+cleanup(){
+  result=$?; trap - EXIT HUP INT TERM
+  query_status=0
+  identity=$(timeout --kill-after=1s 4s systemctl --user show "$unit" --property=LoadState,Description,Transient,ControlGroup 2>/dev/null) || query_status=$?
+  load=unknown; while IFS='=' read -r key value; do [[ "$key" != LoadState ]] || load=$value; done <<< "$identity"
+  if [[ "$query_status" != 0 && !( "$query_status" == 4 && "$load" == not-found ) ]]; then printf 'VIDEO_CLEANUP=FAILED; reason=unit-query\n' >&2; exit 1; fi
+  if [[ "$load" != not-found ]]; then
+    [[ "$owned" == 1 ]] || { printf 'VIDEO_CLEANUP=FAILED; reason=foreign-unit\n' >&2; exit 1; }
+    for required in "Description=$marker" 'Transient=yes' "ControlGroup=$expected"; do grep -Fxq "$required" <<< "$identity" || { printf 'VIDEO_CLEANUP=FAILED; reason=unit-identity\n' >&2; exit 1; }; done
+    timeout --kill-after=1s 4s systemctl --user kill --kill-whom=all --signal=SIGKILL "$unit" >/dev/null 2>&1 || true
+    timeout --kill-after=1s 4s systemctl --user stop "$unit" >/dev/null 2>&1 || true
+  fi
+  query_status=0
+  load=$(timeout --kill-after=1s 4s systemctl --user show "$unit" --property=LoadState --value 2>/dev/null) || query_status=$?
+  [[ ( "$query_status" == 0 || "$query_status" == 4 ) && "$load" == not-found ]] || { printf 'VIDEO_CLEANUP=FAILED; reason=unit-not-collected\n' >&2; exit 1; }
+  if [[ -d "$cgroup" ]] && { [[ ! -r "$cgroup/cgroup.events" || ! -r "$cgroup/cgroup.procs" ]] || [[ -n "$(cat "$cgroup/cgroup.procs")" ]] || ! grep -qx 'populated 0' "$cgroup/cgroup.events"; }; then printf 'VIDEO_CLEANUP=FAILED; reason=cgroup-not-empty\n' >&2; exit 1; fi
+  if [[ -n "$root" ]]; then safe_root || { printf 'VIDEO_CLEANUP=FAILED; reason=stage-identity\n' >&2; exit 1; }; rm -rf -- "$root"; [[ ! -e "$root" ]] || exit 1; fi
+  printf 'VIDEO_CLEANUP=PASS; residualProcesses=0; ownedStageRemoved=true\n'
+  exit "$result"
+}
+query_status=0
+load=$(timeout --kill-after=1s 4s systemctl --user show "$unit" --property=LoadState --value 2>/dev/null) || query_status=$?
+[[ ( "$query_status" == 0 || "$query_status" == 4 ) && "$load" == not-found && ! -e "$cgroup" ]] || { printf 'VIDEO_UNIT_COLLISION_OR_UNKNOWN\n' >&2; exit 1; }
+trap cleanup EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+root=$(mktemp -d "/tmp/phase30-whole-video-unit-$1-$2.XXXXXX"); safe_root
+head -c 201326593 > "$root/bundle.tgz"
+[[ "$(stat -c %s "$root/bundle.tgz")" -le 201326592 && "$(sha256sum "$root/bundle.tgz" | cut -d' ' -f1)" == "$3" ]]
+read -r -d '' probe <<'UNIT_VIDEO' || true
+set -Eeuo pipefail
+stage=unit-membership; trap 'printf "VIDEO_STAGE_FAIL=%s\n" "$stage" >&2' ERR
+unit=$1; expected=$2; root=$3; fixture=$4; archive=$5
+[[ "$(cat /proc/self/cgroup)" == "0::$expected" ]]
+cgroup="/sys/fs/cgroup$expected"
+stage=applied-resource-controls
+read -r quota period < "$cgroup/cpu.max"
+[[ "$quota" =~ ^[1-9][0-9]*$ && "$period" =~ ^[1-9][0-9]*$ && "$quota" == "$period" ]]
+[[ "$(cat "$cgroup/memory.max")" == 536870912 && "$(cat "$cgroup/memory.swap.max")" == 0 && "$(cat "$cgroup/pids.max")" == 64 ]]
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+properties=$(timeout --kill-after=1s 2s systemctl --user show "$unit" --property=RuntimeMaxUSec,TimeoutStopUSec,SendSIGKILL,KillMode,NoNewPrivileges,Transient,ControlGroup)
+for required in 'RuntimeMaxUSec=1min' 'TimeoutStopUSec=1s' 'SendSIGKILL=yes' 'KillMode=control-group' 'NoNewPrivileges=yes' 'Transient=yes' "ControlGroup=$expected"; do grep -Fxq "$required" <<< "$properties"; done
+stage=bundle-inventory
+python3 - extract "$root/bundle.tgz" "$root" "$archive" <<'BUNDLE_VALIDATOR'
+VIDEO_REMOTE_HEAD
+    cat "$(dirname "${BASH_SOURCE[0]}")/offline-video-bundle.py"
+    cat <<'VIDEO_REMOTE_TAIL'
+BUNDLE_VALIDATOR
+[[ "$(sha256sum "$root/fixture.json" | cut -d' ' -f1)" == "$fixture" ]]
+stage=original-video
+code=0
+"$root/runtime/node" "$root/harness.cjs" --unit-boundary-init "$root" "$unit" "$fixture" | head -c 65537 > "$root/result.jsonl" || code=$?
+if [[ "$(stat -c %s "$root/result.jsonl")" -le 65536 ]]; then cat "$root/result.jsonl"; else printf 'VIDEO_RESULT_OVERSIZED\n' >&2; exit 1; fi
+[[ "$code" == 0 ]]
+"$root/runtime/node" - "$root/result.jsonl" "$fixture" "$root/unit-boundary.cjs" <<'VIDEO_RESULT'
+const fs=require('node:fs'),a=require('node:assert/strict');
+const lines=fs.readFileSync(process.argv[2],'utf8').trim().split('\n');a.equal(lines.length,1);const r=JSON.parse(lines[0]);
+a.equal(r.kind,'PHASE30_ORIGINAL_BOUNDARY_RESULT');a.equal(r.mode,'whole-boundary');a.equal(r.ok,true);a.equal(r.closed,true);a.equal(r.originalJobClosed,true);a.equal(r.fixtureManifestSha256,process.argv[3]);a.equal(r.resourceAcceptance,'PENDING');
+require(process.argv[4]).assertPositiveBoundary(r);
+a.equal(r.boundaryFacts.scope,'OFFLINE_ORIGINAL_PROCESSOR_ONLY_NOT_HTTP_SQL_PROVIDER_OR_DEPLOYED_ACCEPTANCE');
+VIDEO_RESULT
+peak=UNKNOWN; cpu=UNKNOWN
+if [[ -r "$cgroup/memory.peak" ]]; then read -r value < "$cgroup/memory.peak"; [[ ! "$value" =~ ^[0-9]{1,20}$ ]] || peak=$value; fi
+if [[ -r "$cgroup/cpu.stat" ]]; then value=$(head -c 4096 "$cgroup/cpu.stat" | awk '$1=="usage_usec" && $2~/^[0-9]+$/ {print $2}'); [[ ! "$value" =~ ^[0-9]{1,20}$ ]] || cpu=$value; fi
+printf 'OFFLINE_UNIT_RESOURCE_OBSERVATION memoryPeakBytes=%s cpuUsageUsec=%s scope=WHOLE_UNIT_NOT_API_OR_FFMPEG_EXCLUSIVE\n' "$peak" "$cpu"
+printf 'OFFLINE_VIDEO_UNIT=PASS; deployedAcceptance=NOT_PROVEN\n'
+UNIT_VIDEO
+owned=1
+timeout --kill-after=2s 66s systemd-run --user --wait --pipe --collect --quiet --unit="$unit" --slice=app.slice --description="$marker" \
+  --property=CPUQuota=100% --property=MemoryMax=512M --property=MemorySwapMax=0 --property=TasksMax=64 \
+  --property=RuntimeMaxSec=60s --property=TimeoutStopSec=1s --property=SendSIGKILL=yes --property=KillMode=control-group --property=NoNewPrivileges=yes \
+  /usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+  /bin/bash --noprofile --norc -ceu "$probe" bash "$unit" "$expected" "$root" "$4" "$3"
+VIDEO_REMOTE_TAIL
+  )
+  remote_quoted=${remote//\'/\'\"\'\"\'}
+  printf -v command "/usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C /bin/bash --noprofile --norc -ceu '%s' bash '%s' '%s' '%s' '%s'" "$remote_quoted" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$PREFLIGHT_BUNDLE_TAR_SHA256" "$PREFLIGHT_FIXTURE_MANIFEST_SHA256"
+  printf 'OFFLINE_VIDEO_SOURCE=%s; successfulDevPushCI=%s\n' "$PREFLIGHT_DEV_SHA" "$PREFLIGHT_CI_RUN_ID"
+  timeout --signal=TERM --kill-after=5s 180s ssh -i "$scratch/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$scratch/known_hosts" "$CDNN_SSH_USER@$CDNN_SSH_HOST" "$command" < "$PREFLIGHT_BUNDLE_TAR"
+  exit 0
 fi
 
 # This opt-in mode creates one bounded transient user unit. It is not read-only.
