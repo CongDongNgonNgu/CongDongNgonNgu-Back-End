@@ -6,7 +6,7 @@ function denied(args,extra={}){return spawnSync(bash,['--noprofile','--norc',scr
 test('dispatch defaults to unchanged read-only and exposes only the two explicit bounded modes',()=>{const workflow=fs.readFileSync(path.join(__dirname,'../../.github/workflows/vps-readonly-preflight.yml'),'utf8');assert.match(workflow,/default: read-only/);assert.match(workflow,/type: choice/);assert.match(workflow,/bounded-resource-namespace/);assert.match(workflow,/bounded-original-video/);});
 test('unknown modes and extra arguments reject before credentials or SSH',()=>{for(const args of [['unknown'],['read-only','extra'],['bounded-resource-namespace; id'],['--command=id']]){const r=denied(args);assert.equal(r.status,2,r.stderr);assert.match(r.stderr,/PREFLIGHT_MODE_INVALID/);assert.equal(r.stdout,'');}});
 test('transient mode accepts only bounded positive decimal GitHub run identity before credentials',()=>{for(const value of ['', '0','01','-1','../1','1;id','1\n2','1'.repeat(20)]){const r=denied(['bounded-resource-namespace'],{GITHUB_RUN_ID:value,GITHUB_RUN_ATTEMPT:'1'});assert.equal(r.status,2,r.stderr);assert.match(r.stderr,/PREFLIGHT_RUN_ID_INVALID/);}});
-test('fixed transient execution retains all requested limits and no privileged fallback',()=>{const t=source();for(const property of ['CPUQuota=100%','MemoryMax=512M','MemorySwapMax=0','TasksMax=64','RuntimeMaxSec=10s','TimeoutStopSec=1s','SendSIGKILL=yes','KillMode=control-group','NoNewPrivileges=yes'])assert.ok(t.includes(property),property);assert.match(t,/--user/);assert.match(t,/--collect/);assert.doesNotMatch(t,/\bsudo\b|--privileged|unshare[^\n]*\|\| true/);});
+test('fixed transient execution retains all requested limits and no privileged fallback',()=>{const t=source();for(const property of ['CPUQuota=100%','MemoryMax=512M','MemorySwapMax=0','TasksMax=64','RuntimeMaxSec=10s','TimeoutStopSec=1s','SendSIGKILL=yes','KillMode=control-group','NoNewPrivileges=yes'])assert.ok(t.includes(property),property);assert.match(t,/--user/);assert.match(t,/--collect/);assert.doesNotMatch(t.replace(/# BEGIN READONLY ISOLATION PERMISSION[\s\S]*?# END READONLY ISOLATION PERMISSION/g,''),/\bsudo\b|--privileged|unshare[^\n]*\|\| true/);});
 
 test('the original read-only payload remains byte-equivalent outside the added Docker block',()=>{
   const raw=source().split("<<'REMOTE'\n")[1].split('\nREMOTE')[0],start=raw.indexOf('// BEGIN READONLY DOCKER FEASIBILITY\n'),end=raw.indexOf('// END READONLY DOCKER FEASIBILITY\n');
@@ -133,4 +133,26 @@ test('complete preflight shell parses without executing any remote program',()=>
 test('Docker never loads an existing or metadata-inaccessible configuration path',()=>{
  for(const scenario of [{configExists:true},{configError:{code:'EACCES'}},{configError:{code:'ELOOP'}}]){const f=dockerFacts(scenario);assert.equal(f.calls.length,1);assert.equal(f.result.status,'NOT_ASSESSED');}
  const absent=dockerFacts({configError:{code:'ENOENT'}});assert.equal(absent.calls.length,2);assert.equal(absent.result.status,'ASSESSED');
+});
+
+function isolationPermission(error){
+ const block=source().split("<<'ISOLATION_PERMISSION_REMOTE'\n")[1]?.split('\nISOLATION_PERMISSION_REMOTE')[0];
+ assert.ok(block);const calls=[],logs=[];
+ vm.runInNewContext(block,{require:name=>{assert.equal(name,'node:child_process');return {execFileSync:(file,args,options)=>{calls.push({file,args:[...args],options});if(error)throw error;return undefined;}};},console:{log:x=>logs.push(JSON.parse(x))}});
+ return {calls,result:logs[0].readonlyIsolatedTestPermission};
+}
+test('isolation permission lookup lists one fixed candidate without starting privileged software or leaking output',()=>{
+ const {calls,result}=isolationPermission();assert.equal(calls.length,1);
+ assert.equal(calls[0].file,'/usr/bin/sudo');assert.deepEqual(calls[0].args.slice(0,4),['-n','-l','--','/usr/bin/systemd-run']);
+ assert.equal(calls[0].args.at(-1),'/usr/bin/true');
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[0].options.stdio)),['ignore','ignore','ignore']);
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[0].options.env)),{PATH:'/usr/bin:/bin',LANG:'C',LC_ALL:'C'});
+ assert.equal(calls[0].options.timeout,5000);assert.equal(calls[0].options.killSignal,'SIGKILL');
+ assert.equal(result.status,'ALLOWED_CANDIDATE_ONLY');assert.equal(result.createdUnit,false);assert.equal(result.executedPrivilegedCommand,false);
+});
+test('denied, interactive and unknown permission lookups never become isolation proof or disclose command output',()=>{
+ for(const error of [{status:1,stderr:'PRIVATE'},{status:2,stdout:'PRIVATE'},{code:'ETIMEDOUT'},{code:'ENOENT'}]){
+  const f=isolationPermission(error);assert.equal(f.result.status,error.status===1?'DENIED_OR_REQUIRES_INTERACTION':'UNAVAILABLE');
+  assert.equal(f.result.changedConfiguration,false);assert.doesNotMatch(JSON.stringify(f.result),/PRIVATE/);
+ }
 });
