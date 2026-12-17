@@ -193,7 +193,7 @@ export function validateEnvironment(
     }
     result.REDIS_URL = redisUrl;
   }
-  return Object.assign(result, buildAuthEnvironment(input, environment));
+  return Object.assign(result, buildAuthEnvironment(input, environment, result.ATTACHMENTS.enabled));
 }
 
 function readEnvironment(value: unknown): RuntimeEnvironment {
@@ -404,11 +404,12 @@ export interface ValidatedEnvironment {
 function buildAuthEnvironment(
   input: Record<string, unknown>,
   environment: RuntimeEnvironment,
+  persistentIdentityRequired: boolean,
 ): Pick<
   ValidatedEnvironment,
   'AUTH_PERSISTENCE' | 'AUTH_ACCESS_TTL_SECONDS' | 'AUTH_REFRESH_TTL_SECONDS' | 'AUTH_OAUTH_PROVIDERS'
 > {
-  const persistence = readAuthPersistenceValue(input.AUTH_PERSISTENCE, environment);
+  const persistence = readAuthPersistenceValue(input.AUTH_PERSISTENCE, environment, persistentIdentityRequired);
   const accessTtlSeconds = readAuthDuration(input.AUTH_ACCESS_TTL_SECONDS, 'AUTH_ACCESS_TTL_SECONDS', 60, 3600, 900);
   const refreshTtlSeconds = readAuthDuration(input.AUTH_REFRESH_TTL_SECONDS, 'AUTH_REFRESH_TTL_SECONDS', 86400, 7776000, 2592000);
   const providers = {
@@ -444,13 +445,18 @@ function buildAuthEnvironment(
   };
 }
 
-function readAuthPersistenceValue(value: unknown, environment: RuntimeEnvironment): AuthPersistence {
-  const persistence = optionalString(value) ?? (environment === 'test' ? 'memory' : 'postgres');
+function readAuthPersistenceValue(value: unknown, environment: RuntimeEnvironment, persistentIdentityRequired: boolean): AuthPersistence {
+  // Attachment ownership references users in this same database. Select the
+  // matching identity store automatically, without an extra opt-in variable.
+  const persistence = optionalString(value) ?? (environment === 'test' && !persistentIdentityRequired ? 'memory' : 'postgres');
   if (persistence !== 'postgres' && persistence !== 'memory') {
     throw new Error('AUTH_PERSISTENCE must be postgres or memory');
   }
   if (environment === 'production' && persistence === 'memory') {
     throw new Error('AUTH_PERSISTENCE=memory is not allowed in production');
+  }
+  if (persistentIdentityRequired && persistence === 'memory') {
+    throw new Error('Enabled attachments require database-backed identity; remove the memory override');
   }
   return persistence;
 }
