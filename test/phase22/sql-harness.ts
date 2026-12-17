@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -108,7 +109,7 @@ export class SqlHarness {
         if (!/^phase22_test_[a-f0-9]{32}$/.test(this.schema)) throw new Error('Unsafe cleanup schema');
         await this.admin.query('DROP SCHEMA IF EXISTS "' + this.schema + '" CASCADE');
         const remaining = await this.admin.query('SELECT 1 FROM pg_namespace WHERE nspname=$1', [this.schema]);
-        expect(remaining.rowCount).toBe(0);
+        assert.equal(remaining.rowCount,0);
       } finally { await this.admin.end(); }
     }
   }

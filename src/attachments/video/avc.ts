@@ -81,7 +81,8 @@ export function inspectAvcSample(bytes: Buffer, config: AvcConfig): { seiUnits: 
     } else if (type === 9) { content((nal[0] & 0x60) === 0); const bits = new Bits(rbsp(nal)); bits.read(3); bits.trailing(); }
     else {
       if (type === 5) { content((nal[0] & 0x60) !== 0); keyframe = true; }
-      const bits = new Bits(rbsp(nal)); bits.ue(3599); content([0, 2, 5, 7].includes(bits.ue(9))); content(bits.ue(255) === config.ppsId); slices++;
+      // These three accepted Exp-Golomb fields occupy at most 47 bits; RBSP still scans every payload byte.
+      const bits = new Bits(rbsp(nal, 6)); bits.ue(3599); content([0, 2, 5, 7].includes(bits.ue(9))); content(bits.ue(255) === config.ppsId); slices++;
       // Compressed macroblock syntax is deliberately delegated to mandatory fatal full native decoding.
     }
   }

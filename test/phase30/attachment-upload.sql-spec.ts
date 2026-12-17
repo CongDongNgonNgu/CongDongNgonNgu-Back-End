@@ -52,10 +52,11 @@ describe('Phase30 fenced upload reception',()=>{
  it('rechecks current actor authorization at source claim and pending promotion',async()=>{const id=await draft(),fence=await tx(c=>uploads.beginUpload(c,actor,id));await db.pool.query("UPDATE users SET status='DISABLED' WHERE id=$1",[actor]);await expect(tx(c=>uploads.prepareSource(c,actor,fence,bytes))).rejects.toThrow();expect((await db.pool.query('SELECT count(*)::int n FROM attachment_objects')).rows[0].n).toBe(0);});
 
  async function completed(){const id=await draft(),{fence,claim}=await received(id);await tx(c=>uploads.markPending(c,actor,fence,claim.objectId));return {id,sourceId:claim.objectId};}
- it('admits one completed-body replay, denies expired-lease takeover, and changes neither state nor objects',async()=>{
+ it.each([false,true])('admits one completed-body replay, denies expired-lease takeover, and changes neither state nor objects (planned=%s)',async(planned)=>{
   const {id}=await completed(),before=(await db.pool.query('SELECT state,version,lease_owner FROM attachments WHERE id=$1',[id])).rows[0];
-  const outcomes=await Promise.allSettled([tx(c=>uploads.beginReplay(c,actor,id)),tx(c=>uploads.beginReplay(c,actor,id))]);expect(outcomes.filter(r=>r.status==='fulfilled')).toHaveLength(1);
+  const owners=[randomUUID(),randomUUID()];const outcomes=await Promise.allSettled(owners.map(owner=>tx(c=>planned?uploads.beginReplay(c,actor,id,{owner}):uploads.beginReplay(c,actor,id))));expect(outcomes.filter(r=>r.status==='fulfilled')).toHaveLength(1);
   const replay=(outcomes.find(r=>r.status==='fulfilled') as PromiseFulfilledResult<Awaited<ReturnType<AttachmentUploadLedger['beginReplay']>>>).value;
+  if(planned)expect(owners).toContain(replay.owner);expect((await db.pool.query('SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1',[id])).rows).toEqual([{owner:replay.owner}]);
   await db.pool.query("UPDATE attachment_upload_replay_leases SET expires_at=clock_timestamp()-interval '1 second' WHERE attachment_id=$1",[id]);await expect(tx(c=>uploads.beginReplay(c,actor,id))).rejects.toThrow();
   await expect(tx(c=>uploads.verifyCompletedSource(c,actor,id,bytes))).resolves.toEqual({state:'PENDING'});
   expect((await db.pool.query('SELECT state,version,lease_owner FROM attachments WHERE id=$1',[id])).rows[0]).toEqual(before);expect((await db.pool.query('SELECT count(*)::int n FROM attachment_objects WHERE attachment_id=$1',[id])).rows[0].n).toBe(1);

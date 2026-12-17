@@ -52,6 +52,19 @@ describe('community post API', () => {
       .expect(400);
   });
 
+  it('rejects invalid or disabled attachment binding before creating a post and preserves empty sets', async () => {
+    const user = await createUser(identity, 'community-attachment-gates@example.com', 'Attachment Gate');
+    const token = await accessFor(sessions, user), body = {postType:'DISCUSSION',languageCode:'en',content:'Synthetic attachment boundary'};
+    for (const attachmentIds of [null, ['not-a-uuid'], ['00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000001']]) {
+      await request(app.getHttpServer()).post('/api/v1/community/posts').set('Authorization','Bearer '+token).send({...body,attachmentIds}).expect(400);
+    }
+    const denied=await request(app.getHttpServer()).post('/api/v1/community/posts').set('Authorization','Bearer '+token).send({...body,attachmentIds:['00000000-0000-4000-8000-000000000001']}).expect(503);
+    expect(denied.body.error.code).toBe('ATTACHMENTS_UNAVAILABLE');
+    const legacy=await request(app.getHttpServer()).post('/api/v1/community/posts').set('Authorization','Bearer '+token).send({...body,attachmentIds:[]}).expect(201);
+    expect(legacy.body.data.content).toBe(body.content);expect(legacy.body.data.attachments).toBeUndefined();
+    await request(app.getHttpServer()).get('/api/v1/community/posts').set('Authorization','Bearer invalid').expect(401);
+  });
+
   it('creates every documented post type through the same learning-oriented contract', async () => {
     const user = await createUser(identity, 'community-types@example.com', 'Type Test');
     const accessToken = await accessFor(sessions, user);

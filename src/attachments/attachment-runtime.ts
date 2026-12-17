@@ -1,3 +1,9 @@
+import {isCanonicalAttachmentR2Target} from './storage/canonical-r2-target';
+import type {ControlledCompletedUploadReplayContext} from './test-admission/controlled-completed-upload-replay';
+import type {ControlledFinalizeStatusContext} from './test-admission/controlled-finalize-status';
+import type {ControlledTextFinalizationContext,ControlledImageFinalizationContext,ControlledVideoFinalizationContext} from './test-admission/controlled-text-finalize';
+import type{ControlledSourceUploadContext}from'./test-admission/controlled-source-upload';
+import type {ControlledInitiationContext} from './initiation/controlled-initiation.port';
 import {Logger,type OnModuleInit,type OnModuleDestroy} from '@nestjs/common';
 import type {ConfigService} from '@nestjs/config';
 import {Pool} from 'pg';import {join} from 'node:path';
@@ -31,7 +37,7 @@ export class AttachmentRuntime implements AttachmentHttpApplication,OnModuleInit
   if(config.get('providers.storage')!=='r2')throw new AttachmentInitiationUnavailable();
   const endpoint=config.get<string>('providers.storageApiUrl'),bucket=config.get<string>('providers.storageBucket'),accessKeyId=config.get<string>('providers.storageAccessKeyId'),secretAccessKey=config.get<string>('providers.storageSecretAccessKey'),url=config.get<string>('database.url');
   let storageEndpoint:URL;try{storageEndpoint=new URL(endpoint??'');}catch{throw new AttachmentInitiationUnavailable();}
-  if(storageEndpoint.origin!=='https://4f351f7ca844a641384440a09b1b2ba0.r2.cloudflarestorage.com'||storageEndpoint.pathname!=='/'||storageEndpoint.search||storageEndpoint.hash||storageEndpoint.username||storageEndpoint.password||bucket!=='congdongngonngu'||!accessKeyId||!secretAccessKey||!url)throw new AttachmentInitiationUnavailable();
+  if(!isCanonicalAttachmentR2Target(storageEndpoint,bucket)||!accessKeyId||!secretAccessKey||!url)throw new AttachmentInitiationUnavailable();
   // The exact approved TEST database guard is shared with the isolated proof
   // runner. This composition cannot silently activate a production database.
   const {validatedTestTarget}=require('../../scripts/phase30-sql-target.cjs');validatedTestTarget(url);
@@ -62,13 +68,13 @@ export class AttachmentRuntime implements AttachmentHttpApplication,OnModuleInit
   if(!this.ready||this.stopped||!this.capabilities.enabled)throw new AttachmentInitiationUnavailable();
   const promise=work();this.active.add(promise);try{return await promise;}finally{this.active.delete(promise);const now=Date.now();if(!this.stopped&&now-this.lastKick>=L.cleanupIntervalMs){this.lastKick=now;this.cleanup!.kick();void this.putRecovery?.run().catch(()=>this.logger.warn('ATTACHMENT_RECOVERY_UNAVAILABLE'));}}
  }
- initiate(refresh:()=>Promise<string|null>,input:unknown){return this.run(()=>this.reads!.initiate(refresh,this.initiation!,input));}
- metadata(...args:Parameters<AttachmentReadService['metadata']>){return this.run(()=>this.reads!.metadata(...args));}
+ initiate(refresh:()=>Promise<string|null>,input:unknown,context?:ControlledInitiationContext){if(arguments.length>=3)throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.initiate(refresh,this.initiation!,input));}
+ metadata(...args:Parameters<AttachmentReadService['metadata']>){if(args.length>=4)throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.metadata(...args));}
  patchMetadata(...args:Parameters<AttachmentReadService['patchMetadata']>){return this.run(()=>this.reads!.patchMetadata(...args));}
  delete(...args:Parameters<AttachmentReadService['delete']>){return this.run(()=>this.reads!.delete(...args));}
- read(...args:Parameters<AttachmentReadService['read']>){return this.run(()=>this.reads!.read(args[0],args[1],args[2],{...args[3],signal:args[3]?.signal?AbortSignal.any([args[3].signal,this.abort.signal]):this.abort.signal}));}
- upload(input:Parameters<AttachmentUploadService['upload']>[0]){return this.run(()=>this.uploads!.upload({...input,signal:input.signal?AbortSignal.any([input.signal,this.abort.signal]):this.abort.signal}));}
- finalize(input:Parameters<AttachmentFinalizeService['finalize']>[0]){return this.run(()=>this.finalizer!.finalize({...input,signal:input.signal?AbortSignal.any([input.signal,this.abort.signal]):this.abort.signal}));}
+ read(...args:Parameters<AttachmentReadService['read']>){if(args[3]&&Object.prototype.hasOwnProperty.call(args[3],'controlled'))throw new AttachmentInitiationUnavailable();return this.run(()=>this.reads!.read(args[0],args[1],args[2],{...args[3],signal:args[3]?.signal?AbortSignal.any([args[3].signal,this.abort.signal]):this.abort.signal}));}
+ upload(input:Parameters<AttachmentUploadService['upload']>[0],context?:ControlledSourceUploadContext|ControlledCompletedUploadReplayContext){if(arguments.length>=2)throw new AttachmentInitiationUnavailable();return this.run(()=>this.uploads!.upload({...input,signal:input.signal?AbortSignal.any([input.signal,this.abort.signal]):this.abort.signal}));}
+ finalize(input:Parameters<AttachmentFinalizeService['finalize']>[0],_context?:ControlledTextFinalizationContext|ControlledImageFinalizationContext|ControlledVideoFinalizationContext|ControlledFinalizeStatusContext){if(arguments.length>=2)throw new AttachmentInitiationUnavailable();return this.run(()=>this.finalizer!.finalize({...input,signal:input.signal?AbortSignal.any([input.signal,this.abort.signal]):this.abort.signal}));}
  onModuleDestroy():Promise<void>{if(!this.teardown)this.teardown=this.destroy();return this.teardown;}
  private async destroy():Promise<void>{
   this.stopped=true;this.ready=false;this.abort.abort();if(this.orphanTimer)clearInterval(this.orphanTimer);

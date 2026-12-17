@@ -1,5 +1,5 @@
 ﻿import {randomUUID} from 'node:crypto';
-import type {PoolClient} from 'pg';
+import type {SqlClient} from "../../common/sql.port";
 import {ATTACHMENT_LIMITS as L} from '../attachment-policy';
 import {AttachmentQuotaLedger} from '../attachment-quota-ledger';
 import {AttachmentObjectLedger,type AttachmentPutClaim} from '../attachment-object-ledger';
@@ -34,7 +34,7 @@ function intent(row:Row):AttachmentDraftIntent {
  */
 export class AttachmentUploadLedger {
  constructor(private readonly quotas=new AttachmentQuotaLedger(),private readonly objects=new AttachmentObjectLedger()){}
- private async locked(client:PoolClient,actor:string,id:string):Promise<Row>{
+ private async locked(client:SqlClient,actor:string,id:string):Promise<Row>{
   uuid(actor);uuid(id);
   const candidate=(await client.query<Row>('SELECT * FROM attachments WHERE id=$1 AND uploader_id=$2',[id,actor])).rows[0];
   if(!candidate)throw opaqueAttachmentAuthorizationError();
@@ -48,7 +48,7 @@ export class AttachmentUploadLedger {
   uuid(fence.leaseOwner);
   if(row.state!=='UPLOADING'||!row.lease_valid||row.lease_owner!==fence.leaseOwner||!Number.isSafeInteger(fence.attachmentVersion)||Number(row.version)!==fence.attachmentVersion||Number(row.expected_bytes)!==fence.expectedBytes)conflict();
  }
- async beginUpload(client:PoolClient,actor:string,attachmentId:string):Promise<AttachmentUploadFence>{
+ async beginUpload(client:SqlClient,actor:string,attachmentId:string,plannedOwner?:string):Promise<AttachmentUploadFence>{
   const row=await this.locked(client,actor,attachmentId);
   // Expiry alone cannot establish that the previous raw intake has stopped.
   // Failed/expired producers must interrupt and settle before a new initiation.
@@ -57,32 +57,37 @@ export class AttachmentUploadLedger {
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND status<>'DELETED' LIMIT 1",[attachmentId])).rowCount)return conflict();
   if(row.upload_slot_held||row.pending_slot_held)return conflict();
   if(row.state==='TEMPORARY')await this.quotas.changeCapacity(client,actor,{uploadDelta:1});
-  const leaseOwner=randomUUID();
+  if(plannedOwner!==undefined)uuid(plannedOwner);const leaseOwner=plannedOwner??randomUUID();
   const next=(await client.query<{version:string}>(`UPDATE attachments SET state='UPLOADING',upload_slot_held=true,version=version+1,lease_owner=$2,lease_expires_at=clock_timestamp()+$3*interval '1 millisecond',updated_at=clock_timestamp() WHERE id=$1 RETURNING version`,[attachmentId,leaseOwner,L.uploadLeaseMs])).rows[0];
   return {attachmentId,attachmentVersion:Number(next.version),leaseOwner,expectedBytes:Number(row.expected_bytes)};
  }
  /** Commit durable completed-body intake admission before accepting any bytes.
   * This lease is independent of processing and never stolen on expiry. */
- async beginReplay(client:PoolClient,actor:string,attachmentId:string):Promise<AttachmentReplayFence>{
+ async beginReplay(client:SqlClient,actor:string,attachmentId:string,planned?:{owner:string}):Promise<AttachmentReplayFence>{
+  let plannedOwner:string|undefined;
+  if(arguments.length>=4){
+   if(!planned||typeof planned!=='object'||Array.isArray(planned)||![Object.prototype,null].includes(Object.getPrototypeOf(planned))||Reflect.ownKeys(planned).length!==1)return conflict();
+   const field=Object.getOwnPropertyDescriptor(planned,'owner');if(!field||!field.enumerable||!('value'in field)||typeof field.value!=='string')return conflict();uuid(field.value);plannedOwner=field.value;
+  }
   const row=await this.locked(client,actor,attachmentId);
   if(!['PENDING','READY'].includes(row.state)||!row.source_object_id||row.upload_slot_held)return conflict();
   const source=(await client.query<{byte_count:string;put_claim:string|null;put_settled_at:Date|null;put_uncertain:boolean;etag:string|null;sha256:string}>(`SELECT byte_count,put_claim,put_settled_at,put_uncertain,etag,sha256 FROM attachment_objects WHERE attachment_id=$1 AND id=$2 AND variant='source' FOR UPDATE`,[row.id,row.source_object_id])).rows[0];
   if(!source||Number(source.byte_count)!==Number(row.expected_bytes)||!source.put_claim||!source.put_settled_at||source.put_uncertain||!source.etag||!/^[a-f0-9]{64}$/.test(source.sha256))return conflict();
   if((await client.query('SELECT owner FROM attachment_upload_replay_leases WHERE attachment_id=$1 FOR UPDATE',[row.id])).rowCount)return conflict();
   await this.quotas.changeCapacity(client,actor,{uploadDelta:1});
-  const owner=randomUUID();
+  const owner=plannedOwner??randomUUID();
   await client.query(`INSERT INTO attachment_upload_replay_leases(attachment_id,owner,expires_at) VALUES($1,$2,clock_timestamp()+$3*interval '1 millisecond')`,[row.id,owner,L.uploadLeaseMs]);
   return {attachmentId:row.id,owner,expectedBytes:Number(row.expected_bytes)};
  }
- async prepareSource(client:PoolClient,actor:string,fence:AttachmentUploadFence,received:AttachmentReceivedBytes):Promise<AttachmentPutClaim>{
+ async prepareSource(client:SqlClient,actor:string,fence:AttachmentUploadFence,received:AttachmentReceivedBytes,planned?:{objectId:string;attemptId:string;claimId:string}):Promise<AttachmentPutClaim>{
   const row=await this.locked(client,actor,fence.attachmentId);this.fence(row,fence);
   if(!Number.isSafeInteger(received.sizeBytes)||received.sizeBytes!==Number(row.expected_bytes)||!/^[a-f0-9]{64}$/.test(received.sha256))throw new AttachmentUploadStateError('INTEGRITY');
   if((await client.query("SELECT 1 FROM attachment_objects WHERE attachment_id=$1 AND status<>'DELETED' LIMIT 1",[row.id])).rowCount)return conflict();
-  const objectId=randomUUID(),attemptId=randomUUID();
+  if(planned)[planned.objectId,planned.attemptId,planned.claimId].forEach(uuid);const objectId=planned?.objectId??randomUUID(),attemptId=planned?.attemptId??randomUUID();
   await client.query(`INSERT INTO attachment_objects(id,attachment_id,attempt_id,variant,sha256,byte_count,content_type) VALUES($1,$2,$3,'source',$4,$5,'application/octet-stream')`,[objectId,row.id,attemptId,received.sha256,received.sizeBytes]);
-  return this.objects.claimPut(client,row.id,objectId,fence,randomUUID());
+  return this.objects.claimPut(client,row.id,objectId,fence,planned?.claimId??randomUUID());
  }
- async markPending(client:PoolClient,actor:string,fence:AttachmentUploadFence,objectId:string):Promise<{state:'PENDING'}>{
+ async markPending(client:SqlClient,actor:string,fence:AttachmentUploadFence,objectId:string):Promise<{state:'PENDING'}>{
   const row=await this.locked(client,actor,fence.attachmentId);uuid(objectId);
   const source=(await client.query<{byte_count:string;status:string;put_uncertain:boolean;put_settled_at:Date|null;etag:string|null}>(`SELECT byte_count,status,put_uncertain,put_settled_at,etag FROM attachment_objects WHERE attachment_id=$1 AND id=$2 AND variant='source' FOR UPDATE`,[row.id,objectId])).rows[0];
   if(!source||Number(source.byte_count)!==Number(row.expected_bytes)||source.status!=='WRITTEN'||source.put_uncertain||!source.put_settled_at||!source.etag)return conflict();
@@ -93,7 +98,7 @@ export class AttachmentUploadLedger {
   await client.query(`UPDATE attachments SET state='PENDING',upload_slot_held=false,pending_slot_held=true,source_object_id=$2,version=version+1,lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=$1`,[row.id,objectId]);
   return {state:'PENDING'};
  }
- async verifyCompletedSource(client:PoolClient,actor:string,attachmentId:string,received:AttachmentReceivedBytes):Promise<{state:'PENDING'|'READY'}>{
+ async verifyCompletedSource(client:SqlClient,actor:string,attachmentId:string,received:AttachmentReceivedBytes):Promise<{state:'PENDING'|'READY'}>{
   const row=await this.locked(client,actor,attachmentId);
   if(!['PENDING','READY'].includes(row.state))return conflict();
   if(!Number.isSafeInteger(received.sizeBytes)||received.sizeBytes!==Number(row.expected_bytes)||!/^[a-f0-9]{64}$/.test(received.sha256))throw new AttachmentUploadStateError('INTEGRITY');

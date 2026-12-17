@@ -51,12 +51,13 @@ export const STUDY_GROUP_POOL = 'STUDY_GROUP_POOL';
     },
     {
       provide: StudyGroupService,
-      inject: [STUDY_GROUP_POOL, MessageContextResolver, GroupSyncCursor],
+      inject: [STUDY_GROUP_POOL, MessageContextResolver, GroupSyncCursor, ConfigService],
       useFactory: (
         pool: Pool,
         contexts: MessageContextResolver,
         cursors: GroupSyncCursor,
-      ) => new StudyGroupService(pool, contexts, cursors),
+        config: ConfigService,
+      ) => new StudyGroupService(pool, contexts, cursors, config.get('attachments')),
     },
   ],
   exports: [StudyGroupService],

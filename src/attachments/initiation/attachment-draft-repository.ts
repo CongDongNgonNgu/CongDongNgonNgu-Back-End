@@ -1,4 +1,4 @@
-﻿import type { PoolClient } from "pg";
+﻿import type { SqlClient } from "../../common/sql.port";
 import {
   authorizeDraftScope,
   opaqueAttachmentAuthorizationError,
@@ -90,7 +90,7 @@ const deny = (): never => {
 /** Caller owns READ COMMITTED transaction. The first unlocked query grants no
  * access; domain locks and fresh generation precede the attachment row lock. */
 export async function lockAuthorizedDraft(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   id: string,
 ): Promise<DraftRow> {
@@ -118,7 +118,7 @@ export async function lockAuthorizedDraft(
   return row;
 }
 export async function readDraftStatus(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   id: string,
 ): Promise<AttachmentDraftStatus> {
@@ -154,7 +154,7 @@ export function parseDraftMetadata(input: unknown): {
   };
 }
 export async function patchDraftMetadata(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   id: string,
   input: unknown,

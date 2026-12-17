@@ -1,4 +1,4 @@
-import type {Pool} from 'pg';
+import type {SqlPool} from "../../common/sql.port";
 import {transaction} from '../../study-groups/study-group.store';
 import {ATTACHMENT_LIMITS as L} from '../attachment-policy';
 import {AttachmentLifecycleLedger} from '../lifecycle/attachment-lifecycle-ledger';
@@ -11,7 +11,7 @@ const constraints='phase30_source_identity,phase30_normalized_identity,phase30_t
  * The complete exact graph counts against the caller's shared awake batch budget.
  */
 export class AttachmentTerminalPurge {
- constructor(private readonly pool:Pool,private readonly lifecycle=new AttachmentLifecycleLedger()){}
+ constructor(private readonly pool:SqlPool,private readonly lifecycle=new AttachmentLifecycleLedger()){}
  async purgeOne(id:string,budget:number=L.cleanupBatch):Promise<TerminalPurgeResult>{
   if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id)||!Number.isSafeInteger(budget)||budget<1||budget>L.cleanupBatch)return invalid();
   return transaction(this.pool,async c=>{

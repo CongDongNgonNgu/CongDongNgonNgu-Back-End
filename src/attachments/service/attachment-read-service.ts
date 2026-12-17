@@ -1,10 +1,15 @@
-﻿import type { Pool } from "pg";
+import type {ControlledDeleteContext} from "../test-admission/controlled-attachment-reads";
+import {ControlledAttachmentReads,type ControlledMetadataContext,type ControlledReadContext} from "../test-admission/controlled-attachment-reads";
+import type {TransferObservedAttachmentStorage} from "../storage/attachment-storage.port";
+import type { ControlledInitiationContext } from "../initiation/controlled-initiation.port";
+﻿import type { SqlPool } from "../../common/sql.port";
 import type { Readable } from "node:stream";
 import { SessionFailure } from "../../auth/session/session.service";
 import { transaction } from "../../study-groups/study-group.store";
 import { AttachmentQuotaLedger } from "../attachment-quota-ledger";
 import {
   admitAttachmentRead,
+  type AttachmentReadConstraint,
   selectAttachmentMetadata,
 } from "../access/attachment-access";
 import {
@@ -26,7 +31,10 @@ import {
 /** Internal existing-session refresh. Supplied invalid credentials MUST reject;
  * null means genuinely anonymous. No fallback/catch converts failure to null. */
 export type RefreshAttachmentIdentity = () => Promise<string | null>;
-interface ReadOptions {
+export interface ReadOptions {
+  controlled?:ControlledReadContext;
+  /** Internal only; no controller request field maps to this constraint. */
+  constraint?: AttachmentReadConstraint;
   variant?: "normalized" | "thumbnail";
   range?: string;
   trustedIpHash?: string;
@@ -43,10 +51,11 @@ export interface AttachmentReadResponse {
  * this service; no URLs or source-byte fallback are returned. */
 export class AttachmentReadService {
   constructor(
-    private readonly pool: Pool,
+    private readonly pool: SqlPool,
     private readonly storage: AttachmentStorage,
     private readonly quotas = new AttachmentQuotaLedger(),
     private readonly lifecycle = new AttachmentLifecycleLedger(),
+    private readonly controlled?:ControlledAttachmentReads,
   ) {}
   private async actor(
     refresh: RefreshAttachmentIdentity,
@@ -81,8 +90,11 @@ export class AttachmentReadService {
     refresh: RefreshAttachmentIdentity,
     id: string,
     trustedIpHash?: string,
+    context?:ControlledMetadataContext,
+    signal?:AbortSignal,
   ): Promise<AttachmentDraftStatus> {
-    const actor = await this.actor(refresh);
+    if(arguments.length>=4){if(!this.controlled?.ownsMetadata(context))throw new AttachmentStorageError("UNAVAILABLE");return this.controlled.runMetadata(context,id,{refresh:()=>this.actor(refresh,true),rate:(c,actor)=>this.quotas.consumeRead(c,actor,trustedIpHash),select:(c,actor)=>selectAttachmentMetadata(c,actor,id)},signal);}
+    const actor = await this.actor(refresh, true);
     await this.readRate(actor, trustedIpHash);
     return transaction(this.pool, (c) =>
       selectAttachmentMetadata(c, actor, id),
@@ -101,7 +113,9 @@ export class AttachmentReadService {
   async delete(
     refresh: RefreshAttachmentIdentity,
     id: string,
+    context?: ControlledDeleteContext,
   ): Promise<{ state: "DELETED" }> {
+    if(arguments.length>=3){if(!this.controlled?.ownsDelete(context))throw new AttachmentStorageError("UNAVAILABLE");return this.controlled.runDelete(context,id,{refresh:()=>this.actor(refresh,true),remove:(c,actor,source)=>this.lifecycle.deleteOwnedUnbound(c,actor,id,source)});}
     const actor = (await this.actor(refresh, true))!;
     return transaction(this.pool, (c) =>
       this.lifecycle.deleteOwned(c, actor, id),
@@ -111,16 +125,40 @@ export class AttachmentReadService {
     refresh: RefreshAttachmentIdentity,
     repository: AttachmentInitiationRepository,
     input: unknown,
+    context?: ControlledInitiationContext,
   ): Promise<AttachmentDraftStatus> {
-    const actor = (await this.actor(refresh, true))!,
-      created = await repository.initiate(actor, input);
+    const actor = (await this.actor(refresh, true))!;
+    const reauthorize = async () => {
+      const current = await this.actor(refresh, true);
+      if (current !== actor) throw new SessionFailure("AUTH_UNAUTHORIZED");
+    };
+    if (arguments.length >= 4) {
+      let refreshFailure: SessionFailure | undefined;
+      try {
+        return await repository.initiateProjected(actor, input, context!, {
+          refresh: async () => {
+            try {
+              await reauthorize();
+            } catch (error) {
+              if (error instanceof SessionFailure) refreshFailure = error;
+              throw error;
+            }
+          },
+          rate: (client) => this.quotas.consumeRead(client, actor),
+          select: (client, id) => selectAttachmentMetadata(client, actor, id),
+        });
+      } catch (error) {
+        if (refreshFailure) throw refreshFailure;
+        throw error;
+      }
+    }
+    const created = await repository.initiate(actor, input);
     // Every replay, including bound history, receives fresh exact-parent metadata
     // authorization. An internal replay reference never becomes an API projection.
     return this.metadata(
       async () => {
-        const current = await this.actor(refresh, true);
-        if (current !== actor) throw new SessionFailure("AUTH_UNAUTHORIZED");
-        return current;
+        await reauthorize();
+        return actor;
       },
       "requiresBoundProjection" in created ? created.attachmentId : created.id,
     );
@@ -146,13 +184,34 @@ export class AttachmentReadService {
     method: "GET" | "HEAD",
     options: ReadOptions = {},
   ): Promise<AttachmentReadResponse> {
-    const actor = await this.actor(refresh);
+    const constraint = options.constraint === undefined ? "CURRENT_PARENT" : options.constraint;
+    if (constraint !== "CURRENT_PARENT" && constraint !== "AUTHENTICATED_PUBLIC_COMMUNITY")
+      throw opaqueAttachmentAuthorizationError();
+    if(Object.prototype.hasOwnProperty.call(options,"controlled")){
+      if(!this.controlled?.owns(options.controlled))throw new AttachmentStorageError("UNAVAILABLE");
+      const storage=this.storage as TransferObservedAttachmentStorage;
+      if(typeof storage.headTransfer!=="function"||typeof storage.openReadTransfer!=="function")throw new AttachmentStorageError("UNAVAILABLE");
+      return this.controlled.run(options.controlled,{
+        request:{attachmentId:id,method,variant:options.variant??"normalized",range:options.range,constraint},
+        refresh:()=>this.actor(refresh,constraint==="AUTHENTICATED_PUBLIC_COMMUNITY"),
+        rate:(c,actor)=>this.quotas.consumeRead(c,actor,options.trustedIpHash),
+        select:(c,actor)=>admitAttachmentRead(c,actor,id,options.variant??"normalized",constraint),
+      },async access=>{
+        const expected=access.selected.object,range=attachmentRange(options.range,expected.sizeBytes),responseBytes=range?range.end-range.start+1:expected.sizeBytes;
+        const headers={...attachmentDownloadHeaders(access.selected.format,options.variant??"normalized",""),"Content-Length":String(responseBytes),...(range?{"Content-Range":`bytes ${range.start}-${range.end}/${expected.sizeBytes}`}:{})};
+        if(method==="HEAD"){this.matches(expected,await storage.headTransfer(expected.locator,access.ticket("HEAD"),access.signal));return {status:range?206:200,headers};}
+        const opened=await storage.openReadTransfer(expected,range,{get head(){return access.ticket("HEAD");},get get(){return access.ticket("GET");}},access.signal);
+        try{this.matches(expected,opened);if(opened.responseBytes!==responseBytes)throw new AttachmentStorageError("INTEGRITY");return {status:range?206:200,headers,body:opened.body};}
+        catch(error){opened.body.destroy();throw error;}
+      },options.signal);
+    }
+    const actor = await this.actor(refresh, constraint === "AUTHENTICATED_PUBLIC_COMMUNITY");
     await this.readRate(actor, options.trustedIpHash);
     if (method !== "GET" && method !== "HEAD")
       throw opaqueAttachmentAuthorizationError();
     const variant = options.variant ?? "normalized";
     const admitted = await transaction(this.pool, (c) =>
-      admitAttachmentRead(c, actor, id, variant),
+      admitAttachmentRead(c, actor, id, variant, constraint),
     );
     const range = attachmentRange(options.range, admitted.object.sizeBytes),
       responseBytes = range

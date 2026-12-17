@@ -1,3 +1,4 @@
+import type {SqlClient,SqlPool} from '../common/sql.port';
 import type { Pool, PoolClient } from "pg";
 import type {
   GroupResponse,
@@ -23,10 +24,10 @@ const rates: Record<RateAction, number> = {
   MEMBERSHIP: 20,
   MODERATION: 20,
 };
-export async function transaction<T>(
-  pool: Pool,
-  operation: (client: PoolClient) => Promise<T>,
-): Promise<T> {
+export function transaction<T>(pool:Pool,operation:(client:PoolClient)=>Promise<T>):Promise<T>;
+export function transaction<T,C extends SqlClient>(pool:SqlPool<C>,operation:(client:C)=>Promise<T>):Promise<T>;
+export function transaction<T>(pool:SqlPool,operation:(client:SqlClient)=>Promise<T>):Promise<T>;
+export async function transaction<T,C extends SqlClient>(pool:SqlPool<C>,operation:(client:C)=>Promise<T>):Promise<T> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");

@@ -1,3 +1,5 @@
+import type { AttachmentDraftStatus } from '../attachments/initiation/attachment-draft-repository';
+export type DirectMessageAttachment = Pick<AttachmentDraftStatus,'id'|'format'|'caption'|'alt'>;
 import type { MessageContextCard } from './message-context-resolver';
 
 export interface DirectConversationSummary {
@@ -25,6 +27,9 @@ export interface DirectConversationRow {
 }
 
 export interface DirectMessage {
+  /** Generic removal marker; never exposes original attachment IDs or metadata. */
+  hasRemovedAttachments?:boolean;
+  attachments?: DirectMessageAttachment[];
   id: string;
   conversationId: string;
   senderUserId: string;
@@ -35,9 +40,10 @@ export interface DirectMessage {
   context?: MessageContextCard | null;
 }
 
-export interface MessageHistoryInput { limit?: number; before?: string; after?: string }
+export interface MessageHistoryInput { limit?: number; before?: string; after?: string; renderedIds?: string[] }
 export interface MessageHistoryPage {
   items: DirectMessage[];
+  renderedItems: DirectMessage[];
   nextCursor: string | null;
   beforeCursor: string;
   afterCursor: string;

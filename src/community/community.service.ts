@@ -1,3 +1,11 @@
+import { parseCommunityAttachmentMetadata } from '../attachments/binding/community-attachment-edit';
+import { AttachmentDraftConflict } from '../attachments/initiation/attachment-draft-repository';
+import { AttachmentValidationError } from '../attachments/validation/validation-error';
+import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
+import { AttachmentBindingError } from '../attachments/binding/attachment-binding';
+import { AttachmentAuthorizationError } from '../attachments/authorization/attachment-authorization';
+import { AttachmentPolicyError, type AttachmentFormat, type parseAttachmentCapabilities } from '../attachments/attachment-policy';
+import { attachmentHttpError } from '../attachments/http/attachment-errors';
 import { ConfigService } from '@nestjs/config';
 import { randomBytes } from 'node:crypto';
 import { normalizeCommunitySearch } from './community-search';
@@ -43,6 +51,7 @@ import type {
   CommunityCommentRecord,
   CommunityCommentThreadRecord,
   CommunityPostRecord,
+  CommunityPostAttachment,
   CommunityPostCursor,
   CommunityReactionType,
   CommunityReportTargetType,
@@ -84,6 +93,7 @@ export interface CommunityLanguageResponse {
 }
 
 export interface CommunityPostResponse {
+  attachments?: CommunityPostAttachment[];
   id: string;
   author: CommunityAuthorResponse;
   targetLanguage: CommunityLanguageResponse;
@@ -152,6 +162,7 @@ export interface CommunityShareResponse {
 @Injectable()
 export class CommunityService {
   private readonly searchCursors: CommunitySearchCursorCodec;
+  private readonly attachmentFormats: readonly AttachmentFormat[];
   constructor(
     @Inject(COMMUNITY_REPOSITORY)
     private readonly repository: CommunityRepository,
@@ -164,6 +175,8 @@ export class CommunityService {
     private readonly notificationEvents?: NotificationDomainEventSink,
     @Optional() config?: ConfigService,
   ) {
+    const capability = config?.get<ReturnType<typeof parseAttachmentCapabilities>>('attachments');
+    this.attachmentFormats = capability?.enabled === true ? (['IMAGE', 'VIDEO', 'TEXT'] as const).filter(format => capability[format.toLowerCase() as 'image' | 'video' | 'text'] === true) : [];
     const configuredSecret = config?.get<string>('auth.accessSecret');
     if (config && (!configuredSecret || configuredSecret.length < 32))
       throw new Error('Community search cursor secret is required');
@@ -173,14 +186,25 @@ export class CommunityService {
     );
   }
 
+  /** Internal shared create policy for ordinary and specialized Community parents. */
+  attachmentCreateOptions(attachmentIds: unknown): Pick<CreateCommunityPostInput, 'attachmentIds' | 'permittedAttachmentFormats'> {
+    const ids = attachmentIds;
+    if (ids !== undefined && (!Array.isArray(ids) || ids.length > 4 || new Set(ids).size !== ids.length || ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))))
+      return communityFailure('ATTACHMENT_INVALID_REQUEST', 'Attachment request is invalid');
+    if (ids?.length && !this.attachmentFormats.length) throw attachmentHttpError(new AttachmentInitiationUnavailable());
+    return ids?.length ? { attachmentIds: [...ids], permittedAttachmentFormats: this.attachmentFormats } : {};
+  }
+
   async createPost(userId: string, input: CreatePostDto): Promise<CommunityPostResponse> {
     await this.requireActiveUser(userId);
     const normalized = await this.normalizePostInput(input, true);
+    const attachmentOptions = this.attachmentCreateOptions(input.attachmentIds);
     this.consumeRate('post', userId, { limit: 10, windowMs: 15 * 60 * 1000 });
     let post: CommunityPostRecord;
     try {
       post = await this.repository.createPost({
         ...normalized,
+        ...attachmentOptions,
         authorUserId: userId,
         createdAt: new Date(),
       });
@@ -192,6 +216,7 @@ export class CommunityService {
           400,
         );
       }
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable || error instanceof AttachmentDraftConflict || error instanceof AttachmentValidationError) throw attachmentHttpError(error);
       throw error;
     }
     return this.toPostResponseOrThrow(post, userId);
@@ -271,6 +296,16 @@ export class CommunityService {
   }
 
   async getPost(id: string, viewerUserId: string | null = null): Promise<CommunityPostResponse> {
+    return this.getPostProjection(id,viewerUserId,true);
+  }
+
+  /** Internal context-card read: no attachment references leave this boundary. */
+  async getPostForLearningContext(id: string, viewerUserId: string): Promise<Pick<CommunityPostResponse,'id'|'visibility'|'postType'|'targetLanguage'|'content'>> {
+    const post=await this.getPostProjection(id,viewerUserId,false);
+    return {id:post.id,visibility:post.visibility,postType:post.postType,targetLanguage:post.targetLanguage,content:post.content};
+  }
+
+  private async getPostProjection(id: string, viewerUserId: string | null, includeAttachmentReferences: boolean): Promise<CommunityPostResponse> {
     const post = await this.repository.findPostById(id);
     if (!post || post.moderationState !== 'ACTIVE') {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
@@ -278,7 +313,7 @@ export class CommunityService {
     if (post.visibility === 'PRIVATE' && post.authorUserId !== viewerUserId) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
     }
-    return this.toPostResponseOrThrow(post, viewerUserId);
+    return this.toPostResponseOrThrow(post, viewerUserId, includeAttachmentReferences);
   }
 
   async getShareLink(id: string): Promise<CommunityShareResponse> {
@@ -305,14 +340,24 @@ export class CommunityService {
   ): Promise<CommunityPostResponse> {
     const current = await this.requireMutablePost(id, userId);
     const normalized = await this.normalizePostUpdate(input);
-    if (Object.keys(normalized).length === 0) {
+    let metadata: ReturnType<typeof parseCommunityAttachmentMetadata>;
+    try { metadata=parseCommunityAttachmentMetadata(input.attachmentMetadata); } catch(error) { throw attachmentHttpError(error); }
+    if (input.attachmentIds !== undefined || metadata !== undefined) {
+      this.attachmentCreateOptions(input.attachmentIds);
+      if (!this.attachmentFormats.length) throw attachmentHttpError(new AttachmentInitiationUnavailable());
+    }
+    if (Object.keys(normalized).length === 0 && input.attachmentIds === undefined && metadata === undefined) {
       return communityFailure('COMMUNITY_UPDATE_EMPTY', 'At least one post field must be changed');
     }
     const now = new Date();
     const post = await this.repository.updatePost(id, {
       ...normalized,
+      ...(this.attachmentFormats.length ? { attachmentActorId: userId, permittedAttachmentFormats: this.attachmentFormats, ...(metadata !== undefined ? {attachmentMetadata:metadata} : {}), ...(input.attachmentIds !== undefined ? { attachmentIds: [...input.attachmentIds] } : {}) } : {}),
       updatedAt: now,
       editedAt: now,
+    }).catch(error => {
+      if (error instanceof AttachmentBindingError || error instanceof AttachmentAuthorizationError || error instanceof AttachmentPolicyError || error instanceof AttachmentInitiationUnavailable || error instanceof AttachmentDraftConflict || error instanceof AttachmentValidationError) throw attachmentHttpError(error);
+      throw error;
     });
     if (!post) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
@@ -766,8 +811,9 @@ export class CommunityService {
   private async toPostResponseOrThrow(
     post: CommunityPostRecord,
     viewerUserId: string | null,
+    includeAttachmentReferences = true,
   ): Promise<CommunityPostResponse> {
-    const response = await this.toPostResponse(post, viewerUserId);
+    const response = await this.toPostResponse(post, viewerUserId, includeAttachmentReferences);
     if (!response) {
       return communityFailure('COMMUNITY_POST_UNAVAILABLE', 'Post is not available', 404);
     }
@@ -784,6 +830,7 @@ export class CommunityService {
       return null;
     return {
       id: post.id,
+      ...(this.attachmentFormats.length ? { attachments: await this.repository.listPostAttachments(post.id, viewerUserId, this.attachmentFormats) } : {}),
       author: {
         id: post.authorUserId,
         displayName: projection.authorDisplayName,
@@ -810,6 +857,7 @@ export class CommunityService {
   private async toPostResponse(
     post: CommunityPostRecord,
     viewerUserId: string | null,
+    includeAttachmentReferences = true,
   ): Promise<CommunityPostResponse | null> {
     const [language] = await this.profiles.findByCodes([post.targetLanguageCode]);
     const author = await this.identities.findUserById(post.authorUserId);
@@ -824,6 +872,7 @@ export class CommunityService {
     const isShareable = post.visibility === 'PUBLIC';
     return {
       id: post.id,
+      ...(includeAttachmentReferences && this.attachmentFormats.length ? { attachments: await this.repository.listPostAttachments(post.id, viewerUserId, this.attachmentFormats) } : {}),
       author: { id: author.id, displayName: author.displayName },
       targetLanguage: toLanguageResponse(language),
       postType: post.postType,

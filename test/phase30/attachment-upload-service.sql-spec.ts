@@ -1,3 +1,4 @@
+import type {SqlClient,SqlPool} from '../../src/common/sql.port';
 import {syntheticSupervisedStorage} from './synthetic-supervised-storage';
 import * as store from '../../src/study-groups/study-group.store';
 import {AttachmentLifecycleLedger} from '../../src/attachments/lifecycle/attachment-lifecycle-ledger';
@@ -159,7 +160,7 @@ describe("actual raw upload SQL orchestration with synthetic storage", () => {
     const id=await draft(),abort=new AbortController(),s=storage(consume);let issued=false,cancelled=false;
     const issue=s.supervisePut.getMockImplementation()!;s.supervisePut.mockImplementation(locator=>{issued=true;return issue(locator);});
     const original=store.transaction;
-    const wrapped:typeof store.transaction=async(pool,operation)=>{const result=await original(pool,operation);if(issued&&!cancelled){cancelled=true;abort.abort();}return result;};
+    const wrapped=async<T,C extends SqlClient>(pool:SqlPool<C>,operation:(client:C)=>Promise<T>):Promise<T>=>{const result=await original(pool,operation);if(issued&&!cancelled){cancelled=true;abort.abort();}return result;};
     const spy=jest.spyOn(store,'transaction').mockImplementation(wrapped);
     try{await expect(new AttachmentUploadService(db.pool,s,capabilities,{temporaryRoot}).upload({...input(id),signal:abort.signal})).rejects.toThrow('ATTACHMENT_UPLOAD_CANCELLED');}finally{spy.mockRestore();}
     expect(cancelled).toBe(true);expect(s.putSupervised).not.toHaveBeenCalled();expect(s.putTemporary).not.toHaveBeenCalled();

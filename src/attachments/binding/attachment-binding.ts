@@ -1,4 +1,4 @@
-﻿import type { PoolClient } from "pg";
+﻿import type { SqlClient } from "../../common/sql.port";
 import {
   authorizeBoundParent,
   opaqueAttachmentAuthorizationError,
@@ -55,11 +55,11 @@ const deny = (): never => {
  * edit is intentionally a different future operation.
  */
 export async function bindNewParent<T>(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   attachmentIds: readonly string[],
   insertParent: (
-    client: PoolClient,
+    client: SqlClient,
   ) => Promise<{ parent: AttachmentBoundParent; result: T }>,
 ): Promise<{ parent: AttachmentBoundParent; result: T }> {
   if (

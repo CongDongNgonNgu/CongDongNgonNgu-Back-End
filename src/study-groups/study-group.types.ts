@@ -1,3 +1,5 @@
+import type { AttachmentDraftStatus } from '../attachments/initiation/attachment-draft-repository';
+export type GroupTextAttachment = Pick<AttachmentDraftStatus, 'id' | 'format' | 'caption' | 'alt'>;
 import type { MessageContextCard } from '../communication/learning-context-resolver';
 export type GroupRole = 'OWNER' | 'MODERATOR' | 'MEMBER';
 export interface GroupResponse {
@@ -17,6 +19,9 @@ export interface MemberResponse {
   joinedAt: string;
 }
 export interface TextResponse {
+  /** Generic removal marker; never exposes original attachment IDs or metadata. */
+  hasRemovedAttachments?:boolean;
+  attachments?: GroupTextAttachment[];
   sequence: string;
   context: MessageContextCard | null;
   id: string;

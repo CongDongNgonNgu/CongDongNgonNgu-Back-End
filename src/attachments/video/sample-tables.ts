@@ -2,9 +2,9 @@
 import { type Box, full, one } from './binary';
 export interface Sample { offset: number; size: number }
 export interface SampleTable { samples: Sample[]; deltas: number[]; duration: number; sync: Set<number> }
-function rows(box: Box, stride: number, maximum: number): Buffer[] {
+function rows(box: Box, stride: number, maximum: number): { data: Buffer; count: number } {
   const b = full(box); content(b.length >= 8); const count = b.readUInt32BE(4); content(count > 0 && count <= maximum && b.length === 8 + count * stride);
-  return Array.from({ length: count }, (_, i) => b.subarray(8 + i * stride, 8 + (i + 1) * stride));
+  return { data: b, count };
 }
 export function parseSampleTables(children: Box[], maximum: number, mediaStart: number, mediaEnd: number, video: boolean): SampleTable {
   const size = full(one(children, 'stsz')!); content(size.length >= 12);
@@ -13,14 +13,16 @@ export function parseSampleTables(children: Box[], maximum: number, mediaStart: 
   const sizes = Array.from({ length: sampleCount }, (_, i) => fixedSize || size.readUInt32BE(12 + i * 4)); content(sizes.every(n => n > 0 && n <= mediaEnd - mediaStart));
   const timing = rows(one(children, 'stts')!, 8, maximum), deltas: number[] = [];
   let duration = 0;
-  for (const row of timing) {
-    const count = row.readUInt32BE(), delta = row.readUInt32BE(4); content(count > 0 && delta > 0 && deltas.length + count <= sampleCount);
+  for (let row = 0; row < timing.count; row++) {
+    const count = timing.data.readUInt32BE(8 + row * 8), delta = timing.data.readUInt32BE(12 + row * 8); content(count > 0 && delta > 0 && deltas.length + count <= sampleCount);
     for (let i = 0; i < count; i++) deltas.push(delta);
     duration += count * delta; content(Number.isSafeInteger(duration));
   }
   content(deltas.length === sampleCount && (!video || new Set(deltas).size === 1));
-  const chunkOffsets = rows(one(children, 'stco')!, 4, maximum).map(row => row.readUInt32BE());
-  const mappings = rows(one(children, 'stsc')!, 12, maximum).map(row => ({ first: row.readUInt32BE(), count: row.readUInt32BE(4), description: row.readUInt32BE(8) }));
+  const offsets = rows(one(children, 'stco')!, 4, maximum);
+  const chunkOffsets = Array.from({ length: offsets.count }, (_, i) => offsets.data.readUInt32BE(8 + i * 4));
+  const mappingRows = rows(one(children, 'stsc')!, 12, maximum);
+  const mappings = Array.from({ length: mappingRows.count }, (_, i) => ({ first: mappingRows.data.readUInt32BE(8 + i * 12), count: mappingRows.data.readUInt32BE(12 + i * 12), description: mappingRows.data.readUInt32BE(16 + i * 12) }));
   content(mappings[0].first === 1);
   for (let i = 0; i < mappings.length; i++) content(mappings[i].first >= 1 && mappings[i].first <= chunkOffsets.length && (!i || mappings[i].first > mappings[i - 1].first) && mappings[i].count > 0 && mappings[i].count <= sampleCount && mappings[i].description === 1);
   const samples: Sample[] = []; let mapping = 0;
@@ -35,7 +37,8 @@ export function parseSampleTables(children: Box[], maximum: number, mediaStart: 
   content(samples.length === sampleCount);
   const syncBox = one(children, 'stss', false), sync = new Set<number>();
   if (syncBox) {
-    const indices = rows(syncBox, 4, maximum).map(row => row.readUInt32BE());
+    const syncRows = rows(syncBox, 4, maximum);
+    const indices = Array.from({ length: syncRows.count }, (_, i) => syncRows.data.readUInt32BE(8 + i * 4));
     for (let i = 0; i < indices.length; i++) { content(indices[i] >= 1 && indices[i] <= sampleCount && (!i || indices[i] > indices[i - 1])); sync.add(indices[i]); }
   } else for (let i = 1; i <= sampleCount; i++) sync.add(i);
   if (!video) { content(!syncBox); roll(children, sampleCount); }

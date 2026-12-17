@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import type {Pool} from 'pg';
+import type {SqlPool} from "../../common/sql.port";
 import {transaction} from '../../study-groups/study-group.store';
 import {ATTACHMENT_LIMITS as L} from '../attachment-policy';
 import {AttachmentLifecycleLedger,AttachmentLifecycleError} from '../lifecycle/attachment-lifecycle-ledger';
@@ -13,7 +13,7 @@ function bounded(limit:number):void{if(!Number.isInteger(limit)||limit<1||limit>
  * domain order in a short transaction; unlocked candidate queries grant nothing. */
 export class PostgresAttachmentCleanupRepository implements AttachmentCleanupRepository {
  private terminalCursor:string|null=null;
- constructor(private readonly pool:Pool,private readonly lifecycle=new AttachmentLifecycleLedger(),private readonly retention=new AttachmentRetentionLedger(),private readonly terminals=new AttachmentTerminalPurge(pool,lifecycle)){}
+ constructor(private readonly pool:SqlPool,private readonly lifecycle=new AttachmentLifecycleLedger(),private readonly retention=new AttachmentRetentionLedger(),private readonly terminals=new AttachmentTerminalPurge(pool,lifecycle)){}
  /** Read-only candidate scan grants no deletion authority. Each complete graph
   * has its own ordered transaction and counts actual rows against this tick.
   * A skipped graph advances the cursor; an infrastructure failure does not. */

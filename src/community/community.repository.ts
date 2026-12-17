@@ -1,3 +1,6 @@
+import type { CommunityAttachmentMetadataPatch } from '../attachments/binding/community-attachment-edit';
+import type { AttachmentFormat } from '../attachments/attachment-policy';
+import { AttachmentInitiationUnavailable } from '../attachments/initiation/attachment-initiation-repository';
 import { communityFailure } from './community.errors';
 import type { CommunitySearchFilters,CommunitySearchPosition } from './community-search';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +13,7 @@ import type {
   CommunityModerationState,
   CommunityPostCursor,
   CommunityPostRecord,
+  CommunityPostAttachment,
   CommunityPostType,
   CommunityReactionType,
   CommunityReportInput,
@@ -31,6 +35,9 @@ export class CommunityRepositoryConflictError extends Error {
 }
 
 export interface CreateCommunityPostInput {
+  attachmentIds?: readonly string[];
+  /** Server configuration only; never copied from a request body. */
+  permittedAttachmentFormats?: readonly AttachmentFormat[];
   authorUserId: string;
   targetLanguageCode: string;
   postType: CommunityPostType;
@@ -42,6 +49,11 @@ export interface CreateCommunityPostInput {
 }
 
 export interface UpdateCommunityPostInput {
+  attachmentMetadata?:readonly CommunityAttachmentMetadataPatch[];
+  attachmentIds?: readonly string[];
+  permittedAttachmentFormats?: readonly AttachmentFormat[];
+  attachmentActorId?: string;
+
   targetLanguageCode?: string;
   postType?: CommunityPostType;
   content?: string;
@@ -100,6 +112,7 @@ export interface UpdateCommunityReportInput {
 
 export interface CommunityRepository {
   createPost(input: CreateCommunityPostInput): Promise<CommunityPostRecord>;
+  listPostAttachments(postId: string, viewerUserId: string | null, formats: readonly AttachmentFormat[]): Promise<CommunityPostAttachment[]>;
   findPostById(id: string): Promise<CommunityPostRecord | null>;
   updatePost(id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null>;
   softDeletePost(id: string, deletedByUserId: string, now: Date): Promise<CommunityPostRecord | null>;
@@ -159,6 +172,7 @@ export class InMemoryCommunityRepository implements CommunityRepository {
   private readonly reportNotes = new Map<string, CommunityReportNoteRecord>();
 
   async createPost(input: CreateCommunityPostInput): Promise<CommunityPostRecord> {
+    if (input.attachmentIds?.length) throw new AttachmentInitiationUnavailable();
     const record: CommunityPostRecord = {
       id: randomUUID(),
       authorUserId: input.authorUserId,
@@ -179,12 +193,15 @@ export class InMemoryCommunityRepository implements CommunityRepository {
     return clonePost(record);
   }
 
+  async listPostAttachments(_postId: string, _viewerUserId: string | null, _formats: readonly AttachmentFormat[]): Promise<CommunityPostAttachment[]> { return []; }
+
   async findPostById(id: string): Promise<CommunityPostRecord | null> {
     const post = this.posts.get(id);
     return post ? clonePost(post) : null;
   }
 
   async updatePost(id: string, input: UpdateCommunityPostInput): Promise<CommunityPostRecord | null> {
+    if (input.attachmentIds !== undefined || input.attachmentMetadata !== undefined) throw new AttachmentInitiationUnavailable();
     const post = this.posts.get(id);
     if (!post) return null;
     if (input.targetLanguageCode !== undefined) post.targetLanguageCode = input.targetLanguageCode;

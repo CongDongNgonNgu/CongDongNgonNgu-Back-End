@@ -1,3 +1,5 @@
+import type {ProcessingReadTicket} from './processing-quiescence-proof';
+import type {PlannedPutSupervisionIdentity} from './put-supervision-proof';
 import type { Readable } from 'node:stream';
 
 /** Internal server port: these locators/versions are never public API DTOs or access grants. */
@@ -39,6 +41,18 @@ export interface AttachmentPutSupervision {
   release():void;
 }
 export interface SupervisableAttachmentStorage extends AttachmentStorage {
-  supervisePut(locator:AttachmentObjectLocator):AttachmentPutSupervision;
+  supervisePut(locator:AttachmentObjectLocator,plannedId?:PlannedPutSupervisionIdentity):AttachmentPutSupervision;
   putSupervised(handle:AttachmentPutSupervision,input:Parameters<AttachmentStorage['putTemporary']>[0]):Promise<AttachmentStoredObject>;
+}
+
+/** Original tickets correlate observations; native/SQL dispatch admission remains mandatory. */
+export interface ObservedAttachmentStorage extends AttachmentStorage {
+ headObserved(locator:AttachmentObjectLocator,ticket:ProcessingReadTicket,signal?:AbortSignal):Promise<AttachmentStoredObject|null>;
+ openReadObserved(expected:AttachmentStoredObject,tickets:{headTicket:ProcessingReadTicket;getTicket:ProcessingReadTicket},signal?:AbortSignal):Promise<AttachmentStoredObject&{body:Readable;responseBytes:number}>;
+}
+
+/** Controlled client-transfer observations are distinct from processing tickets. */
+export interface TransferObservedAttachmentStorage extends AttachmentStorage {
+ headTransfer(locator:AttachmentObjectLocator,ticket:import('./read-transfer-observation').ReadTransferTicket,signal:AbortSignal):Promise<AttachmentStoredObject|null>;
+ openReadTransfer(expected:AttachmentStoredObject,range:AttachmentByteRange|undefined,tickets:{head:import('./read-transfer-observation').ReadTransferTicket;get:import('./read-transfer-observation').ReadTransferTicket},signal:AbortSignal):ReturnType<AttachmentStorage['openRead']>;
 }

@@ -1,6 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  ValidateIf,
+  ValidateNested,
   IsInt,
   IsOptional,
   IsString,
@@ -12,6 +17,14 @@ import {
 } from 'class-validator';
 
 export class CreatePostDto {
+  @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Ordered READY attachment UUIDs; initial binding is atomic with the new post' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  attachmentIds?: string[];
+
   @ApiProperty({ type: String, maxLength: 32 })
   @IsString()
   @MaxLength(32)
@@ -47,7 +60,25 @@ export class CreatePostDto {
   visibility?: string;
 }
 
+export class CommunityAttachmentMetadataDto {
+ @ApiProperty({format:'uuid'}) @IsUUID('4') id!:string;
+ @ApiProperty({minimum:0}) @IsInt() @Min(0) expectedMetadataVersion!:number;
+ @ApiProperty({maxLength:500}) @IsString() @MaxLength(500) caption!:string;
+ @ApiProperty({maxLength:300}) @IsString() @MaxLength(300) alt!:string;
+}
 export class UpdatePostDto {
+  @ApiPropertyOptional({type:[CommunityAttachmentMetadataDto],maxItems:4,description:'Safe metadata edits committed atomically with this author post update'})
+  @ValidateIf((_object,value)=>value!==undefined) @IsArray() @ArrayMaxSize(4)
+  @ValidateNested({each:true}) @Type(()=>CommunityAttachmentMetadataDto)
+  attachmentMetadata?:CommunityAttachmentMetadataDto[];
+  @ApiPropertyOptional({ type: [String], maxItems: 4, description: 'Complete ordered attachment set to retain/add; omission preserves current files' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  attachmentIds?: string[];
+
   @ApiPropertyOptional({ type: String, nullable: true, maxLength: 32 })
   @IsOptional()
   @IsString()

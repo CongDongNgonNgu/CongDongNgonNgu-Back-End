@@ -1,4 +1,4 @@
-﻿import type { PoolClient } from "pg";
+﻿import type { SqlClient } from "../../common/sql.port";
 import {
   COMMUNITY_POST_TYPES,
   type CommunityPostType,
@@ -55,7 +55,7 @@ function uuid(value: unknown): asserts value is string {
 // attachments/quotas. These functions never connect, commit, release or perform I/O.
 // Locks last through the caller's state/binding selection and transaction commit.
 async function accounts(
-  client: PoolClient,
+  client: SqlClient,
   ids: string[],
   verifiedIds: string[] = ids,
 ): Promise<void> {
@@ -79,7 +79,7 @@ async function accounts(
   )
     deny();
 }
-async function activeLanguage(client: PoolClient, id: string): Promise<void> {
+async function activeLanguage(client: SqlClient, id: string): Promise<void> {
   uuid(id);
   const result = await client.query(
     "SELECT id FROM languages WHERE id=$1 AND active FOR SHARE",
@@ -88,7 +88,7 @@ async function activeLanguage(client: PoolClient, id: string): Promise<void> {
   if (result.rowCount !== 1) deny();
 }
 async function groupScope(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   groupId: string,
   requireVerifiedAccount = true,
@@ -110,7 +110,7 @@ async function groupScope(
   return member;
 }
 async function dmScope(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   conversationId: string,
 ): Promise<string> {
@@ -154,7 +154,7 @@ async function dmScope(
   return connection.id;
 }
 export async function authorizeDraftScope(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   intent: AttachmentDraftIntent,
   expectedGeneration?: string | null,
@@ -192,7 +192,7 @@ export async function authorizeDraftScope(
 }
 
 export async function authorizeBoundParent(
-  client: PoolClient,
+  client: SqlClient,
   actor: string | null,
   parent: AttachmentBoundParent,
 ): Promise<AuthorizedAttachmentParent> {
@@ -288,7 +288,7 @@ export async function authorizeBoundParent(
 // Group/DM read eligibility is their existing current write eligibility; Community
 // adds exact original-author ownership. Moderators receive no file-owner bypass.
 export async function authorizeAttachmentRemoval(
-  client: PoolClient,
+  client: SqlClient,
   actor: string,
   uploader: string,
   parent: AttachmentBoundParent,

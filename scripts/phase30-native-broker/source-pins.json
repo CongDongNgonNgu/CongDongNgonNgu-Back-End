@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "canonicalization": "ASCII_LF",
+  "members": [
+    {
+      "file": "native-time-probe.c",
+      "bytes": 284,
+      "sha256": "8a37020f1e9baece2be0d98c3550bc4f54e85dd2fc7190ea8003dd66b9955656"
+    },
+    {
+      "file": "native-ffmpeg-version-probe.c",
+      "bytes": 295,
+      "sha256": "82c6fd4d27ed93e18d0a7074e17e17ff9af144c7f4faee22c0c013a67f430d0c"
+    },
+    {
+      "file": "native-ffprobe-version-probe.c",
+      "bytes": 298,
+      "sha256": "551f95482906830c6b7f0666f60f283016c7c2411b104386234f8e6c4baf3df4"
+    },
+    {
+      "file": "native-version-core.h",
+      "bytes": 26403,
+      "sha256": "13e21da8f792c054a279e7dce8dee754698a8ce99eda544e17b86ffe386cb176"
+    },
+    {
+      "file": "owned-child-core.h",
+      "bytes": 5157,
+      "sha256": "7e5355f407981a5402f2ecb86ba74ac22c3eba1ecce2b40bd77f0157d62b55ac"
+    },
+    {
+      "file": "native-source-probe.c",
+      "bytes": 476,
+      "sha256": "ce3f9c455af393619748684bccecf4318fe8a277b7ce01b086e12c97e332eba5"
+    },
+    {
+      "file": "native-source-decode.c",
+      "bytes": 628,
+      "sha256": "4ee65ccb4ac4a5051824e0ed67d2e45c157fb0a90455d391901b2fdf9d6dd25a"
+    },
+    {
+      "file": "native-normalize-video.c",
+      "bytes": 892,
+      "sha256": "5b7301708ab2d6f11079af098a1619b26ba6836535cb1a8f85271772bdc720d3"
+    },
+    {
+      "file": "native-normalize-audio.c",
+      "bytes": 975,
+      "sha256": "e18f30afd6e900ba68017421620af01a565ff8b02f174be21fa7237eaea7b0e8"
+    },
+    {
+      "file": "native-output-probe.c",
+      "bytes": 476,
+      "sha256": "77f60e2ad02df566311d8963398699048fd14c5782dc4ddaca3fca7e92c34c4e"
+    },
+    {
+      "file": "native-output-decode.c",
+      "bytes": 628,
+      "sha256": "9c7ef44c733b699b626c6bb4bad0d525091dfa541466b8fbe3223cf857631267"
+    },
+    {
+      "file": "native-thumbnail.c",
+      "bytes": 856,
+      "sha256": "2821f7ef9afb48088f1e6289d03df48ba2e2d4fe9d4a56b3aa6320096d0a30d9"
+    },
+    {
+      "file": "native-thumbnail-decode.c",
+      "bytes": 617,
+      "sha256": "77935ef452f1273911b1c4489d130e465e8cb082f397a12b10aca4020e8383ae"
+    },
+    {
+      "file": "resource-observation.h",
+      "bytes": 1568,
+      "sha256": "862b80dff49829097b32aaebaa46538a6aab2880eea55300f2df22e69b03b65b"
+    }
+  ]
+}

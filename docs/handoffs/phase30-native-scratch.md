@@ -1,0 +1,18 @@
+# Native scratch reservations ? source handoff
+
+This source cut connects the original native command custodian to a closed scratch profile. It does not activate VIDEO, attest OS quiescence from a frame, impose an aggregate RAM limit, or sandbox arbitrary files/directories.
+
+The original C custodian fstats its retained sealed native/time/source memfds and empty writable files before emitting one nonce/kind/sequence-bound SCRATCH record. Components are nativeBytes, timeBytes, sourceBytes, outputCapBytes, metricCapBytes. The parent compares every component against its pinned executable sizes, captured audited source and fixed command role before invoking the fresh native command gate. A duplicate, foreign or mismatched record retains uncertainty; a missing record cannot admit a command.
+
+Non-output wrapped commands set child RLIMIT_FSIZE to4096 before executing GNUtime. Normalization reserves3MiB for output plus a separate3MiB metric capacity; thumbnail reserves256KiB for each. The inherited per-file limit bounds both writable memfds. Post-ECHILD fstat checks their actual sizes before original close/forward. Sealed readonly aliases refer to existing inodes, not new reservations. These known-file reservations cover memfds, not parent Buffers or an OS-wide scratch sandbox. RLIMIT_FSIZE semantics: https://man7.org/linux/man-pages/man2/getrlimit.2.html
+
+scratchObservation(invocation, receipt) returns detached frozen components only for the exact private original COMMAND_CLOSED pair. It neither returns closure early nor accepts copied receipts. The serialized binder adds maximumScratchReservationBytes to resourceSnapshot after the original foreground/closure join. Worker integration must add its independently owned source-file reservation and enforce64MiB; this branch does not edit the worker/coordinator.
+
+Verification: helper RED12 missing exports (5.646s) ? GREEN12 (4.477s). Focused profile/deadline/thumbnail/binder60PASS (6.588s). Full video-processing initial311PASS/17skipped (11.677s), then added8 missing/provenance/cap tests; final receipt below. Initial CRLF anchor script failed before writes; its accidentally following unadapted test run was interrupted, not claimed as behavioral RED. No Linux compilation/kernel execution locally.
+
+Actual Linux proof is pending: existing42 source cases plus2 new closed test-binary cases (44 planned), preserving24 Time/version,13 worker and6 whole-job cases. The new tests check rejected scratch profile before command admission and actual child EFBIG on a write beyond4096; the latter observes original root exit126 while rejecting processing. Fault macros are compile-time harness-only. Source/ABI pins refreshed, no production flags or arbitrary executable/argv bridge.
+
+Final local verification: full video-processing30 suites319PASS/17skipped (336total),12.563s. Canonical native+worker package guards27PASS/0skipped,186.9976ms. TypeScript noEmit, actual Nest build, all3 changed harness node--check and git diff --check PASS. Actual Linux remains NOT_RUN locally; no kernel result is inferred from Windows unit mocks.
+
+
+Initial PR137 head1cfe979 actual CI46823131958/job143261523182:43/44 Linux cases PASS,0skip,27131.642377ms. Only the mismatched-profile assertion failed with `undefined !== 1`: the UNKNOWN observation returned retained/namespace facts but omitted the recorded gate count. Product processing had rejected and retained the original observer. The harness now returns the actual recorded gate count and bounded phase names; the test retains count1 and additionally requires exactly BROKER, proving no fresh COMMAND gate. No C/product logic, resource/closure requirement or test is removed. Actual new-head44case/full CI remains required.

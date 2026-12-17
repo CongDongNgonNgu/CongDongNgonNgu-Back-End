@@ -1,0 +1,13 @@
+# Finite VIDEO command protocol foundation
+
+Protocol-only source increment. No worker, processor, HTTP, SQL, provider, flag or runtime integration is included. Phase30-002 remains IN_PROGRESS / REMEDIATE_AND_RETEST; full original Linux descendant observation and actual TEST acceptance remain mandatory.
+
+The parent selects ten fixed command kinds, including TIME_VERSION before the existing ffmpeg/ffprobe pipeline. One owner and original channel are captured with one immutable parent-local monotonic deadline. A parent-issued opaque ticket and fresh nonce identify each offered command. Requests are consumed before awaiting the captured gate, and a permit may be submitted once only after restrictive deadline/signal/seal checks. A send throw retains the original ticket; no replacement nonce or retry is created.
+
+Advancement requires the captured original observer promise rather than a child completion message. Seal never reopens. The final original close cannot promote PROTOCOL_COMPLETE after the original deadline. Late valid original closure can settle uncertain submission bookkeeping while observer errors/early closure remain pending. PROTOCOL_COMPLETE and SEALED_CLOSED describe protocol bookkeeping, never native STARTED, OS quiet, successful processing or publication authority.
+
+Callbacks are a trusted future composition boundary. Unit-controlled original-close promises do not establish OS ownership. A future worker bridge must bind the actual original channel and enforce bounded framing. The numeric permit deadline belongs to the parent performance.now() clock domain: it MUST NOT be compared directly with another process's performance.now() or C CLOCK_MONOTONIC. Resolve and test a conservative common monotonic basis before worker/broker dispatch; a new relative TTL on receipt would extend the original deadline by transit time.
+
+Verification: initial missing-factory RED26; independent review found and reproduced a final-command late-deadline promotion (1fail/35pass) and unresolved send acknowledgement after known original closure (1fail/36pass). Both were fixed without reopening dispatch. Final37 protocol cases passed; combined protocol/legacy-command/native-time55 across3suites passed7.344s. Typecheck and diff check passed. No Linux OS process or provider execution is claimed.
+
+Next: independently prove a Linux original-process observer before wiring this protocol. pidfd/subreaper broker feasibility still requires actual owned Linux tests, complete wait/reaping semantics, explicit unknown states, private control/status channels and a reviewed clock-domain bridge. Never replace those gates with numeric PID/PGID absence or protocol completion. Stop before31.

@@ -4,11 +4,13 @@ import { normalizeMessageText } from './message-validation';
 export type MessageContextType = 'LIBRARY_RESOURCE' | 'COMMUNITY_POST';
 export interface MessageContextReference { type: MessageContextType; id: string }
 export interface MessagePayloadInput {
+  attachmentIds?: unknown;
   text?: unknown;
   contextType?: unknown;
   contextId?: unknown;
 }
 export interface NormalizedMessagePayload {
+  attachmentIds?: string[];
   text: string;
   context: MessageContextReference | null;
 }
@@ -25,5 +27,11 @@ export function normalizeMessagePayload(input: MessagePayloadInput): NormalizedM
     }
     context = { type: input.contextType, id: input.contextId.toLowerCase() };
   }
-  return { text: normalizeMessageText(context && input.text == null ? '' : input.text, context !== null), context };
+  let attachmentIds: string[] | undefined;
+  if (input.attachmentIds !== undefined) {
+    if (!Array.isArray(input.attachmentIds) || input.attachmentIds.length > 4 || input.attachmentIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id))) throw new MessageFailure('MESSAGE_INVALID_ATTACHMENT',400,'Message attachments are invalid');
+    attachmentIds = input.attachmentIds.map(id => id.toLowerCase());
+    if (new Set(attachmentIds).size !== attachmentIds.length) throw new MessageFailure('MESSAGE_INVALID_ATTACHMENT',400,'Message attachments are invalid');
+  }
+  return { text: normalizeMessageText(context && input.text == null ? '' : input.text, context !== null), context, ...(attachmentIds ? { attachmentIds } : {}) };
 }

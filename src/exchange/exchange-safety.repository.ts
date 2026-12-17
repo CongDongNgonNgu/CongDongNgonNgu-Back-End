@@ -1,3 +1,4 @@
+import type {SqlQuery} from '../common/sql.port';
 import type { PoolClient } from 'pg';
 import type {
   ExchangeBlockMutationResult,
@@ -71,7 +72,7 @@ export const EXCHANGE_PAIR_ADVISORY_LOCK_SQL = `
   )`;
 
 export async function lockExchangePair(
-  client: PoolClient,
+  client: SqlQuery,
   firstUserId: string,
   secondUserId: string,
 ): Promise<void> {

@@ -1,4 +1,4 @@
-import type { Pool, PoolClient } from 'pg';
+import type { SqlPool, SqlClient } from "../common/sql.port";
 import type {
   AuthSessionRecord,
   AuthTokenPurpose,
@@ -26,7 +26,7 @@ import {
 } from './identity.repository';
 
 export class PostgresIdentityRepository implements IdentityRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: SqlPool) {}
 
   async findUsersByIds(ids: readonly string[]): Promise<UserRecord[]> {
     if (!ids.length) return [];

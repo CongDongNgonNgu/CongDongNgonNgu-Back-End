@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   push:
-    branches: [main]
+    branches: [dev, main]
 
 permissions:
   contents: read
@@ -14,7 +14,22 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  api-cpu-capture-pinned-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up actual TEST runtime Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.14.1'
+      - name: Verify same-isolate inspector coexistence without database or dependencies
+        run: node --test scripts/phase30-api-cpu-capture.node-spec.cjs
   quality:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -31,22 +46,43 @@ jobs:
           --health-retries 10
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 24
+          node-version: '24.18.1'
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
       - name: Deployment shell validation
-        run: bash -n scripts/deploy/transport.sh && bash -n scripts/deploy/release.sh && shellcheck scripts/deploy/*.sh
+        run: bash -n scripts/deploy/transport.sh && bash -n scripts/deploy/release.sh && bash -n scripts/deploy/bootstrap.sh && shellcheck scripts/deploy/*.sh
 
-      - name: Deployment activation and rollback tests
+      - name: Deployment safety tests
         run: node --test scripts/deploy/*.node-spec.cjs
+
+      - name: Isolated Linux accepted-connection ownership tests
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH CDNN_CORRELATION_LINUX_REQUIRED=1 "$(command -v node)" --test scripts/deploy/endpoint-correlation*.node-spec.cjs
+
+      - name: Isolated Linux original-process feasibility proof
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/owned-process-probe.node-spec.cjs
+
+      - name: Isolated Linux fixed-command observation experiment
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH "$(command -v node)" --test scripts/phase30-native-broker/fixed-command-probe.node-spec.cjs
 
       - name: Lint
         run: npm run lint
@@ -55,10 +91,120 @@ jobs:
         run: npm run typecheck
 
       - name: Native packaging and TEST target guards
-        run: node --test scripts/build-phase30-processors.test.cjs scripts/package-phase30-time.test.cjs scripts/phase30-sql-target.test.cjs scripts/stage-phase30-archive.test.cjs
+        run: node --test scripts/build-phase30-processors.test.cjs scripts/package-phase30-processors.test.cjs scripts/stage-phase30-archive.test.cjs scripts/package-phase30-time.test.cjs scripts/phase30-sql-target.test.cjs scripts/phase30-native-sql-workflow.test.cjs scripts/phase30-prepare-diagnostic-schema.node-spec.cjs scripts/phase30-start-diagnostic.node-spec.cjs scripts/build-phase30-diagnostic.node-spec.cjs
 
       - name: Package checksum-pinned TEST native processors
         run: npm run build:attachments -- --download
+
+      - name: Isolated preflight cost measurement - no native execution
+        timeout-minutes: 1
+        run: node scripts/phase30-native-broker/preflight-cost.cjs
+        env:
+          PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/dist/attachments/processors
+
+      - name: Isolated audit-only write-first experiment and complete fault proof
+        id: audit_write_first
+        timeout-minutes: 2
+        run: |
+          node --test scripts/phase30-native-broker/audit-write-first-cost.test.cjs
+          node scripts/phase30-native-broker/audit-write-first-cost.cjs
+        env:
+          PHASE30_PROCESSOR_DIR: ${{ github.workspace }}/dist/attachments/processors
+
+      - name: Preserve isolated audit-write-first evidence
+        if: ${{ always() && steps.audit_write_first.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: isolated-audit-write-first-evidence
+          if-no-files-found: error
+          retention-days: 30
+          path: ${{ runner.temp }}/phase30-audit-write-first-evidence.json
+
+      - name: Explicit source-pinned broker package and ABI inspection
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-phase30-native-broker.test.cjs scripts/phase30-native-broker/original-read-barrier.test.cjs
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { packageBroker } = require('./scripts/package-phase30-native-broker.cjs');
+          (async () => {
+            for (const [kind, variable] of [['TIME_VERSION', 'PHASE30_BROKER_SHA256'], ['FFMPEG_VERSION', 'PHASE30_FFMPEG_VERSION_BROKER_SHA256'], ['FFPROBE_VERSION', 'PHASE30_FFPROBE_VERSION_BROKER_SHA256'], ['SOURCE_PROBE', 'PHASE30_SOURCE_PROBE_BROKER_SHA256'], ['SOURCE_DECODE', 'PHASE30_SOURCE_DECODE_BROKER_SHA256'], ['NORMALIZE_VIDEO', 'PHASE30_NORMALIZE_VIDEO_BROKER_SHA256'], ['NORMALIZE_AUDIO', 'PHASE30_NORMALIZE_AUDIO_BROKER_SHA256'], ['OUTPUT_PROBE', 'PHASE30_OUTPUT_PROBE_BROKER_SHA256'], ['OUTPUT_DECODE', 'PHASE30_OUTPUT_DECODE_BROKER_SHA256'], ['THUMBNAIL', 'PHASE30_THUMBNAIL_BROKER_SHA256'], ['THUMBNAIL_DECODE', 'PHASE30_THUMBNAIL_DECODE_BROKER_SHA256']]) {
+              const result = await packageBroker({ kind });
+              console.log('BROKER_PACKAGE_OBSERVATION=' + JSON.stringify(result.manifest));
+              fs.appendFileSync(process.env.GITHUB_ENV, variable + '=' + result.brokerSha256 + '\n');
+            }
+          })().catch(error => {
+            console.error('BROKER_PACKAGE=REJECTED REASON=' + error.message);
+            if (error.observedVersions) console.error('ACTUAL_GLIBC_REQUIREMENTS=' + error.observedVersions.join(','));
+            if (error.diagnostic) console.error(error.diagnostic);
+            process.exitCode = 1;
+          });
+          NODE
+
+      - name: Isolated original pinned GNU Time observation
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-probe.node-spec.cjs
+
+      - name: Original parent source port and native child proof
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256" PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-time-parent.node-spec.cjs
+
+      - name: Original GNUtime source and normalized output custody
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256" PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256" PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256" PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256" PHASE30_NORMALIZE_VIDEO_BROKER_SHA256="$PHASE30_NORMALIZE_VIDEO_BROKER_SHA256" PHASE30_NORMALIZE_AUDIO_BROKER_SHA256="$PHASE30_NORMALIZE_AUDIO_BROKER_SHA256" PHASE30_OUTPUT_PROBE_BROKER_SHA256="$PHASE30_OUTPUT_PROBE_BROKER_SHA256" PHASE30_OUTPUT_DECODE_BROKER_SHA256="$PHASE30_OUTPUT_DECODE_BROKER_SHA256" PHASE30_THUMBNAIL_BROKER_SHA256="$PHASE30_THUMBNAIL_BROKER_SHA256" PHASE30_THUMBNAIL_DECODE_BROKER_SHA256="$PHASE30_THUMBNAIL_DECODE_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-source-parent.node-spec.cjs
+
+      - name: Pinned native proc FD seek and reopen compatibility
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/native-fd-compat.node-spec.cjs
+
+      - name: Package original Node worker custodian as runner
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/package-phase30-worker-custodian.test.cjs
+          node <<'NODE'
+          const fs = require('node:fs');
+          const {packageWorker} = require('./scripts/package-phase30-worker-custodian.cjs');
+          packageWorker().then(manifest => {
+            console.log('WORKER_PACKAGE_OBSERVATION=' + JSON.stringify(manifest));
+            fs.appendFileSync(process.env.GITHUB_ENV, 'PHASE30_WORKER_BROKER_SHA256=' + manifest.binary.sha256 + '\n');
+          }).catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
+
+      - name: Original controlled Node worker custody
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256" "$(command -v node)" --test scripts/phase30-native-broker/worker-custodian.node-spec.cjs
+
+      - name: Portable positive boundary guards
+        run: |
+          set -euo pipefail
+          node --test scripts/phase30-native-broker/unit-boundary.node-spec.cjs
+          PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" node scripts/phase30-native-broker/whole-video-job.node-spec.cjs --prepare-unit-boundary "$RUNNER_TEMP/phase30-unit-boundary-ci"
+
+      - name: Connected original whole-video worker and ten native commands
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env -u NODE_OPTIONS -u NODE_PATH PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256" PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256" PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256" PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256" PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256" PHASE30_NORMALIZE_VIDEO_BROKER_SHA256="$PHASE30_NORMALIZE_VIDEO_BROKER_SHA256" PHASE30_NORMALIZE_AUDIO_BROKER_SHA256="$PHASE30_NORMALIZE_AUDIO_BROKER_SHA256" PHASE30_OUTPUT_PROBE_BROKER_SHA256="$PHASE30_OUTPUT_PROBE_BROKER_SHA256" PHASE30_OUTPUT_DECODE_BROKER_SHA256="$PHASE30_OUTPUT_DECODE_BROKER_SHA256" PHASE30_THUMBNAIL_BROKER_SHA256="$PHASE30_THUMBNAIL_BROKER_SHA256" PHASE30_THUMBNAIL_DECODE_BROKER_SHA256="$PHASE30_THUMBNAIL_DECODE_BROKER_SHA256" PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256" PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors" "$(command -v node)" --test scripts/phase30-native-broker/whole-video-job.node-spec.cjs
 
       - name: Unit tests
         run: npm test -- --runInBand
@@ -83,19 +229,6 @@ jobs:
       - name: End-to-end tests
         run: npm run test:e2e -- --runInBand
 
-      - name: Build
-        run: npm run build
-
-      - name: PostgreSQL18 study-group transaction proof
-        run: npm run test:study-groups
-        env:
-          PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
-
-      - name: PostgreSQL18 reviewed Library relation proof
-        run: npm run test:library-relations
-        env:
-          PHASE23_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
-
       - name: Prepare ephemeral PostgreSQL18 baseline extensions
         run: |
           node <<'NODE'
@@ -113,6 +246,105 @@ jobs:
           NODE
         env:
           PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+
+      - name: Owned PostgreSQL18 with actual pinned VIDEO native originals
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/compile-native-video-sql-proof.test.cjs scripts/verify-native-video-sql-entry.test.cjs scripts/native-video-sql-watchdog.test.cjs
+          IFS=$'\t' read -r entry manifest_pin <<< "$(node scripts/compile-native-video-sql-proof.cjs)"
+          native_env=(
+            PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C NODE_ENV=test
+            PHASE22_TEST_DATABASE_URL=postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+            PHASE30_PROCESSOR_DIR="$GITHUB_WORKSPACE/dist/attachments/processors"
+            PHASE30_BROKER_SHA256="$PHASE30_BROKER_SHA256"
+            PHASE30_FFMPEG_VERSION_BROKER_SHA256="$PHASE30_FFMPEG_VERSION_BROKER_SHA256"
+            PHASE30_FFPROBE_VERSION_BROKER_SHA256="$PHASE30_FFPROBE_VERSION_BROKER_SHA256"
+            PHASE30_SOURCE_PROBE_BROKER_SHA256="$PHASE30_SOURCE_PROBE_BROKER_SHA256"
+            PHASE30_SOURCE_DECODE_BROKER_SHA256="$PHASE30_SOURCE_DECODE_BROKER_SHA256"
+            PHASE30_NORMALIZE_VIDEO_BROKER_SHA256="$PHASE30_NORMALIZE_VIDEO_BROKER_SHA256"
+            PHASE30_NORMALIZE_AUDIO_BROKER_SHA256="$PHASE30_NORMALIZE_AUDIO_BROKER_SHA256"
+            PHASE30_OUTPUT_PROBE_BROKER_SHA256="$PHASE30_OUTPUT_PROBE_BROKER_SHA256"
+            PHASE30_OUTPUT_DECODE_BROKER_SHA256="$PHASE30_OUTPUT_DECODE_BROKER_SHA256"
+            PHASE30_THUMBNAIL_BROKER_SHA256="$PHASE30_THUMBNAIL_BROKER_SHA256"
+            PHASE30_THUMBNAIL_DECODE_BROKER_SHA256="$PHASE30_THUMBNAIL_DECODE_BROKER_SHA256"
+            PHASE30_WORKER_BROKER_SHA256="$PHASE30_WORKER_BROKER_SHA256"
+          )
+          for mode in positive revoked; do
+            sudo -n timeout --signal=TERM --kill-after=5s 90s unshare --pid --fork --mount-proc --kill-child=SIGKILL -- env -i "${native_env[@]}" "$(command -v node)" "$GITHUB_WORKSPACE/scripts/verify-native-video-sql-entry.cjs" "$entry" "$manifest_pin" "$mode"
+          done
+
+      - name: Export diagnostic processor resource descriptor (consistency only)
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/export-phase30-diagnostic-resources.test.cjs
+          node scripts/export-phase30-diagnostic-resources.cjs "$GITHUB_SHA"
+
+      - name: Preserve diagnostic resource descriptor for independent operator review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: diagnostic-processor-resource-descriptor
+          if-no-files-found: error
+          retention-days: 30
+          path: dist/processors/phase30-diagnostic/resources.json
+
+      - name: Build
+        run: npm run build
+
+      - name: Actual clean-Node diagnostic COLD import
+        timeout-minutes: 2
+        run: node --test scripts/phase30-diagnostic-cold-proof.node-spec.cjs
+
+      - name: Stage already-reviewed pinned application for PM2 rehearsal
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/stage-reviewed-baseline.test.cjs
+          node scripts/stage-reviewed-baseline.cjs
+          unzip -q "$RUNNER_TEMP/cdnn-pinned-application/reviewed-baseline.zip" -d "$RUNNER_TEMP/cdnn-pinned-application"
+          npm ci --prefix "$RUNNER_TEMP/cdnn-pinned-application/source" --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+
+      - name: Representative isolated PM2 launch, resurrection and recovery
+        timeout-minutes: 8
+        env:
+          CDNN_TEST_APPLICATION_ROOT: ${{ runner.temp }}/cdnn-pinned-application/source
+          CDNN_TEST_PM2_ROOT: ${{ runner.temp }}/cdnn-pm2-tools-7.0.3/node_modules/pm2
+          CDNN_PM2_REHEARSAL_REPORT: ${{ runner.temp }}/cdnn-pm2-rehearsal-summary.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v24.18.1
+          tool_root="$RUNNER_TEMP/cdnn-pm2-tools-7.0.3"
+          test ! -e "$tool_root"
+          mkdir -m 700 "$tool_root"
+          npm install --prefix "$tool_root" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --save-exact pm2@7.0.3
+          node -e 'const fs=require("node:fs");const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));for(const x of Object.values(p.packages||{})){if(x.resolved){const u=new URL(x.resolved);if(u.origin!=="https://registry.npmjs.org"||u.username||u.password||u.search||u.hash)throw Error("Unexpected public test-tool lock source");}}' "$tool_root/package-lock.json"
+          node scripts/deploy/pm2-recovery-rehearsal.cjs
+
+      - name: Preserve sanitized PM2 rehearsal and public test-tool lock
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: isolated-pm2-recovery-evidence
+          if-no-files-found: warn
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/cdnn-pm2-rehearsal-summary.json
+            ${{ runner.temp }}/cdnn-pm2-tools-7.0.3/package-lock.json
+
+      - name: PostgreSQL18 study-group transaction proof
+        run: npm run test:study-groups
+        env:
+          PHASE22_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
+
+      - name: PostgreSQL18 reviewed Library relation proof
+        run: npm run test:library-relations
+        env:
+          PHASE23_TEST_DATABASE_URL: postgresql://postgres@localhost:5432/congdongngonngu_phase22_ci
 
       - name: PostgreSQL18 connection transactions and notification privacy
         run: npm run test:connections
@@ -134,6 +366,9 @@ jobs:
 
       - name: Security audit
         run: npm audit --audit-level=high
+
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=moderate
 
   production:
     needs: quality
