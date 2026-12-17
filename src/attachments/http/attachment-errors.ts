@@ -1,4 +1,4 @@
-﻿import { HttpException, Logger } from "@nestjs/common";
+﻿import { HttpException } from "@nestjs/common";
 import { SessionFailure } from "../../auth/session/session.service";
 import { AttachmentAuthorizationError } from "../authorization/attachment-authorization";
 import { AttachmentValidationError } from "../validation/validation-error";
@@ -45,20 +45,6 @@ const unsupported = (code: string) =>
  * existing generic500 filter. Unknown HttpException is deliberately stripped of
  * its payload because that filter would otherwise expose its arbitrary response.
  */
-const unexpectedLogger = new Logger('Attachments');
-/** Unknown failures remain generic to clients. Never log messages, requests,
- * arbitrary error fields or full stacks: those can contain provider credentials. */
-function reportUnexpectedFailure(error: unknown): void {
-  try {
-    const kind = error instanceof TypeError ? 'TYPE_ERROR' : error instanceof ReferenceError ? 'REFERENCE_ERROR' : error instanceof RangeError ? 'RANGE_ERROR' : 'UNKNOWN';
-    const code = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined;
-    const pgCode = ['23503','42P01','42703','42883','22P02','23514','40001','40P01','57014'].includes(code) ? code : null;
-    const stack = error instanceof Error ? error.stack : undefined;
-    const site = typeof stack === 'string' ? stack.slice(0,8192).split('\n').slice(1).join('\n').match(/(?:attachment\.controller|attachment-runtime|attachment-initiation-repository|attachment-read-service|attachment-quota-ledger|attachment-draft-repository|attachment-access|session\.service)\.(?:[cm]?js|ts):[0-9]+:[0-9]+/)?.[0] ?? null : null;
-    unexpectedLogger.error(JSON.stringify({code:'ATTACHMENT_UNEXPECTED_FAILURE',kind,pgCode,site}));
-  } catch { /* Logging cannot replace the original failure. */ }
-}
-
 export function attachmentHttpError(error: unknown): HttpException {
   if (error instanceof SessionFailure) {
     const code = error.code;
@@ -225,7 +211,6 @@ export function attachmentHttpError(error: unknown): HttpException {
         return unavailable();
     }
   }
-  reportUnexpectedFailure(error);
   if (error instanceof HttpException) throw new Error("Internal server error");
   throw error;
 }

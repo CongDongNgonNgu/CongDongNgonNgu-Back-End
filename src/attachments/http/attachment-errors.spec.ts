@@ -1,4 +1,4 @@
-﻿import { HttpException, Logger, type ArgumentsHost } from "@nestjs/common";
+﻿import { HttpException, type ArgumentsHost } from "@nestjs/common";
 import { attachmentHttpError } from "./attachment-errors";
 import { ApiExceptionFilter } from "../../common/http/api-exception.filter";
 import { SessionFailure } from "../../auth/session/session.service";
@@ -307,28 +307,5 @@ describe("HTTP attachment failures use explicit classes and constant safe respon
     } catch (observed) {
       expect(observed).toBe(error);
     }
-  });
-});
-
-
-describe('unexpected attachment failure diagnostics preserve privacy', () => {
-  afterEach(() => jest.restoreAllMocks());
-  it('records only a fixed error kind, allowlisted SQL code and application source coordinate', () => {
-    const log=jest.spyOn(Logger.prototype,'error').mockImplementation(() => undefined);
-    const error=Object.assign(new TypeError('Cookie SECRET signed-url private.txt'),{code:'23503',detail:'PASSWORD SECRET'});
-    error.stack='TypeError: SECRET\n    at initiate (/app/dist/attachments/http/attachment.controller.js:164:22)';
-    expect(() => attachmentHttpError(error)).toThrow(error);
-    expect(log).toHaveBeenCalledWith(JSON.stringify({code:'ATTACHMENT_UNEXPECTED_FAILURE',kind:'TYPE_ERROR',pgCode:'23503',site:'attachment.controller.js:164:22'}));
-    expect(JSON.stringify(log.mock.calls)).not.toMatch(/SECRET|Cookie|private.txt|PASSWORD/);
-  });
-  it('does not log arbitrary codes or paths and keeps the original error', () => {
-    const log=jest.spyOn(Logger.prototype,'error').mockImplementation(() => undefined);
-    const error=Object.assign(new Error('SECRET'),{code:'SECRET'});error.stack='Error: SECRET\n at /private/SECRET.js:1:2';
-    expect(() => attachmentHttpError(error)).toThrow(error);
-    expect(log).toHaveBeenCalledWith(JSON.stringify({code:'ATTACHMENT_UNEXPECTED_FAILURE',kind:'UNKNOWN',pgCode:null,site:null}));
-  });
-  it('does not let a logging failure replace the original failure', () => {
-    jest.spyOn(Logger.prototype,'error').mockImplementation(() => {throw Error('sink unavailable');});
-    const error=new Error('original');expect(() => attachmentHttpError(error)).toThrow(error);
   });
 });
