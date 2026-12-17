@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 mode=${1:-read-only}
-if (( $# > 1 )) || [[ "$mode" != read-only && "$mode" != bounded-resource-namespace && "$mode" != bounded-original-video ]]; then
+if (( $# > 1 )) || [[ "$mode" != read-only-isolation-permission && "$mode" != read-only && "$mode" != bounded-resource-namespace && "$mode" != bounded-original-video ]]; then
   printf 'PREFLIGHT_MODE_INVALID\n' >&2; exit 2
 fi
 if [[ "$mode" != read-only ]]; then
@@ -25,6 +25,27 @@ printf '%s\n' "$CDNN_KNOWN_HOSTS" > "$scratch/known_hosts"
 unset CDNN_SSH_PRIVATE_KEY CDNN_KNOWN_HOSTS
 ssh-keygen -y -P '' -f "$scratch/key" > /dev/null
 ssh-keygen -F "$CDNN_SSH_HOST" -f "$scratch/known_hosts" > /dev/null
+# BEGIN READONLY ISOLATION PERMISSION
+if [[ "$mode" == read-only-isolation-permission ]]; then
+  # Listing permission never starts a root service or changes host configuration.
+  timeout --signal=TERM --kill-after=2s 20s ssh -i "$scratch/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$scratch/known_hosts" "$CDNN_SSH_USER@$CDNN_SSH_HOST" 'node' <<'ISOLATION_PERMISSION_REMOTE'
+const {execFileSync}=require('node:child_process');
+let status='UNAVAILABLE';
+try {
+  execFileSync('/usr/bin/sudo',['-n','-l','--','/usr/bin/systemd-run',
+    '--unit=cdnn-phase30-test-permission','--collect','--wait','--pipe','--quiet',
+    '--property=DynamicUser=yes','--property=ProtectSystem=strict','--property=ProtectHome=yes',
+    '--property=PrivateTmp=yes','--property=NoNewPrivileges=yes','--property=CPUQuota=100%',
+    '--property=MemoryMax=512M','--property=MemorySwapMax=0','--property=TasksMax=64',
+    '--property=RuntimeMaxSec=600s','/usr/bin/true'],
+    {env:{PATH:'/usr/bin:/bin',LANG:'C',LC_ALL:'C'},timeout:5000,killSignal:'SIGKILL',maxBuffer:4096,stdio:['ignore','ignore','ignore']});
+  status='ALLOWED_CANDIDATE_ONLY';
+} catch(error) { if(error?.status===1)status='DENIED_OR_REQUIRES_INTERACTION'; }
+console.log(JSON.stringify({readonlyIsolatedTestPermission:{status,executedPrivilegedCommand:false,createdUnit:false,changedConfiguration:false,applicationCredentialValuesRead:false,scope:'PERMISSION_LIST_ONLY_NOT_CONTAINMENT_OR_RUNTIME_PROOF'}}));
+ISOLATION_PERMISSION_REMOTE
+  exit 0
+fi
+# END READONLY ISOLATION PERMISSION
 if [[ "$mode" == read-only ]]; then
 ssh -i "$scratch/key" -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o "UserKnownHostsFile=$scratch/known_hosts" "$CDNN_SSH_USER@$CDNN_SSH_HOST" 'bash -seu' <<'REMOTE'
 test "$(id -un)" = cdnn-deploy

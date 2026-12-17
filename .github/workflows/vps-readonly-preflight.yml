@@ -8,6 +8,7 @@ on:
         default: read-only
         options:
           - read-only
+          - read-only-isolation-permission
           - bounded-resource-namespace
           - bounded-original-video
 permissions:
