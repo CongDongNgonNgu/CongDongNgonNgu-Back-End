@@ -114,7 +114,13 @@ class RetentionTest(unittest.TestCase):
         _, original, _ = self.group(1, "rolled_back")
         proc = subprocess.Popen(["sleep", "30"], cwd=original)
         try:
-            self.assertNotIn(original, self.actions(refs=retention.process_references(self.base)))
+            processes = [Path("/proc") / str(proc.pid)]
+            refs = retention.process_references(self.base, processes)
+            self.assertIn(str(original), refs)
+            self.assertNotIn(original, self.actions(refs=refs))
+            with patch.object(retention.os, "readlink", side_effect=PermissionError):
+                with self.assertRaisesRegex(ValueError, "Cannot inspect application process"):
+                    retention.process_references(self.base, processes)
         finally:
             proc.terminate()
             proc.wait(timeout=5)

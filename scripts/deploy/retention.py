@@ -53,10 +53,10 @@ def walk(p, device, owner):
             yield entry
 
 
-def process_references(base):
+def process_references(base, processes=None):
     refs = set()
     owner = base.stat().st_uid
-    for proc in Path("/proc").iterdir():
+    for proc in Path("/proc").iterdir() if processes is None else processes:
         if not proc.name.isdecimal():
             continue
         try:
