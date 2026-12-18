@@ -23,7 +23,7 @@ python3 scripts/deploy/retention.py --dry-run
 python3 scripts/deploy/retention.py --apply
 ```
 
-The dry-run acquires the app lock and lists prospective deletions. Apply uses the same
+The dry-run acquires the app lock and lists prospective deletions. The reference scan can inspect readable app-local directories with mixed ownership and still protects their symlink targets. Deletion candidates must match the app owner and filesystem. Apply uses the same
 lock and rechecks process references. Neither command restarts services, reads .env
 contents, accesses a database, or removes assets from live dist. Deployment metadata
 is retained in .deployment-ledger.jsonl and .deployment-history/<run>/ before source
