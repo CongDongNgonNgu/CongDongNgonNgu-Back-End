@@ -49,4 +49,7 @@ echo "$sha" > .source-sha
 export CDNN_TRANSPORT_LOCKED=1
 exec bash scripts/deploy/release.sh "$sha" "$run" "$profile"
 REMOTE
-ssh "${options[@]}" "$target" "bash -c '$remote' bash '$base' '$release' '$digest' '$APPROVED_SHA' '$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' '${profile:-production}'" < "$scratch/source.tar"
+# Construct the remote command locally from the fixed program and validated arguments.
+printf -v remote_command "bash -c '%s' bash '%s' '%s' '%s' '%s' '%s' '%s'" \
+  "$remote" "$base" "$release" "$digest" "$APPROVED_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${profile:-production}"
+ssh "${options[@]}" "$target" "$remote_command" < "$scratch/source.tar"
