@@ -3,7 +3,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {spawnSync}=require('node:child_process');
 const backend=fs.existsSync(path.join(__dirname,'runtime-snapshot.cjs'));
-const cases=backend?['none','build','health','swap','stop','restart','drift']:['none','build','health','swap'];
+const cases=backend?['none','build','health','swap','stop','restart','drift','interrupt']:['none','build','health','swap','interrupt'];
 for(const failure of cases)test('real-directory release and recovery: '+failure,{skip:process.platform!=='linux'},()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'cdnn-dir-release-'));
  try{
@@ -25,7 +25,7 @@ for(const failure of cases)test('real-directory release and recovery: '+failure,
    node:'if [ "$1" = -p ]; then echo 24; elif [ "$1" = scripts/deploy/check-migrations.cjs ] || [[ "$1" == --env-file=* ]]; then exit 0; elif [ "$1" = scripts/deploy/runtime-snapshot.cjs ]; then case "$2" in capture) printf "{}" > "$3";; unchanged) test ! -f "$TEST_BASE/stopped";; restarted) if [ "$FAILURE" = drift ] && grep -q "new index" "$TEST_BASE/dist/index.html"; then exit 1; fi;; recoverable) if [ "$FAILURE" = drift ] && grep -q "new index" "$TEST_BASE/dist/index.html"; then exit 1; fi;; esac; else exec "$NODE_EXE" "$@"; fi',
    sleep:'exit 0',
    pm2:'printf "%s %s\\n" "$1" "$2" >> "$TEST_BASE/lifecycle"; test "$2" = cdnn-backend; if [ "$1" = stop ]; then [ "$FAILURE" != stop ] || exit 1; touch "$TEST_BASE/stopped"; else if [ "$FAILURE" = restart ] && [ ! -f "$TEST_BASE/restart-failed" ]; then touch "$TEST_BASE/restart-failed"; exit 1; fi; rm -f "$TEST_BASE/stopped"; fi',
-   python3:'if [ "$FAILURE" = swap ] && [ "$2" = "$TEST_BASE/dist" ] && [ ! -f "$TEST_BASE/swap-failed" ]; then touch "$TEST_BASE/swap-failed"; exit 1; fi; exec /usr/bin/python3 "$@"'
+   python3:'if [ "$FAILURE" = interrupt ] && [ "$2" = "$TEST_BASE/dist" ]; then /usr/bin/python3 "$@"; kill -KILL "$PPID"; exit 0; fi; if [ "$FAILURE" = swap ] && [ "$2" = "$TEST_BASE/dist" ] && [ ! -f "$TEST_BASE/swap-failed" ]; then touch "$TEST_BASE/swap-failed"; exit 1; fi; exec /usr/bin/python3 "$@"'
   };
   for(const [name,body] of Object.entries(scripts))fs.writeFileSync(path.join(bin,name),'#!/usr/bin/env bash\nset -eu\n'+body+'\n',{mode:0o755});
   const source=fs.readFileSync(path.join(__dirname,'release.sh'),'utf8').replace(/base=\/var\/www\/congdongngonngu\/(backend|frontend)/,'base='+base);
@@ -34,7 +34,7 @@ for(const failure of cases)test('real-directory release and recovery: '+failure,
   assert.equal(r.error,undefined);assert.equal(r.status===0,failure==='none',r.stdout+'\n'+r.stderr);
   assert.equal(fs.lstatSync(old).isDirectory(),true);assert.equal(fs.lstatSync(old).isSymbolicLink(),false);
   assert.equal(fs.readFileSync(path.join(base,'.env'),'utf8'),'PRIVATE_FIXTURE_UNCHANGED=yes\n');assert.equal(fs.statSync(path.join(base,'.env')).ino,envStat.ino);assert.equal(fs.statSync(path.join(base,'.env')).mode,envStat.mode);
-  const expectedNew=failure==='none'||failure==='drift';assert.equal(fs.readFileSync(path.join(old,'index.html'),'utf8'),expectedNew?'new index':'old index');
+  const expectedNew=failure==='none'||failure==='drift'||failure==='interrupt';assert.equal(fs.readFileSync(path.join(old,'index.html'),'utf8'),expectedNew?'new index':'old index');
   if(failure==='none'){
    const original=path.join(base,'.cdnn-next-'+sha+'-1-1');assert.equal(fs.statSync(original).ino,oldInode);assert.equal(fs.readFileSync(path.join(original,'index.html'),'utf8'),'old index');
    if(backend)assert.equal(fs.realpathSync(path.join(old,'node_modules')),path.join(release,'node_modules'));
@@ -44,6 +44,14 @@ for(const failure of cases)test('real-directory release and recovery: '+failure,
   if(backend&&['health','swap','restart'].includes(failure))assert.equal(fs.statSync(old).ino,oldInode);
   if(failure==='build')assert.equal(fs.existsSync(path.join(base,'lifecycle')),false);
   if(!backend)assert.equal(fs.existsSync(path.join(base,'lifecycle')),false);
+  if(failure==='interrupt'){
+   assert.equal(r.signal,'SIGKILL');
+   assert.equal(fs.existsSync(path.join(release,'activation-intent.json')),true);
+   assert.equal(fs.existsSync(path.join(base,'.cdnn-next-'+sha+'-1-1')),true);
+   const check=spawnSync('/usr/bin/python3',[retentionPath,'--check'],{cwd:base,encoding:'utf8',timeout:5000});
+   assert.equal(check.status,1,check.stdout+check.stderr);
+   assert.match(check.stderr,/Unresolved deployment/);
+  }
   if(failure==='drift')assert.equal(JSON.parse(fs.readFileSync(path.join(base,'.deployment-ledger.jsonl'),'utf8').trim()).result,'rollback_failed');
  }finally{fs.rmSync(base,{recursive:true,force:true});}
 });
