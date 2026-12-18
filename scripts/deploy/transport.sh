@@ -20,7 +20,33 @@ target="$CDNN_SSH_USER@$CDNN_SSH_HOST"
 release="/var/www/congdongngonngu/backend/.releases/$APPROVED_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 git archive --format=tar "$APPROVED_SHA" > "$scratch/source.tar"
 digest=$(sha256sum "$scratch/source.tar" | cut -d ' ' -f 1)
-# Send fixed shell programs through stdin; every substituted value is validated hex/digits or a fixed path.
-printf 'umask 077\nid -un | grep -qx cdnn-deploy\nmkdir -p /var/www/congdongngonngu/backend/.releases\nmkdir "%s"\n' "$release" | ssh "${options[@]}" "$target" 'bash -seu'
-scp "${options[@]}" "$scratch/source.tar" "$target:$release/source.tar"
-printf 'cd "%s"\necho "%s  source.tar" | sha256sum -c -\ntar -xf source.tar\nrm source.tar\necho "%s" > .source-sha\nbash scripts/deploy/release.sh "%s" "%s-%s"\n' "$release" "$digest" "$APPROVED_SHA" "$APPROVED_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | ssh "${options[@]}" "$target" 'bash -seu'
+# Stream the archive and hold the same app lock from staging through activation.
+base=${release%/.releases/*}
+read -r -d '' remote <<'REMOTE' || true
+set -euo pipefail
+umask 077
+base=$1
+release=$2
+digest=$3
+sha=$4
+run=$5
+profile=$6
+test "$(id -un)" = cdnn-deploy
+test "$(realpath -e "$base")" = "$base"
+test ! -L "$base/.deploy.lock"
+exec 9> "$base/.deploy.lock"
+flock -n 9
+mkdir -p "$base/.releases"
+test "$(realpath -e "$base/.releases")" = "$base/.releases"
+mkdir "$release"
+cd "$release"
+touch .retention-staging
+cat > source.tar
+echo "$digest  source.tar" | sha256sum -c -
+tar -xf source.tar
+rm source.tar
+echo "$sha" > .source-sha
+export CDNN_TRANSPORT_LOCKED=1
+exec bash scripts/deploy/release.sh "$sha" "$run" "$profile"
+REMOTE
+ssh "${options[@]}" "$target" "bash -c '$remote' bash '$base' '$release' '$digest' '$APPROVED_SHA' '$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' '${profile:-production}'" < "$scratch/source.tar"
