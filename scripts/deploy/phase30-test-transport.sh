@@ -32,15 +32,42 @@ project=/var/www/congdongngonngu/backend
 test "$(realpath -e "$project")" = "$project"
 test -d "$project"
 test -w "$project"
+# Read only this project's known Nginx candidates and delegated-command listings.
+# Never dump nginx -T, private configuration contents or other virtual hosts.
+python3 -I - <<'ROUTE_METADATA'
+import json,os,pathlib,re,subprocess
+records=[]
+for raw in ['/etc/nginx/sites-enabled/congdongngonngu.vn','/etc/nginx/sites-enabled/congdongngonngu','/etc/nginx/sites-enabled/congdongngonngu.conf','/etc/nginx/conf.d/congdongngonngu.conf']:
+ p=pathlib.Path(raw);record={'path':raw,'exists':p.exists()}
+ if p.exists():
+  q=p.resolve();safe=q.parent in [pathlib.Path('/etc/nginx/sites-available'),pathlib.Path('/etc/nginx/sites-enabled'),pathlib.Path('/etc/nginx/conf.d')] and q.name.startswith('congdongngonngu')
+  record.update(readable=safe and os.access(q,os.R_OK),writable=safe and os.access(q,os.W_OK))
+  if record['readable']:
+   try:
+    with q.open('rb') as source:data=source.read(65537)
+    if len(data)<=65536:
+     text=data.decode('utf-8');names=set(' '.join(re.findall(r'(?m)^\s*server_name\s+([^;]+);',text)).split())
+     record['projectOnlyServerNames']=bool(names) and names<={'congdongngonngu.vn','www.congdongngonngu.vn','api.congdongngonngu.vn'}
+     record['projectIncludes']=sorted(set(re.findall(r'include\s+(/var/www/congdongngonngu/[A-Za-z0-9_./*\-]+)\s*;',text)))
+   except (OSError,UnicodeError):record['readable']=False
+ records.append(record)
+def listed(args):
+ try:return 'ALLOWED_CANDIDATE_ONLY' if subprocess.run(['/usr/bin/sudo','-n','-l','--']+args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3,env={'PATH':'/usr/sbin:/usr/bin:/bin','LC_ALL':'C'}).returncode==0 else 'DENIED_OR_UNAVAILABLE'
+ except (OSError,subprocess.TimeoutExpired):return 'DENIED_OR_UNAVAILABLE'
+print(json.dumps({'projectTestRouting':records,'nginxConfigTestPermission':listed(['/usr/sbin/nginx','-t']),'nginxReloadPermission':listed(['/usr/bin/systemctl','reload','nginx']),'privilegedCommandExecuted':False,'configurationChanged':False}))
+ROUTE_METADATA
 base="$project/.phase30-test"
-for directory in "$base" "$base/config" "$base/releases"; do
+for directory in "$base" "$base/releases"; do
  if [[ ! -e "$directory" && ! -L "$directory" ]]; then mkdir -m 700 "$directory"; fi
  test "$(realpath -e "$directory")" = "$directory"
  test "$(stat -c '%a:%U' "$directory")" = 700:cdnn-deploy
 done
-config="$base/config/test.env"
+config="$project/.env"
 if [[ ! -f "$config" || -L "$config" ]] || [[ "$(realpath -e "$config")" != "$config" || "$(stat -c '%a:%U:%h' "$config")" != 600:cdnn-deploy:1 ]]; then
- printf 'PRIVATE_TEST_CONFIG_REQUIRED; noSoftwareStaged=true\n' >&2
+ if [[ -f "$config" && ! -L "$config" && "$(realpath -e "$config")" == "$config" ]]; then
+  printf 'VPS_BACKEND_ENV_FILE_METADATA=%s\n' "$(stat -c '%a:%U:%h' "$config")" >&2
+ fi
+ printf 'VPS_BACKEND_ENV_REQUIRED; noSoftwareStaged=true\n' >&2
  exit 1
 fi
 stage="$base/releases/$1-$2"
