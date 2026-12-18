@@ -1,0 +1,105 @@
+name: Isolated Phase30 TEST API
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '.github/workflows/phase30-vps-test-api.yml'
+      - 'scripts/deploy/phase30-test-*'
+      - 'scripts/phase30-sql-target.cjs'
+      - 'src/config/**'
+      - 'src/attachments/**'
+      - 'package*.json'
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [start, stop]
+        required: true
+      source_sha:
+        description: Stop only - exact source printed by the start run
+        type: string
+      start_run:
+        description: Stop only - exact start run id-attempt
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: phase30-isolated-test-api-${{ github.event_name == 'workflow_dispatch' && 'deploy' || github.ref }}
+  cancel-in-progress: false
+jobs:
+  bundle-validation:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.18.1'
+      - name: Focused fail-closed deployment tests
+        run: |
+          shellcheck scripts/deploy/phase30-test-*.sh
+          node --test scripts/deploy/phase30-test-deploy.node-spec.cjs
+      - name: Real application bundle roundtrip without deployment secrets
+        run: |
+          export TEST_SOURCE_SHA="$(git rev-parse HEAD)"
+          bash scripts/deploy/phase30-test-build.sh
+  deploy:
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.18.1'
+      - name: Guard exact current main and its latest successful push CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST_ACTION: ${{ inputs.action }}
+          STOP_SHA: ${{ inputs.source_sha }}
+          STOP_RUN: ${{ inputs.start_run }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = CongDongNgonNgu/CongDongNgonNgu-Back-End
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$TEST_ACTION" == stop ]]; then
+            [[ "$STOP_SHA" =~ ^[a-f0-9]{40}$ && "$STOP_RUN" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
+            printf 'TEST_SOURCE_SHA=%s\nTEST_RUN=%s\n' "$STOP_SHA" "$STOP_RUN" >> "$GITHUB_ENV"
+          else
+            test "$TEST_ACTION" = start
+            test -z "$STOP_SHA$STOP_RUN"
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs | sort_by(.id) | last | [.head_sha,.status,.conclusion] | @tsv')
+            test "$status" = "$(printf '%s\tcompleted\tsuccess' "$GITHUB_SHA")"
+            printf 'TEST_SOURCE_SHA=%s\nTEST_RUN=%s-%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+          fi
+      - name: Build ordinary API and approved native distribution on CI
+        if: ${{ inputs.action == 'start' }}
+        run: |
+          bash scripts/deploy/phase30-test-build.sh
+      - name: Recheck current main immediately before start transport
+        if: ${{ inputs.action == 'start' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$TEST_SOURCE_SHA"
+          status=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$TEST_SOURCE_SHA&per_page=100" --jq '.workflow_runs | sort_by(.id) | last | [.head_sha,.status,.conclusion] | @tsv')
+          test "$status" = "$(printf '%s\tcompleted\tsuccess' "$TEST_SOURCE_SHA")"
+          printf 'TEST_SOURCE=%s START_RUN=%s SOFTWARE_SHA256=%s\n' "$TEST_SOURCE_SHA" "$TEST_RUN" "$TEST_BUNDLE_SHA256"
+      - name: Stage isolated TEST only or stop exact owned unit
+        env:
+          TEST_ACTION: ${{ inputs.action }}
+          CDNN_SSH_PRIVATE_KEY: ${{ secrets.CDNN_SSH_PRIVATE_KEY }}
+          CDNN_KNOWN_HOSTS: ${{ secrets.CDNN_KNOWN_HOSTS }}
+          CDNN_SSH_HOST: ${{ secrets.CDNN_SSH_HOST }}
+          CDNN_SSH_USER: ${{ secrets.CDNN_SSH_USER }}
+        run: bash scripts/deploy/phase30-test-transport.sh
