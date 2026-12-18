@@ -125,6 +125,27 @@ class RetentionTest(unittest.TestCase):
             proc.terminate()
             proc.wait(timeout=5)
 
+    def test_mixed_ownership_in_reference_tree(self):
+        release, original, _ = self.group(1, "rolled_back")
+        docs = self.base / "docs" / "deployment"
+        docs.mkdir(parents=True)
+        (docs / "release-ref").symlink_to(release)
+        original_lstat = Path.lstat
+
+        def foreign_owner(p):
+            actual = original_lstat(p)
+            if p not in (docs, original):
+                return actual
+            fields = list(actual)
+            fields[4] = actual.st_uid + 1
+            return os.stat_result(fields)
+
+        with patch.object(Path, "lstat", foreign_owner):
+            with self.assertRaisesRegex(ValueError, "Unsafe deployment directory"):
+                self.actions()
+            original.rmdir()
+            self.assertNotIn(release, self.actions())
+
     def test_symlink_escape_refused(self):
         target = self.base / "outside"
         target.mkdir()
