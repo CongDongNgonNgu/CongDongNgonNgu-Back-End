@@ -29,7 +29,7 @@ def mounted_paths():
 
 def directory(p, device, owner):
     s = p.lstat()
-    if not stat.S_ISDIR(s.st_mode) or s.st_dev != device or s.st_uid != owner:
+    if not stat.S_ISDIR(s.st_mode) or s.st_dev != device or (owner is not None and s.st_uid != owner):
         raise ValueError(f"Unsafe deployment directory: {p}")
     if p.is_mount() or str(p) in mounted_paths():
         raise ValueError(f"Mount in deployment directory: {p}")
@@ -234,7 +234,8 @@ def plan(base, app, refs):
         links[p] = list(walk(p, device, owner))
         if any(within(ref, p) for ref in refs) or any(entry.name == ".env" for entry in links[p]):
             protected.add(p)
-    # Inspect the live tree and other app-local paths, including baseline links.
+    # Inspect references in the live tree and other app-local paths, including
+    # baseline links. These trees are never deleted and can have mixed owners.
     outside_links = []
     for p in base.iterdir():
         if p in all_paths:
@@ -247,9 +248,9 @@ def plan(base, app, refs):
                     if child.is_symlink():
                         outside_links.append(child)
                     elif child.is_dir():
-                        outside_links.extend(walk(child, device, owner))
+                        outside_links.extend(walk(child, device, owner=None))
         elif p.is_dir() and p.name not in (".git", ".deployment-history"):
-            outside_links.extend(walk(p, device, owner))
+            outside_links.extend(walk(p, device, owner=None))
     def protect_targets(entries):
         for entry in entries:
             if entry.is_symlink():
