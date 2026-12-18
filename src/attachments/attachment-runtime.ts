@@ -1,4 +1,5 @@
 import {isCanonicalAttachmentR2Target} from './storage/canonical-r2-target';
+import {validateAttachmentRuntimeTarget} from './attachment-runtime-target';
 import type {ControlledCompletedUploadReplayContext} from './test-admission/controlled-completed-upload-replay';
 import type {ControlledFinalizeStatusContext} from './test-admission/controlled-finalize-status';
 import type {ControlledTextFinalizationContext,ControlledImageFinalizationContext,ControlledVideoFinalizationContext} from './test-admission/controlled-text-finalize';
@@ -38,9 +39,9 @@ export class AttachmentRuntime implements AttachmentHttpApplication,OnModuleInit
   const endpoint=config.get<string>('providers.storageApiUrl'),bucket=config.get<string>('providers.storageBucket'),accessKeyId=config.get<string>('providers.storageAccessKeyId'),secretAccessKey=config.get<string>('providers.storageSecretAccessKey'),url=config.get<string>('database.url');
   let storageEndpoint:URL;try{storageEndpoint=new URL(endpoint??'');}catch{throw new AttachmentInitiationUnavailable();}
   if(!isCanonicalAttachmentR2Target(storageEndpoint,bucket)||!accessKeyId||!secretAccessKey||!url)throw new AttachmentInitiationUnavailable();
-  // The exact approved TEST database guard is shared with the isolated proof
-  // runner. This composition cannot silently activate a production database.
-  const {validatedTestTarget}=require('../../scripts/phase30-sql-target.cjs');validatedTestTarget(url);
+  // The original Render/CI target stays closed; the owner-approved VPS target
+  // additionally requires the isolated TEST process identity.
+  validateAttachmentRuntimeTarget(url,process.env);
   this.pool=new Pool({connectionString:url,max:6,connectionTimeoutMillis:10000,statement_timeout:10000,lock_timeout:5000,idle_in_transaction_session_timeout:15000,query_timeout:15000});
   this.storage=new R2AttachmentStorage({classification:'approved-test',endpoint:storageEndpoint.origin,bucket,accessKeyId,secretAccessKey});
   this.image=this.capabilities.image?new ImageProcessor():undefined;

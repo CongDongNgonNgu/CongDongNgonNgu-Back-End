@@ -2,7 +2,7 @@
 // Parse private configuration after safe Node startup; never execute an env file.
 const fs=require('node:fs'),path=require('node:path');
 const {parseEnv}=require('node:util');
-const {validatedTestTarget}=require('../phase30-sql-target.cjs');
+const {validatedVpsTestTarget}=require('../phase30-sql-target.cjs');
 const ALLOWED=new Set([
   'NODE_ENV','PORT','PUBLIC_APP_URL','CORS_ALLOWED_ORIGINS','DATABASE_URL',
   'JWT_ACCESS_SECRET','JWT_REFRESH_SECRET','AUTH_PERSISTENCE',
@@ -17,14 +17,16 @@ function selectValues(input){
   demand(input&&typeof input==='object'&&!Array.isArray(input));
   const selected=Object.create(null);
   for(const [key,value] of Object.entries(input)){
-    demand(ALLOWED.has(key)&&typeof value==='string'&&!value.includes('\0'));
+    // Read the shared .env as data. Forward no unrelated integration/startup keys.
+    if(!ALLOWED.has(key))continue;
+    demand(typeof value==='string'&&!value.includes('\0'));
     selected[key]=value;
   }
-  demand(selected.NODE_ENV===undefined||selected.NODE_ENV==='test');
-  demand(selected.PORT===undefined||selected.PORT==='4321');
+  // Fixed TEST projection in memory; never edit the source .env or shared secrets.
   selected.NODE_ENV='test';selected.PORT='4321';
-  // This remains the existing approved TEST target, regardless of format flags.
-  demand(!validatedTestTarget(selected.DATABASE_URL).local);
+  selected.PUBLIC_APP_URL='https://congdongngonngu.vn';
+  selected.CORS_ALLOWED_ORIGINS=selected.PUBLIC_APP_URL;
+  validatedVpsTestTarget(selected.DATABASE_URL);
   return selected;
 }
 function readPrivate(file){
@@ -53,17 +55,17 @@ function validateFile(file,stage,sha){
   demand(v.CORS_ALLOWED_ORIGINS.length===1&&v.CORS_ALLOWED_ORIGINS[0]===v.PUBLIC_APP_URL);
   demand(v.STORAGE_PROVIDER==='r2'&&isCanonicalAttachmentR2Target(new URL(v.STORAGE_API_URL),v.STORAGE_BUCKET));
   demand(v.ATTACHMENTS.enabled&&(v.ATTACHMENTS.image||v.ATTACHMENTS.video||v.ATTACHMENTS.text));
-  return {values,formats:v.ATTACHMENTS,identityStore:v.AUTH_PERSISTENCE};
+  const databaseTarget=new URL(values.DATABASE_URL).hostname.startsWith('ep-summer-bread-aoiy2u7t')?'VPS_EXISTING_TEST':'RENDER_TEST';
+  return {values,formats:v.ATTACHMENTS,identityStore:v.AUTH_PERSISTENCE,databaseTarget};
 }
 module.exports={selectValues,validateFile};
-if(require.main===module){
-  try{
+if(require.main===module)(async()=>{
     const [mode,file,rawStage,sha,...extra]=process.argv.slice(2);
     demand(!extra.length&&['check','gate','run'].includes(mode)&&process.versions.node==='24.18.1');
     const stage=path.resolve(rawStage);
     const result=validateFile(file,stage,sha);
     if(mode==='check'){
-      console.log(JSON.stringify({privateTestConfig:'VALID',formats:result.formats,identityStore:result.identityStore}));
+      console.log(JSON.stringify({privateTestConfig:'VALID',formats:result.formats,identityStore:result.identityStore,databaseTarget:result.databaseTarget}));
     }else{
       const invocation=process.env.INVOCATION_ID;
       if(mode==='run')demand(typeof invocation==='string'&&/^[a-f0-9]{32}$/.test(invocation));
@@ -77,11 +79,12 @@ if(require.main===module){
       process.chdir(stage);
       // Nest's default dotenv loader must have no file to merge into this env.
       demand(!fs.readdirSync(stage).some(name=>name.toLowerCase().startsWith('.env')));
-      // Retain the existing SELECT-only exact migration ledger gate before launch.
-      require(path.join(stage,mode==='run'?'dist/main.js':'scripts/deploy/check-migrations.cjs'));
+      // Gate the very same in-memory connection used by the application. A later
+      // edit of the shared .env cannot switch databases between gate and startup.
+      await require(path.join(stage,'scripts/deploy/check-migrations.cjs')).checkMigrations();
+      if(mode==='run')require(path.join(stage,'dist/main.js'));
     }
-  }catch{
+})().catch(()=>{
     console.error('PRIVATE_TEST_CONFIG=REJECTED');
     process.exitCode=1;
-  }
-}
+});

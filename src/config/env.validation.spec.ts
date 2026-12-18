@@ -12,6 +12,12 @@ const base = {
 };
 
 describe('production transport security', () => {
+  it('stages shared .env attachment switches without activating the production app',()=>{
+    const flags={ATTACHMENTS_ENABLED:'true',ATTACHMENTS_IMAGE_ENABLED:'true',ATTACHMENTS_VIDEO_ENABLED:'true',ATTACHMENTS_TEXT_ENABLED:'true'};
+    const result=validateEnvironment({...base,...flags,NODE_ENV:'production',PUBLIC_APP_URL:'https://congdongngonngu.vn',CORS_ALLOWED_ORIGINS:'https://congdongngonngu.vn'});
+    expect(result.ATTACHMENTS).toEqual({enabled:false,image:false,video:false,text:false});
+    expect(()=>validateEnvironment({...base,...flags,NODE_ENV:'production',PUBLIC_APP_URL:'https://congdongngonngu.vn',CORS_ALLOWED_ORIGINS:'https://congdongngonngu.vn',ATTACHMENTS_VIDEO_ENABLED:'invalid'})).toThrow();
+  });
   it('requires HTTPS for the public app origin in production', () => {
     expect(() => validateEnvironment({
       ...base,
