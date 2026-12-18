@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bounded ordinary application archive; no credentials or diagnostic payload."""
-import hashlib, pathlib, os, sys, tarfile
+import hashlib, pathlib, os, re, sys, tarfile
 
 MAX_ARCHIVE_BYTES = 384 * 1024 * 1024
 MAX_MEMBER_BYTES = 192 * 1024 * 1024
@@ -28,13 +28,15 @@ def extract(archive, root, checksum):
             assert len(p.parts)<=40 and len(m.name)<=2048 and p.parts and str(p) not in seen
             seen.add(str(p))
             assert all(not x.lower().startswith('.env') and x not in ('.git','.ssh','.npmrc') for x in p.parts)
-            assert p.parts[0] in ('dist','node_modules','scripts','runtime','package.json','.source-sha')
+            assert p.parts[0] in ('dist','node_modules','scripts','runtime','database','package.json','.source-sha')
             assert p.parts[0] != 'runtime' or str(p) in ('runtime','runtime/node','runtime/LICENSE')
+            assert p.parts[0] != 'database' or str(p) in ('database','database/migrations') or (re.fullmatch(r'database/migrations/[0-9]{4}_[a-z0-9_]+\.sql',str(p)) and not str(p).endswith('.down.sql'))
             assert p.parts[0] not in ('package.json','.source-sha') or len(p.parts)==1
             assert m.isfile() or m.isdir()
             assert 0 <= m.size <= MAX_MEMBER_BYTES
             total += m.size; assert total <= MAX_TOTAL_BYTES
         assert {'dist/main.js','package.json','.source-sha','runtime/node','runtime/LICENSE','scripts/deploy/phase30-test-unit.sh','scripts/deploy/phase30-test-config.cjs','scripts/phase30-sql-target.cjs'} <= seen
+        assert {'scripts/deploy/check-migrations.cjs','scripts/deploy/release-checks.cjs','database/migrations/0042_phase30_message_attachment_fingerprints.sql'} <= seen
         assert not any(x.name not in ('bundle.tgz','.test-deploy-owner') for x in root.iterdir())
         owner = root / '.test-deploy-owner'
         if owner.exists() or owner.is_symlink():

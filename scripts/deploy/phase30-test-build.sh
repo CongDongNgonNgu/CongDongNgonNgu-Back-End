@@ -12,15 +12,17 @@ npm prune --omit=dev
 npm audit --omit=dev --audit-level=moderate
 build=$(mktemp -d "$RUNNER_TEMP/phase30-build.XXXXXXXX")
 mkdir -m 700 "$build/app" "$build/roundtrip"
-mkdir -p "$build/app/scripts/deploy" "$build/app/runtime"
+mkdir -p "$build/app/scripts/deploy" "$build/app/runtime" "$build/app/database/migrations"
 cp -a dist node_modules package.json "$build/app/"
 cp scripts/phase30-sql-target.cjs "$build/app/scripts/"
 cp scripts/deploy/phase30-test-unit.sh scripts/deploy/phase30-test-config.cjs "$build/app/scripts/deploy/"
+cp scripts/deploy/check-migrations.cjs scripts/deploy/release-checks.cjs "$build/app/scripts/deploy/"
+find database/migrations -maxdepth 1 -type f -name '*.sql' ! -name '*.down.sql' -exec cp -- {} "$build/app/database/migrations/" \;
 node_path=$(node -p 'process.execPath')
 cp "$node_path" "$build/app/runtime/node"
 cp "$(dirname "$(dirname "$node_path")")/LICENSE" "$build/app/runtime/LICENSE"
 printf '%s\n' "$TEST_SOURCE_SHA" > "$build/app/.source-sha"
-tar --dereference --hard-dereference -C "$build/app" -czf "$build/roundtrip/bundle.tgz" dist node_modules scripts runtime package.json .source-sha
+tar --dereference --hard-dereference -C "$build/app" -czf "$build/roundtrip/bundle.tgz" dist node_modules scripts runtime database package.json .source-sha
 digest=$(sha256sum "$build/roundtrip/bundle.tgz" | cut -d' ' -f1)
 cp "$build/roundtrip/bundle.tgz" "$build/bundle.tgz"
 python3 -I scripts/deploy/phase30-test-bundle.py "$build/roundtrip/bundle.tgz" "$build/roundtrip" "$digest"

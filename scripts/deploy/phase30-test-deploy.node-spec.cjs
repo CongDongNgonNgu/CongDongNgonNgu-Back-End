@@ -13,6 +13,7 @@ test('bundle validates inventory before extraction, rejects traversal, links, du
 import importlib.util,io,pathlib,tarfile,tempfile,hashlib
 spec=importlib.util.spec_from_file_location('bundle','scripts/deploy/phase30-test-bundle.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 required={'dist/main.js':b'// fixture','package.json':b'{}','.source-sha':b'a'*40,'runtime/node':b'ELF fixture','runtime/LICENSE':b'fixture license','scripts/deploy/phase30-test-config.cjs':b'// fixture','scripts/deploy/phase30-test-unit.sh':b'# fixture','scripts/phase30-sql-target.cjs':b'// fixture'}
+required.update({'scripts/deploy/check-migrations.cjs':b'// gate','scripts/deploy/release-checks.cjs':b'// checks','database/migrations/0042_phase30_message_attachment_fingerprints.sql':b'-- migration fixture'})
 def run(extra=None,bad_digest=False,duplicate=False,success=False):
  with tempfile.TemporaryDirectory() as d:
   root=pathlib.Path(d);archive=root/'bundle.tgz'
@@ -32,7 +33,7 @@ def run(extra=None,bad_digest=False,duplicate=False,success=False):
    assert (root/'dist/main.js').read_bytes()==required['dist/main.js']
    assert not archive.exists()
 run(success=True);run(bad_digest=True);run(duplicate=True)
-for name in ['../escape','/tmp/escape','dist/../../escape','dist/.env','node_modules/.npmrc']:
+for name in ['../escape','/tmp/escape','dist/../../escape','dist/.env','node_modules/.npmrc','database/migrate.cjs','database/migrations/0042_test.down.sql']:
  entry=tarfile.TarInfo(name);entry.size=1;run(entry)
 for kind in [tarfile.SYMTYPE,tarfile.LNKTYPE,tarfile.FIFOTYPE]:
  entry=tarfile.TarInfo('dist/link');entry.type=kind;entry.linkname='main.js';run(entry)

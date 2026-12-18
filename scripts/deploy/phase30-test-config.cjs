@@ -59,24 +59,26 @@ module.exports={selectValues,validateFile};
 if(require.main===module){
   try{
     const [mode,file,rawStage,sha,...extra]=process.argv.slice(2);
-    demand(!extra.length&&['check','run'].includes(mode)&&process.versions.node==='24.18.1');
+    demand(!extra.length&&['check','gate','run'].includes(mode)&&process.versions.node==='24.18.1');
     const stage=path.resolve(rawStage);
     const result=validateFile(file,stage,sha);
     if(mode==='check'){
       console.log(JSON.stringify({privateTestConfig:'VALID',formats:result.formats,identityStore:result.identityStore}));
     }else{
       const invocation=process.env.INVOCATION_ID;
-      demand(typeof invocation==='string'&&/^[a-f0-9]{32}$/.test(invocation));
+      if(mode==='run')demand(typeof invocation==='string'&&/^[a-f0-9]{32}$/.test(invocation));
       for(const key of Object.keys(process.env))delete process.env[key];
       Object.assign(process.env,result.values,{
         PATH:'/usr/bin:/bin',LANG:'C',HOME:'/nonexistent',
         TMPDIR:path.join(stage,'tmp'),TMP:path.join(stage,'tmp'),TEMP:path.join(stage,'tmp'),
-        PHASE30_TEST_RUNTIME:'vps',PHASE30_TEST_ARTIFACT_SHA:sha,INVOCATION_ID:invocation,
+        PHASE30_TEST_RUNTIME:'vps',PHASE30_TEST_ARTIFACT_SHA:sha,
       });
+      if(mode==='run')process.env.INVOCATION_ID=invocation;
       process.chdir(stage);
       // Nest's default dotenv loader must have no file to merge into this env.
       demand(!fs.readdirSync(stage).some(name=>name.toLowerCase().startsWith('.env')));
-      require(path.join(stage,'dist/main.js'));
+      // Retain the existing SELECT-only exact migration ledger gate before launch.
+      require(path.join(stage,mode==='run'?'dist/main.js':'scripts/deploy/check-migrations.cjs'));
     }
   }catch{
     console.error('PRIVATE_TEST_CONFIG=REJECTED');

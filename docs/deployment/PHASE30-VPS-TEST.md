@@ -37,4 +37,6 @@ Record exact main commit and latest successful push CI, immutable application/na
 
 Build dependencies and native artifacts on CI, not the VPS. The deployed ordinary NativeVideoProcessor must verify its normal binaries and notices; do not substitute offline brokers. Keep the source TEST SQL/R2 guard unchanged. Retain all ten checks, processing15s, duration15s, observed worker192MiB and scratch64MiB. No Redis, paid service, numerical waiver or new diagnostic framework.
 
+Before starting any TEST application/background work, reuse the existing SELECT-only migration checksum gate against the validated private TEST connection. The software bundle carries only reviewed forward SQL and that gate; it excludes migration runners, down scripts and seeds. A mismatch stops activation without schema changes. The CI synthetic configuration check does not connect to the database.
+
 Stop must verify exact unit/stage ownership, bound graceful shutdown, kill only the owned control group if needed, and prove no residual owned processes/listener before deleting exact owned software. Never remove TEST env, DB/R2 cleanup ownership, fixture metadata, audit records or unrelated releases as software cleanup. Runtime timeout is not a fixture-cleanup proof. Keep artifacts on uncertain shutdown for recovery.
