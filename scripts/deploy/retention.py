@@ -152,6 +152,8 @@ def inventory(base, app):
     live = base / "dist"
     if not live.is_dir():
         raise ValueError("Live dist is missing or dangling")
+    if live.is_symlink() and not within(live.resolve(strict=True), base / ".releases"):
+        raise ValueError("Live dist target escapes release root")
     if app == "backend" and (live / "node_modules").is_symlink() and not (live / "node_modules").is_dir():
         raise ValueError("Live dependency target is missing")
     root = base / ".releases"
@@ -336,7 +338,7 @@ if __name__ == "__main__":
         if config["app"] not in ("backend", "frontend") or config["base"] != "/var/www/congdongngonngu/" + config["app"]:
             raise ValueError("Invalid deployment configuration")
         cleanup(Path(config["base"]), config["app"], args.apply, args.lock_fd, args.check)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         print(f"Retention deferred: {exc}", file=sys.stderr)
         sys.exit(args.post_deploy_status if args.post_deploy_status is not None else 1)
     sys.exit(args.post_deploy_status or 0)

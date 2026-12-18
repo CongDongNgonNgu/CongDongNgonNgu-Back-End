@@ -52,4 +52,6 @@ REMOTE
 # Construct the remote command locally from the fixed program and validated arguments.
 printf -v remote_command "bash -c '%s' bash '%s' '%s' '%s' '%s' '%s' '%s'" \
   "$remote" "$base" "$release" "$digest" "$APPROVED_SHA" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "${profile:-production}"
+# The fixed remote program and validated arguments must expand on the runner.
+# shellcheck disable=SC2029
 ssh "${options[@]}" "$target" "$remote_command" < "$scratch/source.tar"
