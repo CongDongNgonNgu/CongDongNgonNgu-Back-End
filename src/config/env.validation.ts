@@ -58,6 +58,11 @@ export function validateEnvironment(
   const databaseUrl = readDatabaseUrl(input.DATABASE_URL);
   const accessSecret = readSecret(input.JWT_ACCESS_SECRET, "JWT_ACCESS_SECRET");
   const refreshSecret = readSecret(input.JWT_REFRESH_SECRET, "JWT_REFRESH_SECRET");
+  const requestedAttachments = parseAttachmentCapabilities(input);
+  // Shared VPS .env switches stage isolated TEST, never the unbounded production app.
+  const attachments = environment === 'production'
+    ? Object.freeze({ enabled: false, image: false, video: false, text: false })
+    : requestedAttachments;
 
   if (environment === "production") {
     for (const [name, value] of Object.entries({
@@ -144,7 +149,7 @@ export function validateEnvironment(
     'AUTH_PERSISTENCE' | 'AUTH_ACCESS_TTL_SECONDS' | 'AUTH_REFRESH_TTL_SECONDS' | 'AUTH_OAUTH_PROVIDERS'
   > = {
     SWAGGER: parseSwaggerConfig(input, environment),
-    ATTACHMENTS: parseAttachmentCapabilities(input),
+    ATTACHMENTS: attachments,
     NODE_ENV: environment,
     PORT: port,
     PUBLIC_APP_URL: publicAppUrl,

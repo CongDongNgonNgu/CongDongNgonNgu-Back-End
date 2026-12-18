@@ -19,4 +19,5 @@ async function main(){
   } finally {try {await client.query('ROLLBACK');} finally {client.release();}}
  } finally {await pool.end();}
 }
-main().catch(()=>{console.error('Migration gate failed. Require reviewed backup/recovery plan; no schema changes performed.');process.exitCode=1;});
+module.exports={checkMigrations:main};
+if(require.main===module)main().catch(()=>{console.error('Migration gate failed. Require reviewed backup/recovery plan; no schema changes performed.');process.exitCode=1;});

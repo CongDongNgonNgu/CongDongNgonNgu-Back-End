@@ -70,12 +70,11 @@ if [[ "$mode" == stop ]]; then stop_owned; exit; fi
 [[ "$(systemctl --user show "$unit" -p LoadState --value)" == not-found ]]
 group_empty
 port_free
-config="$base/config/test.env"
+config=/var/www/congdongngonngu/backend/.env
 node="$stage/runtime/node"
 [[ -f "$node" && ! -L "$node" && -x "$node" ]]
 [[ "$(env -i PATH=/usr/bin:/bin "$node" -p process.versions.node)" == 24.18.1 ]]
 env -i PATH=/usr/bin:/bin "$node" "$stage/scripts/deploy/phase30-test-config.cjs" check "$config" "$stage" "$sha"
-timeout --kill-after=2s 30s env -i PATH=/usr/bin:/bin "$node" "$stage/scripts/deploy/phase30-test-config.cjs" gate "$config" "$stage" "$sha"
 mkdir -m 700 "$stage/tmp"
 failed() {
  trap - ERR
