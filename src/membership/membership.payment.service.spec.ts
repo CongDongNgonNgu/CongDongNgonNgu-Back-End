@@ -181,6 +181,21 @@ describe('MembershipPaymentService', () => {
     expect(second.order.id).not.toBe(first.order.id);
   });
 
+  it('lists only owned order summaries, newest first, with bounded pagination', async () => {
+    const service = createService();
+    const a = await service.createOrder(USER_ID, 'history-key-001', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const b = await service.createOrder(USER_ID, 'history-key-002', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await service.createOrder(OTHER_USER_ID, 'history-key-003', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const first = await service.listOrders(USER_ID, 1, 0);
+    const next = await service.listOrders(USER_ID, 1, first.nextOffset!);
+    expect(first.nextOffset).toBe(1);
+    expect(next.nextOffset).toBeNull();
+    expect([first.items[0].id, next.items[0].id]).toEqual([a.order.id, b.order.id].sort().reverse());
+    expect(first.items[0]).not.toHaveProperty('attempt');
+    expect(JSON.stringify(first)).not.toMatch(/userId|requestHash|idempotencyKeyHash|providerReference/iu);
+    await expect(service.listOrders(USER_ID, 51)).rejects.toMatchObject({ response: { code: 'PAYMENT_HISTORY_PAGE_INVALID' } });
+  });
+
   it('creates one open payment attempt under double-click and replays it without a second provider call', async () => {
     const provider = new TestPaymentProvider();
     const service = createService(provider);
@@ -225,6 +240,52 @@ describe('MembershipPaymentService', () => {
     await expect(service.getAttempt(USER_ID, retry.id)).resolves.toMatchObject({ status: 'PENDING' });
   });
 
+  it('does not create another PayOS link when an earlier provider response was lost', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos', shouldFail: true });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'uncertain-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'uncertain-attempt-1')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    provider.shouldFail = false;
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'uncertain-attempt-2'))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } });
+    expect(provider.calls).toBe(1);
+  });
+
+  it('serializes PayOS checkout across different orders for one owner but not other users', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos' });
+    const service = createService(provider);
+    const a = await service.createOrder(USER_ID, 'cross-order-001', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const b = await service.createOrder(USER_ID, 'cross-order-002', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const other = await service.createOrder(OTHER_USER_ID, 'cross-order-003', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempts = await Promise.allSettled([
+      service.createPaymentAttempt(USER_ID, a.order.id, 'cross-attempt-001'),
+      service.createPaymentAttempt(USER_ID, b.order.id, 'cross-attempt-002'),
+    ]);
+    expect(attempts.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const failure = attempts.find(result => result.status === 'rejected');
+    expect(failure).toMatchObject({ reason: { response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } } });
+    expect(provider.calls).toBe(1);
+    await expect(service.createPaymentAttempt(OTHER_USER_ID, other.order.id, 'cross-attempt-003')).resolves.toMatchObject({ status: 'PENDING' });
+    expect(provider.calls).toBe(2);
+  });
+
+  it('does not automatically create another PayOS link after local expiry', async () => {
+    let now = new Date(NOW);
+    const provider = Object.assign(new TestPaymentProvider(), { code: 'payos' });
+    const service = new MembershipPaymentService(
+      new InMemoryMembershipPaymentRepository({ catalog: [catalog] }),
+      provider,
+      new MembershipAuthorizationService(new InMemoryMembershipRepository()),
+      () => new Date(now),
+    );
+    const { order } = await service.createOrder(USER_ID, 'payos-expired-order', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    await service.createPaymentAttempt(USER_ID, order.id, 'payos-expired-attempt-1');
+    now = new Date(NOW.getTime() + 15 * 60 * 1000);
+    await expect(service.createPaymentAttempt(USER_ID, order.id, 'payos-expired-attempt-2'))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECONCILIATION_REQUIRED' } });
+    expect(provider.calls).toBe(1);
+  });
+
   it('rejects an amount mismatch returned by the provider adapter without exposing provider details', async () => {
     const provider = new TestPaymentProvider();
     provider.amountMinorOverride = 1n;
@@ -257,6 +318,71 @@ describe('MembershipPaymentService', () => {
     expect(retry.id).not.toBe(first.id);
     expect(provider.calls).toBe(2);
     await expect(service.getAttempt(USER_ID, first.id)).resolves.toMatchObject({ status: 'EXPIRED' });
+  });
+
+  it('reports a provider-paid local-pending discrepancy without changing local payment state', async () => {
+    const provider = Object.assign(new TestPaymentProvider(), {
+      inspectCheckout: async () => ({
+        status: 'PAID' as const, amountMinor: 125000n, amountPaidMinor: 125000n, amountRemainingMinor: 0n,
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'inspect-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'inspect-attempt-key');
+    await expect(service.inspectPaymentAttempt(USER_ID, attempt.id)).resolves.toMatchObject({
+      localStatus: 'PENDING', providerStatus: 'PAID', needsReview: true, readOnly: true,
+    });
+    await expect(service.getAttempt(USER_ID, attempt.id)).resolves.toMatchObject({ status: 'PENDING' });
+    await expect(service.inspectPaymentAttempt(OTHER_USER_ID, attempt.id))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_ATTEMPT_NOT_FOUND' } });
+  });
+
+  it('constructs stable recovery evidence only from an exact bound provider-paid transfer', async () => {
+    let amountPaidMinor = 125000n;
+    const provider = Object.assign(new TestPaymentProvider(), {
+      code: 'payos',
+      inspectCheckout: async () => ({
+        status: 'PAID' as const, amountMinor: 125000n, amountPaidMinor, amountRemainingMinor: 0n,
+        settledAt: new Date(NOW),
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'recover-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'recover-attempt-key');
+    const evidence = await service.prepareRecoveryEvidence(USER_ID, attempt.id, OTHER_USER_ID);
+    expect(evidence).toMatchObject({
+      providerCode: 'payos', eventType: 'PAYMENT_SUCCEEDED', orderReference: order.id,
+      amountMinor: 125000n, occurredAt: NOW, sanitizedFact: { source: 'SIGNED_PROVIDER_LOOKUP', adminId: OTHER_USER_ID },
+    });
+    expect((await service.prepareRecoveryEvidence(USER_ID, attempt.id, USER_ID)).payloadHash).toBe(evidence.payloadHash);
+    amountPaidMinor = 125001n;
+    await expect(service.prepareRecoveryEvidence(USER_ID, attempt.id, OTHER_USER_ID))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED' } });
+    expect((await service.getAttempt(USER_ID, attempt.id)).status).toBe('PENDING');
+  });
+
+  it('releases only a verified terminal unpaid link and permits another attempt', async () => {
+    let paid = 1n;
+    const provider = Object.assign(new TestPaymentProvider(), {
+      code: 'payos',
+      inspectCheckout: async () => ({
+        status: 'EXPIRED' as const, amountMinor: 125000n,
+        amountPaidMinor: paid, amountRemainingMinor: 125000n - paid,
+      }),
+    });
+    const service = createService(provider);
+    const { order } = await service.createOrder(USER_ID, 'release-order-key', { planVersionId: PLAN_ID, priceId: PRICE_ID });
+    const attempt = await service.createPaymentAttempt(USER_ID, order.id, 'release-attempt-key');
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .rejects.toMatchObject({ response: { code: 'PAYMENT_RECOVERY_REVIEW_REQUIRED' } });
+    paid = 0n;
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .resolves.toMatchObject({ status: 'CANCELLED', checkoutUrl: null });
+    await expect(service.releaseUnpaidPaymentAttempt(USER_ID, attempt.id, OTHER_USER_ID))
+      .resolves.toMatchObject({ status: 'CANCELLED' });
+    const next = await service.createPaymentAttempt(USER_ID, order.id, 'release-attempt-next');
+    expect(next.id).not.toBe(attempt.id);
+    expect(provider.calls).toBe(2);
   });
 
   it('keeps order and attempt reads owner-scoped and rejects a key reused for another order', async () => {
@@ -321,6 +447,32 @@ describe('MembershipPaymentService', () => {
 
     await expect(service.createOrder(USER_ID, 'client-key-007', { planVersionId: PLAN_ID, priceId: PRICE_ID }))
       .rejects.toMatchObject({ response: { code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED' } });
+  });
+
+  it('allows a new order only for renewal of the same active purchased plan', async () => {
+    const membership = new InMemoryMembershipRepository({
+      plans: [plan],
+      subscriptions: [{
+        id: '66666666-6666-4666-8666-666666666666',
+        userId: USER_ID,
+        planVersionId: PLAN_ID,
+        status: 'ACTIVE',
+        source: 'PURCHASE',
+        startsAt: new Date('2026-09-01T00:00:00.000Z'),
+        endsAt: new Date('2026-11-01T00:00:00.000Z'),
+        cancelledAt: null,
+        revokedAt: null,
+        createdAt: new Date('2026-09-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-09-01T00:00:00.000Z'),
+      }],
+    });
+    const service = createService(new TestPaymentProvider(),
+      new InMemoryMembershipPaymentRepository({ catalog: [catalog] }), membership);
+    await expect(service.createOrder(USER_ID, 'renew-order-key-001', { planVersionId: PLAN_ID, priceId: PRICE_ID }))
+      .resolves.toMatchObject({ order: { status: 'PENDING_PAYMENT' } });
+    await expect(service.createOrder(USER_ID, 'renew-order-key-002', {
+      planVersionId: '55555555-5555-4555-8555-555555555555', priceId: PRICE_ID,
+    })).rejects.toMatchObject({ response: { code: 'MEMBERSHIP_CHANGE_NOT_SUPPORTED' } });
   });
 
   it('does not consume contribution credit or create a membership row', async () => {

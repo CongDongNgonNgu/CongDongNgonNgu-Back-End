@@ -144,6 +144,25 @@ describe('MembershipFulfillmentService', () => {
     expect(snapshot.subscriptionEvents).toMatchObject([{ eventType: 'ACTIVATED' }]);
   });
 
+  it('converges trusted signed-lookup recovery and subsequent real webhook on one settlement', async () => {
+    const repository = new InMemoryMembershipFulfillmentRepository({
+      orders: [order()], attempts: [attempt()], plans: [plan],
+    });
+    const service = createService(repository);
+    const verified = new PayOsMembershipWebhookVerifier(SECRET).verify(payload());
+    const evidence: VerifiedMembershipWebhook = {
+      ...verified, eventKey: 'e'.repeat(64), payloadHash: 'f'.repeat(64),
+      sanitizedFact: { ...verified.sanitizedFact, source: 'SIGNED_PROVIDER_LOOKUP', adminId: OTHER_USER_ID },
+    };
+    await expect(service.processVerifiedEvidence(evidence)).resolves.toMatchObject({ accepted: true, outcome: 'FULFILLED' });
+    await expect(service.processVerifiedEvidence(evidence)).resolves.toMatchObject({ accepted: true });
+    await expect(service.handlePayOsWebhook(payload())).resolves.toMatchObject({ accepted: true });
+    const snapshot = repository.snapshot();
+    expect(snapshot.settlements).toHaveLength(1);
+    expect(snapshot.subscriptions).toHaveLength(1);
+    expect(snapshot.subscriptionEvents).toHaveLength(1);
+  });
+
   it('rejects altered replay, unknown reference and amount mismatch without granting access', async () => {
     const repository = new InMemoryMembershipFulfillmentRepository({
       orders: [order()],
@@ -273,6 +292,57 @@ describe('MembershipFulfillmentService', () => {
     expect(snapshot.settlements).toHaveLength(1);
     expect(snapshot.subscriptions).toHaveLength(1);
     expect(snapshot.fulfillments).toMatchObject([{ status: 'REJECTED', failureCode: 'MEMBERSHIP_ALREADY_ACTIVE' }]);
+  });
+
+  it('extends the existing purchased period once from its end, without creating a second subscription', async () => {
+    const existing: MembershipSubscription = {
+      id: '77777777-7777-4777-8777-777777777777',
+      userId: USER_ID,
+      planVersionId: PLAN_ID,
+      status: 'ACTIVE',
+      source: 'PURCHASE',
+      startsAt: new Date('2026-10-01T00:00:00.000Z'),
+      endsAt: new Date('2026-11-30T00:00:00.000Z'),
+      cancelledAt: null,
+      revokedAt: null,
+      createdAt: new Date('2026-10-01T00:00:00.000Z'),
+      updatedAt: new Date('2026-10-01T00:00:00.000Z'),
+    };
+    const repository = new InMemoryMembershipFulfillmentRepository({
+      orders: [order()], attempts: [attempt()], plans: [plan], subscriptions: [existing],
+    });
+    const service = createService(repository);
+    const results = await Promise.all([
+      service.handlePayOsWebhook(payload()), service.handlePayOsWebhook(payload()),
+    ]);
+    expect(results.every((result) => result.accepted)).toBe(true);
+    const snapshot = repository.snapshot();
+    expect(snapshot.subscriptions).toHaveLength(1);
+    expect(snapshot.subscriptions[0]).toMatchObject({
+      id: existing.id, startsAt: existing.startsAt, endsAt: new Date('2026-12-30T00:00:00.000Z'),
+    });
+    expect(snapshot.subscriptionEvents).toMatchObject([{ eventType: 'RENEWED' }]);
+    expect(snapshot.settlements).toHaveLength(1);
+  });
+
+  it('does not treat a previously opened order as renewal of a later purchase', async () => {
+    const existing: MembershipSubscription = {
+      id: '77777777-7777-4777-8777-777777777777',
+      userId: USER_ID, planVersionId: PLAN_ID, status: 'ACTIVE', source: 'PURCHASE',
+      startsAt: new Date('2026-10-31T11:30:00.000Z'),
+      endsAt: new Date('2026-11-30T00:00:00.000Z'),
+      cancelledAt: null, revokedAt: null,
+      createdAt: new Date('2026-10-31T11:30:00.000Z'),
+      updatedAt: new Date('2026-10-31T11:30:00.000Z'),
+    };
+    const repository = new InMemoryMembershipFulfillmentRepository({
+      orders: [order()], attempts: [attempt()], plans: [plan], subscriptions: [existing],
+    });
+    await expect(createService(repository).handlePayOsWebhook(payload())).resolves.toMatchObject({
+      accepted: false, outcome: 'REJECTED',
+    });
+    expect(repository.snapshot().subscriptions[0].endsAt).toEqual(existing.endsAt);
+    expect(repository.snapshot().subscriptionEvents).toHaveLength(0);
   });
 
   it('records a verified provider failure without granting entitlement', async () => {

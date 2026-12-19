@@ -17,6 +17,13 @@ describe('PostgresMembershipFulfillmentRepository transaction contract', () => {
     expect(source).toContain('pg_advisory_xact_lock');
   });
 
+  it('keeps same-plan renewal under the user transaction lock with an auditable renewal event', () => {
+    const source = readFileSync(resolve(__dirname, 'membership.fulfillment.repository.ts'), 'utf8');
+    expect(source).toContain('canRenewPurchasedMembership(blocking, order, now)');
+    expect(source).toContain('SET ends_at = $2::timestamptz');
+    expect(source).toContain("subscription, 'RENEWED', settlement.id, now");
+  });
+
   it('does not persist raw payloads, secrets or client entitlement claims', () => {
     const source = readFileSync(resolve(__dirname, 'membership.fulfillment.repository.ts'), 'utf8');
 
