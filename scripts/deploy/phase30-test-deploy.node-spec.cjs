@@ -54,10 +54,10 @@ test('workflow uses exact main and successful latest push CI before exposing exi
 test('shared backend env projects only allowed TEST settings without modifying its input',()=>{
  const {selectValues}=require('./phase30-test-config.cjs');
  const valid={DATABASE_URL:'postgresql://synthetic:synthetic@ep-crimson-grass-azmsfir8-pooler.c-3.ap-southeast-1.aws.neon.tech/neondb?sslmode=require'};
- const input={...valid,NODE_ENV:'production',PORT:'3201',PUBLIC_APP_URL:'https://api.congdongngonngu.vn',CORS_ALLOWED_ORIGINS:'https://other.invalid',NODE_OPTIONS:'--require=evil',LD_PRELOAD:'/evil',AUTH_GOOGLE_CLIENT_SECRET:'unrelated',ATTACHMENTS_ENABLED:'true',ATTACHMENTS_TEXT_ENABLED:'true'};
+ const input={...valid,NODE_ENV:'production',PORT:'3201',PUBLIC_APP_URL:'https://api.congdongngonngu.vn',CORS_ALLOWED_ORIGINS:'https://other.invalid',PHASE30_TEST_SESSION_DEADLINE_MS:'9999999999999',PHASE30_TEST_RUNTIME:'vps',NODE_OPTIONS:'--require=evil',LD_PRELOAD:'/evil',AUTH_GOOGLE_CLIENT_SECRET:'unrelated',ATTACHMENTS_ENABLED:'true',ATTACHMENTS_TEXT_ENABLED:'true'};
  const before=JSON.stringify(input),out=selectValues(input);
  assert.equal(out.PORT,'4321');assert.equal(out.NODE_ENV,'test');assert.equal(out.PUBLIC_APP_URL,'https://congdongngonngu.vn');assert.equal(out.CORS_ALLOWED_ORIGINS,out.PUBLIC_APP_URL);assert.equal(out.ATTACHMENTS_TEXT_ENABLED,'true');
- for(const k of ['NODE_OPTIONS','LD_PRELOAD','AUTH_GOOGLE_CLIENT_SECRET'])assert.equal(Object.hasOwn(out,k),false);
+ for(const k of ['PHASE30_TEST_SESSION_DEADLINE_MS','PHASE30_TEST_RUNTIME','NODE_OPTIONS','LD_PRELOAD','AUTH_GOOGLE_CLIENT_SECRET'])assert.equal(Object.hasOwn(out,k),false);
  assert.equal(JSON.stringify(input),before);
  assert.throws(()=>selectValues({...input,DATABASE_URL:'postgresql://synthetic:synthetic@unapproved/neondb?sslmode=require'}));
  assert.throws(()=>selectValues({...input,JWT_ACCESS_SECRET:'bad\0value'}));
@@ -100,12 +100,12 @@ exports.checkMigrations=async()=>{
  process.send(${JSON.stringify(rejection?'GATE_REJECTED':'GATE_RESOLVED')});
  ${rejection?"process.disconnect();throw Error('SYNTHETIC_GATE_REJECTION');":''}
 };`);
-  write('dist/main.js',"process.send('MAIN_IMPORTED');process.disconnect();");
+  write('dist/main.js',`const assert=require('node:assert/strict');const deadline=Number(process.env.PHASE30_TEST_SESSION_DEADLINE_MS);assert.ok(deadline>Date.now()&&deadline<=Date.now()+600000);assert.equal(process.env.AUTH_ACCESS_TTL_SECONDS,'600');assert.equal(process.env.PHASE30_TEST_RUNTIME,'vps');process.send('MAIN_IMPORTED');process.disconnect();`);
   fs.writeFileSync(file,'DATABASE_URL=postgresql://synthetic:synthetic@ep-summer-bread-aoiy2u7t-pooler.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require\nNODE_ENV=production\nPORT=3201\n',{mode:0o600});
   const messages=[];let stderr='',child;
   try{
    const result=await new Promise((resolve,reject)=>{
-    child=spawn(process.execPath,['scripts/deploy/phase30-test-config.cjs','run',file,stage,'a'.repeat(40)],{cwd:root,env:{PATH:process.env.PATH,INVOCATION_ID:'b'.repeat(32)},stdio:['ignore','pipe','pipe','ipc']});
+    child=spawn(process.execPath,['scripts/deploy/phase30-test-config.cjs','run',file,stage,'a'.repeat(40)],{cwd:root,env:{PATH:process.env.PATH,INVOCATION_ID:'b'.repeat(32),PHASE30_TEST_SESSION_DEADLINE_MS:'9999999999999'},stdio:['ignore','pipe','pipe','ipc']});
     const timer=setTimeout(()=>{child.kill('SIGKILL');reject(Error('LAUNCHER_TEST_TIMEOUT'));},10000);
     child.on('error',e=>{clearTimeout(timer);reject(e);});
     child.stderr.on('data',b=>{stderr+=b;});
@@ -123,5 +123,42 @@ exports.checkMigrations=async()=>{
    assert.deepEqual(messages,rejection?['GATE_ENTERED','GATE_PENDING','GATE_REJECTED']:['GATE_ENTERED','GATE_PENDING','GATE_RESOLVED','MAIN_IMPORTED']);
    assert.equal(result,rejection?1:0,stderr);
   }finally{if(child&&child.exitCode===null)child.kill('SIGKILL');fs.rmSync(temp,{recursive:true,force:true});}
+ }
+});
+
+
+test('launcher derives its deadline only after validation and the migration gate, ignoring inherited values',async()=>{
+ const vm=require('node:vm');
+ for(const access of ['60','3600']){
+  const stage='/synthetic/app',file='/synthetic/shared.env',sha='a'.repeat(40);
+  const data=Buffer.from('DATABASE_URL=postgresql://synthetic:synthetic@ep-summer-bread-aoiy2u7t-pooler.c-2.ap-southeast-1.aws.neon.tech/neondb?sslmode=require\nAUTH_ACCESS_TTL_SECONDS='+access+'\nPHASE30_TEST_SESSION_DEADLINE_MS=9999999999999\n');
+  let release,validated=false,imported=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const env={PHASE30_TEST_SESSION_DEADLINE_MS:'9999999999999',INVOCATION_ID:'b'.repeat(32)};
+  const processStub={getuid:()=>1001,versions:{node:'24.18.1'},argv:['node','script','run',file,stage,sha],env,chdir:p=>assert.equal(p,stage)};
+  const moduleStub={exports:{}};
+  const stat={isFile:()=>true,uid:1001,mode:0o100600,nlink:1,size:data.length,mtimeMs:1,ctimeMs:1};
+  const filesystem={realpathSync:p=>p,openSync:p=>{assert.equal(p,file);return 7;},constants:{O_RDONLY:0,O_NOFOLLOW:1},fstatSync:()=>stat,readSync:(fd,b)=>data.copy(b),closeSync:()=>{},readFileSync:p=>{assert.equal(p,stage+'/.source-sha');return sha;},readdirSync:()=>[]};
+  const requireStub=name=>{
+   if(name==='node:fs')return filesystem;
+   if(name==='node:path')return require('node:path').posix;
+   if(name==='node:util')return require('node:util');
+   if(name==='../phase30-sql-target.cjs')return require('../phase30-sql-target.cjs');
+   if(name===stage+'/dist/config/env.validation.js')return {validateEnvironment:values=>{
+    assert.equal(values.AUTH_ACCESS_TTL_SECONDS,access);assert.equal(values.PHASE30_TEST_SESSION_DEADLINE_MS,undefined);validated=true;
+    return {PUBLIC_APP_URL:values.PUBLIC_APP_URL,CORS_ALLOWED_ORIGINS:[values.CORS_ALLOWED_ORIGINS],STORAGE_PROVIDER:'r2',STORAGE_API_URL:'https://synthetic.invalid',STORAGE_BUCKET:'synthetic',ATTACHMENTS:{enabled:true,text:true},AUTH_PERSISTENCE:'postgres'};
+   }};
+   if(name===stage+'/dist/attachments/storage/canonical-r2-target.js')return {isCanonicalAttachmentR2Target:()=>true};
+   if(name===stage+'/scripts/deploy/check-migrations.cjs')return {checkMigrations:async()=>{assert.equal(validated,true);assert.equal(env.PHASE30_TEST_SESSION_DEADLINE_MS,undefined);await gate;}};
+   if(name===stage+'/dist/main.js'){
+    assert.equal(env.AUTH_ACCESS_TTL_SECONDS,String(Math.min(Number(access),600)));
+    assert.equal(env.PHASE30_TEST_SESSION_DEADLINE_MS,String(1700000000000+600000));
+    assert.equal(env.NODE_ENV,'test');assert.equal(env.PHASE30_TEST_RUNTIME,'vps');imported=true;return {};
+   }
+   throw Error('Unexpected module '+name);
+  };
+  requireStub.main=moduleStub;
+  const running=vm.runInNewContext(fs.readFileSync(path.join(root,'scripts/deploy/phase30-test-config.cjs'),'utf8'),{require:requireStub,module:moduleStub,process:processStub,Buffer,TextDecoder,URL,Date:{now:()=>1700000000000},console:{error:()=>{throw Error('Launcher rejected');},log:()=>{}}});
+  assert.equal(imported,false);release();await running;assert.equal(imported,true);assert.equal(processStub.exitCode,undefined);
  }
 });
