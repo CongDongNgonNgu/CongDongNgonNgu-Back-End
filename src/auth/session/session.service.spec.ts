@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest, beforeEach, afterEach } from '@jest/globals';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response } from 'express';
 import { InMemoryIdentityRepository } from '../../identity/identity.repository';
@@ -158,3 +158,88 @@ function cookieValue(cookies: string[], name: string): string {
   const cookie = cookies.find((item) => item.startsWith(name + '='));
   return cookie ? decodeURIComponent(cookie.slice(name.length + 1).split(';')[0]) : '';
 }
+
+
+describe('isolated VPS TEST absolute session window', () => {
+  beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(NOW); });
+  afterEach(() => { jest.useRealTimers(); });
+  const deadline = NOW.getTime() + 600000;
+  function scoped() {
+    const config = createConfig();
+    config.set('auth.testSessionDeadlineMs', deadline);
+    config.set('auth.accessTtlSeconds', 600);
+    const repository = new InMemoryIdentityRepository();
+    const tokens = new AccessTokenService(config);
+    return { config, repository, tokens, sessions: new SessionService(repository, tokens, config) };
+  }
+  it('persists the bootstrap deadline, bounds cookies and refresh at 590s never extends it', async () => {
+    const { repository, sessions } = scoped();
+    const user = await createUser(repository), first = response();
+    const issued = await sessions.issue(user, first);
+    expect((await repository.findSessionById(issued.sessionId))?.expiresAt.getTime()).toBe(deadline);
+    expect(first.cookies.every(c => c.includes('Max-Age=600'))).toBe(true);
+    jest.setSystemTime(NOW.getTime() + 590000);
+    const target = response();
+    const rotated = await sessions.refresh(cookieRequest(cookieValue(first.cookies, 'cdn_refresh'), cookieValue(first.cookies, 'cdn_csrf')), target);
+    expect((await repository.findSessionById(rotated.sessionId))?.expiresAt.getTime()).toBe(deadline);
+    expect(rotated.accessTokenExpiresAt.getTime()).toBe(deadline);
+    expect(target.cookies.every(c => c.includes('Max-Age=10'))).toBe(true);
+    await expect(sessions.authenticate(rotated.accessToken)).resolves.toMatchObject({ user: { id: user.id } });
+    jest.setSystemTime(deadline);
+    await expect(sessions.issue(user, response())).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+    await expect(sessions.issue(user, response(), NOW)).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+    await expect(sessions.refresh(cookieRequest(cookieValue(target.cookies, 'cdn_refresh'), cookieValue(target.cookies, 'cdn_csrf')), response())).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+    await expect(sessions.authenticate(rotated.accessToken)).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+  });
+  it('rejects at the deadline even with an independently valid JWT and unexpired session', async () => {
+    const { config, repository, tokens, sessions } = scoped();
+    const user = await createUser(repository), target = response();
+    const issued = await sessions.issue(user, target);
+    config.set('auth.accessTtlSeconds', 900);
+    const valid = tokens.issue(user.id, issued.sessionId, user.roles);
+    const find = jest.spyOn(repository, 'findSessionById').mockResolvedValue({ ...(await repository.findSessionById(issued.sessionId))!, expiresAt: new Date(deadline + 900000) });
+    find.mockClear();
+    jest.setSystemTime(deadline);
+    expect(tokens.verify(valid.token)).not.toBeNull();
+    await expect(sessions.authenticate(valid.token)).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+    expect(find).not.toHaveBeenCalled();
+  });
+  it('rejects a legacy session when deferred identity reads cross the deadline', async () => {
+    const { config, repository, tokens, sessions } = scoped();
+    const user = await createUser(repository), target = response();
+    const issued = await sessions.issue(user, target);
+    config.set('auth.accessTtlSeconds', 900);
+    const valid = tokens.issue(user.id, issued.sessionId, user.roles);
+    const legacy = { ...(await repository.findSessionById(issued.sessionId))!, expiresAt: new Date(deadline + 900000) };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    jest.spyOn(repository, 'findSessionById').mockImplementation(async () => { await pending; return legacy; });
+    jest.setSystemTime(deadline - 1);
+    const authentication = sessions.authenticate(valid.token);
+    const rejected = expect(authentication).rejects.toMatchObject({ code: 'AUTH_SESSION_EXPIRED' });
+    jest.setSystemTime(deadline);
+    expect(tokens.verify(valid.token)).not.toBeNull();
+    release();
+    await rejected;
+  });
+  it('late login receives only the remaining window and restart refresh cannot extend the old expiry', async () => {
+    const { config, repository, sessions } = scoped();
+    jest.setSystemTime(NOW.getTime() + 590500);
+    const target = response(), issued = await sessions.issue(await createUser(repository), target);
+    expect(target.cookies.every(c => c.includes('Max-Age=9;'))).toBe(true);
+    config.set('auth.testSessionDeadlineMs', deadline + 600000);
+    const rotated = await sessions.refresh(cookieRequest(cookieValue(target.cookies, 'cdn_refresh'), cookieValue(target.cookies, 'cdn_csrf')), response());
+    expect((await repository.findSessionById(rotated.sessionId))?.expiresAt.getTime()).toBe(deadline);
+    expect(issued.accessTokenExpiresAt.getTime()).toBe(deadline);
+  });
+  it('keeps ordinary production sliding refresh and cookie lifetime unchanged', async () => {
+    const config = createConfig(); config.set('app.environment', 'production');
+    const repository = new InMemoryIdentityRepository(), sessions = new SessionService(repository, new AccessTokenService(config), config);
+    const user = await createUser(repository), first = response();
+    const issued = await sessions.issue(user, first);
+    jest.setSystemTime(NOW.getTime() + 590000);
+    const target = response(), rotated = await sessions.refresh(cookieRequest(cookieValue(first.cookies, 'cdn_refresh'), cookieValue(first.cookies, 'cdn_csrf')), target);
+    expect((await repository.findSessionById(rotated.sessionId))!.expiresAt.getTime()).toBe((await repository.findSessionById(issued.sessionId))!.expiresAt.getTime() + 590000);
+    expect(target.cookies.every(c => c.includes('Max-Age=2592000'))).toBe(true);
+  });
+});
