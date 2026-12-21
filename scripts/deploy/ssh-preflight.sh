@@ -81,6 +81,31 @@ if(processGroup&&processGroup.startsWith('/')&&!processGroup.split('/').includes
 const toolNames=['systemd-run','systemctl','prlimit','unshare','bwrap','timeout','taskset','docker','podman','cc','ffmpeg','ffprobe'];
 const tools=Object.fromEntries(toolNames.map(name=>[name,command('/bin/sh',['-c','command -v '+name])]));
 console.log(JSON.stringify({readonlyIsolationFacts:{glibc:command('getconf',['GNU_LIBC_VERSION']),tools,cgroupAncestry,userServiceActive:command('systemctl',['is-active','user@'+uid+'.service']),userServiceDelegate:command('systemctl',['show','user@'+uid+'.service','--property=Delegate','--value']),userManagerState:command('systemctl',['--user','is-system-running']),productionMutation:false,applicationCredentialValuesRead:false,providersContacted:false}}));
+// BEGIN READONLY PROJECT TEST STATE
+// A running user manager during SSH does not prove survival after logout.
+const lingerValue=command('loginctl',['show-user',String(uid),'--property=Linger','--value']);
+const linger=lingerValue==='yes'?'ENABLED':lingerValue==='no'?'DISABLED':'UNKNOWN';
+const websiteRoute=optional(()=>{
+ const file='/etc/nginx/sites-available/cdnn';
+ if(fs.realpathSync('/etc/nginx/sites-enabled/cdnn')!==file)return 'UNKNOWN';
+ const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+ try{
+  const s=fs.fstatSync(fd);
+  if(!s.isFile()||s.uid!==0||s.nlink!==1||(s.mode&0o022)!==0||s.size<1||s.size>65536)return 'UNKNOWN';
+  const buffer=Buffer.alloc(65537),length=fs.readSync(fd,buffer,0,buffer.length,0);
+  if(length!==s.size)return 'UNKNOWN';
+  const text=buffer.subarray(0,length).toString('utf8');
+  const names=[...text.matchAll(/^\s*server_name\s+([^;]+);/gm)].flatMap(m=>m[1].trim().split(/\s+/));
+  if(!names.length||names.some(n=>!['congdongngonngu.vn','www.congdongngonngu.vn','api.congdongngonngu.vn'].includes(n)))return 'UNKNOWN';
+  const begin='# BEGIN CDNN_PHASE30_TEST_ROUTE',end='# END CDNN_PHASE30_TEST_ROUTE';
+  if(!text.includes(begin)&&!text.includes(end))return 'NO_OWNED_MARKER';
+  if(text.split(begin).length!==2||text.split(end).length!==2||text.indexOf(end)<text.indexOf(begin))return 'UNKNOWN';
+  const marked=text.split(begin)[1].split(end)[0];
+  return marked.includes('location ^~ /api/v1/ {')&&marked.includes('proxy_pass http://127.0.0.1:4321;')?'MARKED_LOOPBACK_4321_CANDIDATE':'UNKNOWN';
+ }finally{fs.closeSync(fd);}
+});
+console.log(JSON.stringify({readonlyProjectTestState:{uid,linger,websiteRoute:websiteRoute??'UNKNOWN',port4321Available:listen?!listen.includes(4321):null,scope:'CONFIGURATION_OBSERVATION_NOT_RUNTIME_OR_BROWSER_ACCEPTANCE',productionMutation:false,serviceLifecycleAction:false,applicationCredentialValuesRead:false}}));
+// END READONLY PROJECT TEST STATE
 // BEGIN READONLY DOCKER FEASIBILITY
 // Never touch the socket unless the already-running system service is active.
 const dockerEnvironment={PATH:'/usr/bin:/bin',HOME:'/nonexistent/phase30-readonly-home',DOCKER_CONFIG:'/nonexistent/phase30-readonly-docker'};
