@@ -8,9 +8,10 @@ test('unknown modes and extra arguments reject before credentials or SSH',()=>{f
 test('transient mode accepts only bounded positive decimal GitHub run identity before credentials',()=>{for(const value of ['', '0','01','-1','../1','1;id','1\n2','1'.repeat(20)]){const r=denied(['bounded-resource-namespace'],{GITHUB_RUN_ID:value,GITHUB_RUN_ATTEMPT:'1'});assert.equal(r.status,2,r.stderr);assert.match(r.stderr,/PREFLIGHT_RUN_ID_INVALID/);}});
 test('fixed transient execution retains all requested limits and no privileged fallback',()=>{const t=source();for(const property of ['CPUQuota=100%','MemoryMax=512M','MemorySwapMax=0','TasksMax=64','RuntimeMaxSec=10s','TimeoutStopSec=1s','SendSIGKILL=yes','KillMode=control-group','NoNewPrivileges=yes'])assert.ok(t.includes(property),property);assert.match(t,/--user/);assert.match(t,/--collect/);assert.doesNotMatch(t.replace(/# BEGIN READONLY ISOLATION PERMISSION[\s\S]*?# END READONLY ISOLATION PERMISSION/g,''),/\bsudo\b|--privileged|unshare[^\n]*\|\| true/);});
 
-test('the original read-only payload remains byte-equivalent outside the added Docker block',()=>{
+test('the original read-only payload remains byte-equivalent outside the added observation blocks',()=>{
   const raw=source().split("<<'REMOTE'\n")[1].split('\nREMOTE')[0],start=raw.indexOf('// BEGIN READONLY DOCKER FEASIBILITY\n'),end=raw.indexOf('// END READONLY DOCKER FEASIBILITY\n');
-  const body=start<0?raw:raw.slice(0,start)+raw.slice(end+'// END READONLY DOCKER FEASIBILITY\n'.length);
+  const withoutDocker=start<0?raw:raw.slice(0,start)+raw.slice(end+'// END READONLY DOCKER FEASIBILITY\n'.length);
+  const body=withoutDocker.replace(/\/\/ BEGIN READONLY PROJECT TEST STATE\n[\s\S]*?\/\/ END READONLY PROJECT TEST STATE\n/,'');
   assert.equal(crypto.createHash('sha256').update(body).digest('hex'),'093755bff5102df8054e446a379206805d93b79debb2d35a61e8f3f7824e3370');
 });
 const os=require('node:os');
@@ -155,4 +156,58 @@ test('denied, interactive and unknown permission lookups never become isolation 
   const f=isolationPermission(error);assert.equal(f.result.status,error.status===1?'DENIED_OR_REQUIRES_INTERACTION':'UNAVAILABLE');
   assert.equal(f.result.changedConfiguration,false);assert.doesNotMatch(JSON.stringify(f.result),/PRIVATE/);
  }
+});
+
+const markedProjectRoute='server {\n server_name congdongngonngu.vn;\n # BEGIN CDNN_PHASE30_TEST_ROUTE\n location ^~ /api/v1/ {\n proxy_pass http://127.0.0.1:4321;\n }\n # END CDNN_PHASE30_TEST_ROUTE\n}\n';
+function projectTestState(scenario={}){
+ const block=source().split('// BEGIN READONLY PROJECT TEST STATE\n')[1]?.split('// END READONLY PROJECT TEST STATE')[0];assert.ok(block);
+ const calls=[],logs=[],text=scenario.text??markedProjectRoute;
+ const file='/etc/nginx/sites-available/cdnn';let closed=false,read=false;
+ const filesystem={constants:{O_RDONLY:0,O_NOFOLLOW:131072},
+  realpathSync:p=>{assert.equal(p,'/etc/nginx/sites-enabled/cdnn');calls.push('realpath');return scenario.foreign?'/etc/nginx/sites-available/unrelated':file;},
+  openSync:(p,flags)=>{assert.equal(p,file);assert.equal(flags,131072);calls.push('open');if(scenario.openError)throw Object.assign(Error('PRIVATE_ERROR'),{code:'ELOOP'});return 7;},
+  fstatSync:fd=>{assert.equal(fd,7);return {isFile:()=>true,uid:0,nlink:1,mode:0o100644,size:Buffer.byteLength(text),...scenario.stat};},
+  readSync:(fd,buffer,offset,length,position)=>{assert.equal(fd,7);assert.equal(length,65537);assert.equal(offset,0);assert.equal(position,0);read=true;if(scenario.readError)throw Error('PRIVATE_ERROR');return Buffer.from(text).copy(buffer);},
+  closeSync:fd=>{assert.equal(fd,7);closed=true;},
+ };
+ vm.runInNewContext(block,{fs:filesystem,Buffer,uid:1001,listen:scenario.listen===undefined?[]:scenario.listen,
+  command:(name,args)=>{assert.equal(name,'loginctl');assert.deepEqual([...args],['show-user','1001','--property=Linger','--value']);calls.push('loginctl-read');return 'linger' in scenario?scenario.linger:'yes';},
+  optional:fn=>{try{return fn();}catch{return null;}},console:{log:value=>logs.push(JSON.parse(value))},
+ });
+ return {result:logs[0].readonlyProjectTestState,calls,closed,read};
+}
+
+test('project prerequisite inspection distinguishes persistent linger from a live SSH manager',()=>{
+ for(const [value,expected]of [['yes','ENABLED'],['no','DISABLED'],[null,'UNKNOWN'],['PRIVATE_UNEXPECTED','UNKNOWN']]){
+  const {result,calls}=projectTestState({linger:value});assert.equal(result.linger,expected);
+  assert.equal(result.uid,1001);assert.equal(result.productionMutation,false);assert.equal(result.serviceLifecycleAction,false);
+  assert.equal(result.applicationCredentialValuesRead,false);assert.equal(calls.filter(x=>x==='loginctl-read').length,1);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|acceptance.*PASS/i);
+ }
+});
+
+test('project route observation reports only scoped candidates, never configuration or secret values',()=>{
+ const good=projectTestState({text:markedProjectRoute+'# PRIVATE_SENTINEL\n',listen:[4321]});
+ assert.equal(good.result.websiteRoute,'MARKED_LOOPBACK_4321_CANDIDATE');assert.equal(good.result.port4321Available,false);
+ assert.equal(good.closed,true);assert.doesNotMatch(JSON.stringify(good.result),/PRIVATE_SENTINEL/);
+ const absent=projectTestState({text:'server {\n server_name congdongngonngu.vn;\n}\n'});
+ assert.equal(absent.result.websiteRoute,'NO_OWNED_MARKER');assert.equal(absent.result.port4321Available,true);
+ assert.equal(projectTestState({listen:null}).result.port4321Available,null);
+});
+
+test('unsafe, foreign, unreadable or oversized project vhosts stay unknown and descriptors close',()=>{
+ const foreign=projectTestState({foreign:true});assert.equal(foreign.result.websiteRoute,'UNKNOWN');assert.equal(foreign.read,false);assert.equal(foreign.calls.includes('open'),false);
+ for(const stat of [{uid:1001},{mode:0o100666},{nlink:2},{size:65537},{size:0},{isFile:()=>false}]){
+  const observed=projectTestState({stat});assert.equal(observed.result.websiteRoute,'UNKNOWN');assert.equal(observed.read,false);assert.equal(observed.closed,true);
+ }
+ assert.equal(projectTestState({openError:true}).result.websiteRoute,'UNKNOWN');
+ const failed=projectTestState({readError:true});assert.equal(failed.result.websiteRoute,'UNKNOWN');assert.equal(failed.closed,true);
+});
+
+test('ambiguous markers, foreign server names and changed upstreams never become a route candidate',()=>{
+ for(const text of [markedProjectRoute.replace('congdongngonngu.vn','unrelated.example'),markedProjectRoute.replace(':4321;',':3201;'),markedProjectRoute+'# END CDNN_PHASE30_TEST_ROUTE\n']){
+  assert.equal(projectTestState({text}).result.websiteRoute,'UNKNOWN');
+ }
+ const reversed='# END CDNN_PHASE30_TEST_ROUTE\n'+markedProjectRoute.replace(' # END CDNN_PHASE30_TEST_ROUTE\n','');
+ assert.equal(projectTestState({text:reversed}).result.websiteRoute,'UNKNOWN');
 });
