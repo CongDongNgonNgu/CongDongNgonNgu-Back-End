@@ -12,6 +12,7 @@ export interface ValidatedEnvironment {
   SWAGGER: SwaggerConfig;
   ATTACHMENTS: ReturnType<typeof parseAttachmentCapabilities>;
   NODE_ENV: RuntimeEnvironment;
+  PHASE30_TEST_SESSION_DEADLINE_MS?: number;
   PORT: number;
   PUBLIC_APP_URL: string;
   CORS_ALLOWED_ORIGINS: string[];
@@ -52,6 +53,19 @@ export function validateEnvironment(
   input: Record<string, unknown>,
 ): ValidatedEnvironment {
   const environment = readEnvironment(input.NODE_ENV);
+  const deadline = input.PHASE30_TEST_SESSION_DEADLINE_MS;
+  let testSessionDeadline: number | undefined;
+  if (deadline !== undefined) {
+    if (environment !== 'test' || input.PHASE30_TEST_RUNTIME !== 'vps' ||
+      typeof deadline !== 'string' || !/^[1-9][0-9]{12}$/.test(deadline)) {
+      throw new Error('Invalid isolated TEST session deadline');
+    }
+    testSessionDeadline = Number(deadline);
+    const now = Date.now();
+    if (!Number.isSafeInteger(testSessionDeadline) || testSessionDeadline <= now || testSessionDeadline > now + 600000) {
+      throw new Error('Invalid isolated TEST session deadline');
+    }
+  }
   const port = readPort(input.PORT);
   const publicAppUrl = readOrigin(input.PUBLIC_APP_URL, "PUBLIC_APP_URL", environment === "production");
   const corsOrigins = readOrigins(input.CORS_ALLOWED_ORIGINS, environment === "production");
@@ -151,6 +165,7 @@ export function validateEnvironment(
     SWAGGER: parseSwaggerConfig(input, environment),
     ATTACHMENTS: attachments,
     NODE_ENV: environment,
+    ...(testSessionDeadline !== undefined ? { PHASE30_TEST_SESSION_DEADLINE_MS: testSessionDeadline } : {}),
     PORT: port,
     PUBLIC_APP_URL: publicAppUrl,
     CORS_ALLOWED_ORIGINS: corsOrigins,

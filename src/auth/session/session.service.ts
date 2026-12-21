@@ -33,6 +33,7 @@ export class SessionFailure extends HttpException {
 interface SessionRuntimeConfig {
   refreshSecret: string;
   refreshTtlSeconds: number;
+  testSessionDeadlineMs?: number;
   refreshCookieName: string;
   csrfCookieName: string;
 }
@@ -55,7 +56,7 @@ export class SessionService {
     const rawRefreshToken = createOpaqueToken();
     const sessionId = randomUUID();
     const familyId = randomUUID();
-    const expiresAt = new Date(now.getTime() + auth.refreshTtlSeconds * 1000);
+    const expiresAt = this.sessionExpiry(now);
     const session = await this.repository.createSession({
       userId: user.id,
       familyId,
@@ -63,15 +64,16 @@ export class SessionService {
       expiresAt,
     });
     const access = this.accessTokens.issue(user.id, session.id, user.roles, now);
-    this.setSessionCookies(response, rawRefreshToken, now);
+    this.setSessionCookies(response, rawRefreshToken, now, session.expiresAt);
     return {
       accessToken: access.token,
-      accessTokenExpiresAt: access.expiresAt,
+      accessTokenExpiresAt: this.authConfig().testSessionDeadlineMs === undefined ? access.expiresAt : new Date(Math.min(access.expiresAt.getTime(), session.expiresAt.getTime())),
       sessionId: session.id,
     };
   }
 
   async refresh(request: Request, response: Response, now = new Date()): Promise<SessionCredentials> {
+    this.assertSessionWindow(now);
     this.assertCookieRequest(request);
     const rawRefreshToken = readCookie(request, this.authConfig().refreshCookieName);
     if (!rawRefreshToken) throw new SessionFailure('AUTH_SESSION_EXPIRED');
@@ -89,7 +91,7 @@ export class SessionService {
         userId: current.userId,
         familyId: current.familyId,
         tokenDigest: digestOpaqueToken(replacementRawToken, auth.refreshSecret),
-        expiresAt: new Date(now.getTime() + auth.refreshTtlSeconds * 1000),
+        expiresAt: this.sessionExpiry(now, current.expiresAt),
       },
       now,
     });
@@ -107,15 +109,16 @@ export class SessionService {
       throw new SessionFailure(user?.status === 'DISABLED' ? 'AUTH_ACCOUNT_DISABLED' : 'AUTH_SESSION_EXPIRED');
     }
     const access = this.accessTokens.issue(user.id, replacement.session.id, user.roles, now);
-    this.setSessionCookies(response, replacementRawToken, now);
+    this.setSessionCookies(response, replacementRawToken, now, replacement.session.expiresAt);
     return {
       accessToken: access.token,
-      accessTokenExpiresAt: access.expiresAt,
+      accessTokenExpiresAt: this.authConfig().testSessionDeadlineMs === undefined ? access.expiresAt : new Date(Math.min(access.expiresAt.getTime(), replacement.session.expiresAt.getTime())),
       sessionId: replacement.session.id,
     };
   }
 
   async authenticate(accessToken: string): Promise<AuthPrincipal> {
+    this.assertSessionWindow(new Date());
     const claims = this.accessTokens.verify(accessToken);
     if (!claims) throw new SessionFailure('AUTH_SESSION_EXPIRED');
     const [session, user] = await Promise.all([
@@ -132,6 +135,7 @@ export class SessionService {
     ) {
       throw new SessionFailure(user?.status === 'DISABLED' ? 'AUTH_ACCOUNT_DISABLED' : 'AUTH_SESSION_EXPIRED');
     }
+    this.assertSessionWindow(new Date());
     return { user, claims };
   }
 
@@ -188,11 +192,25 @@ export class SessionService {
     }
   }
 
-  private setSessionCookies(response: Response, refreshToken: string, now: Date): void {
+  private assertSessionWindow(now: Date): void {
+    const deadline = this.authConfig().testSessionDeadlineMs;
+    if (deadline !== undefined && Math.max(now.getTime(), Date.now()) >= deadline) throw new SessionFailure('AUTH_SESSION_EXPIRED');
+  }
+
+  private sessionExpiry(now: Date, currentExpiry?: Date): Date {
+    this.assertSessionWindow(now);
+    const auth = this.authConfig();
+    const ordinaryExpiry = now.getTime() + auth.refreshTtlSeconds * 1000;
+    return new Date(auth.testSessionDeadlineMs === undefined ? ordinaryExpiry :
+      Math.min(ordinaryExpiry, auth.testSessionDeadlineMs, currentExpiry?.getTime() ?? Infinity));
+  }
+
+  private setSessionCookies(response: Response, refreshToken: string, now: Date, expiresAt: Date): void {
     const auth = this.authConfig();
     const csrfToken = createOpaqueToken();
     const secure = this.config.get<AppRuntimeConfig>('app')?.environment === 'production';
-    const maxAge = auth.refreshTtlSeconds;
+    const maxAge = auth.testSessionDeadlineMs === undefined ? auth.refreshTtlSeconds :
+      Math.max(0, Math.floor((expiresAt.getTime() - Math.max(now.getTime(), Date.now())) / 1000));
     response.append(
       'Set-Cookie',
       serializeCookie(auth.refreshCookieName, refreshToken, {

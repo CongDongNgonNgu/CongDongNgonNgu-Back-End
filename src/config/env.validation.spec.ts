@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
+import { buildConfiguration } from "./configuration";
 import { validateEnvironment } from "./env.validation";
 
 const base = {
@@ -334,5 +335,28 @@ describe('production provider compatibility', () => {
     ['CORS_ALLOWED_ORIGINS', 'http://app.example.test', 'CORS_ALLOWED_ORIGINS must use HTTPS'],
   ])('rejects invalid %s in production', (name, value, reason) => {
     expect(() => validateEnvironment({ ...productionProviders, [name]: value })).toThrow(reason);
+  });
+});
+
+
+describe('internal VPS TEST session deadline', () => {
+  it('accepts only a bounded future deadline in the isolated TEST runtime', () => {
+    const deadline = String(Date.now() + 599000);
+    const input = { ...base, PHASE30_TEST_RUNTIME: 'vps', PHASE30_TEST_SESSION_DEADLINE_MS: deadline };
+    const env = validateEnvironment(input);
+    expect(buildConfiguration(env).auth.testSessionDeadlineMs).toBe(Number(deadline));
+    for (const value of ['', 'NaN', '0', '-1', '1e13', ' 1234567890123', Number(deadline), String(Date.now() - 1), String(Date.now() + 601000)]) {
+      expect(() => validateEnvironment({ ...input, PHASE30_TEST_SESSION_DEADLINE_MS: value })).toThrow('Invalid isolated TEST session deadline');
+    }
+    for (const scope of [{ NODE_ENV: 'production' }, { NODE_ENV: 'development' }, { PHASE30_TEST_RUNTIME: undefined }, { PHASE30_TEST_RUNTIME: 'foreign' }]) {
+      expect(() => validateEnvironment({ ...input, ...scope })).toThrow('Invalid isolated TEST session deadline');
+    }
+    expect(buildConfiguration(validateEnvironment(base)).auth).not.toHaveProperty('testSessionDeadlineMs');
+  });
+  it('preserves original auth duration bounds and defaults', () => {
+    expect(validateEnvironment(base)).toMatchObject({ AUTH_ACCESS_TTL_SECONDS: 900, AUTH_REFRESH_TTL_SECONDS: 2592000 });
+    expect(() => validateEnvironment({ ...base, AUTH_REFRESH_TTL_SECONDS: '600' })).toThrow('AUTH_REFRESH_TTL_SECONDS must be an integer between 86400 and 7776000');
+    expect(() => validateEnvironment({ ...base, AUTH_ACCESS_TTL_SECONDS: '59' })).toThrow();
+    expect(() => validateEnvironment({ ...base, AUTH_ACCESS_TTL_SECONDS: '3601' })).toThrow();
   });
 });

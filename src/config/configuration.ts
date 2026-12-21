@@ -16,6 +16,7 @@ export interface RuntimeConfig {
     persistence: 'postgres' | 'memory';
     accessTtlSeconds: number;
     refreshTtlSeconds: number;
+    testSessionDeadlineMs?: number;
     refreshCookieName: string;
     csrfCookieName: string;
     oauth: Record<string, {
@@ -78,6 +79,7 @@ export function buildConfiguration(env: ValidatedEnvironment): RuntimeConfig {
       persistence: env.AUTH_PERSISTENCE,
       accessTtlSeconds: env.AUTH_ACCESS_TTL_SECONDS,
       refreshTtlSeconds: env.AUTH_REFRESH_TTL_SECONDS,
+      ...(env.PHASE30_TEST_SESSION_DEADLINE_MS !== undefined ? { testSessionDeadlineMs: env.PHASE30_TEST_SESSION_DEADLINE_MS } : {}),
       refreshCookieName: 'cdn_refresh',
       csrfCookieName: 'cdn_csrf',
       oauth: env.AUTH_OAUTH_PROVIDERS,

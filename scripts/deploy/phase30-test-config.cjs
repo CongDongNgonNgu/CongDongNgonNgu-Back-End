@@ -82,7 +82,13 @@ if(require.main===module)(async()=>{
       // Gate the very same in-memory connection used by the application. A later
       // edit of the shared .env cannot switch databases between gate and startup.
       await require(path.join(stage,'scripts/deploy/check-migrations.cjs')).checkMigrations();
-      if(mode==='run')require(path.join(stage,'dist/main.js'));
+      if(mode==='run'){
+        // Derived only after the original private config and migration gate pass.
+        // Neither the shared file nor inherited env can choose this deadline.
+        process.env.AUTH_ACCESS_TTL_SECONDS=String(Math.min(Number(result.values.AUTH_ACCESS_TTL_SECONDS??900),600));
+        process.env.PHASE30_TEST_SESSION_DEADLINE_MS=String(Date.now()+600000);
+        require(path.join(stage,'dist/main.js'));
+      }
     }
 })().catch(()=>{
     console.error('PRIVATE_TEST_CONFIG=REJECTED');
