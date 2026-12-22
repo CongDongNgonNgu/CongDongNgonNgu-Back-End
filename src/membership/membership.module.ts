@@ -10,6 +10,10 @@ import {
   PostgresMembershipRepository,
 } from './membership.repository';
 import { MembershipController } from './membership.controller';
+import { MembershipFinanceController } from './membership.finance.controller';
+import { MembershipAdminPriceController } from './membership.admin-price.controller';
+import { MEMBERSHIP_ADMIN_PRICE_REPOSITORY, MembershipAdminPriceService, PostgresMembershipAdminPriceRepository, UnavailableMembershipAdminPriceRepository } from './membership.admin-price';
+import { MEMBERSHIP_FINANCE_REPOSITORY, MembershipFinanceService, PostgresMembershipFinanceRepository, UnavailableMembershipFinanceRepository } from './membership.finance';
 import { MembershipContributionCreditService } from './membership.contribution-credit';
 import {
   InMemoryMembershipFulfillmentRepository,
@@ -46,13 +50,37 @@ interface MembershipRuntimeConfig {
 
 @Module({
   imports: [AuthModule, ReputationModule, NotificationModule],
-  controllers: [MembershipController],
+  controllers: [MembershipController, MembershipFinanceController, MembershipAdminPriceController],
   providers: [
     MembershipAuthorizationService,
     MembershipPolicyService,
     MembershipContributionCreditService,
     MembershipPaymentService,
     MembershipFulfillmentService,
+    MembershipFinanceService,
+    MembershipAdminPriceService,
+    {
+      provide: MEMBERSHIP_ADMIN_PRICE_REPOSITORY,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        const auth = config.get<MembershipRuntimeConfig>('auth');
+        if (auth?.persistence === 'memory') return new UnavailableMembershipAdminPriceRepository();
+        const databaseUrl = config.get<string>('database.url');
+        if (!databaseUrl) throw new Error('DATABASE_URL is required for membership price management');
+        return new PostgresMembershipAdminPriceRepository(new Pool({ connectionString: databaseUrl }));
+      },
+    },
+    {
+      provide: MEMBERSHIP_FINANCE_REPOSITORY,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        const auth = config.get<MembershipRuntimeConfig>('auth');
+        if (auth?.persistence === 'memory') return new UnavailableMembershipFinanceRepository();
+        const databaseUrl = config.get<string>('database.url');
+        if (!databaseUrl) throw new Error('DATABASE_URL is required for membership finance persistence');
+        return new PostgresMembershipFinanceRepository(new Pool({ connectionString: databaseUrl }));
+      },
+    },
     {
       provide: MEMBERSHIP_FULFILLMENT_CLOCK,
       useFactory: () => () => new Date(),

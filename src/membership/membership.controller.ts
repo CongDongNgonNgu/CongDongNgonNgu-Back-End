@@ -7,6 +7,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -15,7 +16,7 @@ import { success } from '../common/http/api-response';
 import { MembershipContributionCreditService } from './membership.contribution-credit';
 import { RedeemMembershipCreditDto } from './membership.fulfillment.dto';
 import { MembershipFulfillmentService } from './membership.fulfillment.service';
-import { CreateMembershipOrderDto } from './membership.payment.dto';
+import { CreateMembershipOrderDto, MembershipOrderHistoryQueryDto } from './membership.payment.dto';
 import { MembershipPaymentService } from './membership.payment.service';
 import { MembershipPolicyService } from './membership.policy';
 import { MembershipAuthorizationService } from './membership.service';
@@ -126,6 +127,16 @@ export class MembershipController {
       await this.payments.createOrder(request.user!.user.id, idempotencyKey, input),
       'Membership payment order',
     );
+  }
+
+  @ApiOperation({ summary: 'List owned membership orders' })
+  @ApiBearerAuth('bearer')
+  @ApiResponse({ status: 401, description: 'Valid application access token required', schema: { $ref: '#/components/schemas/ApiError' } })
+  @ApiResponse({ status: 200, description: 'Successful response', schema: { $ref: '#/components/schemas/ApiSuccess' } })
+  @Get('orders')
+  @UseGuards(AccessTokenGuard)
+  async listOrders(@Req() request: AuthenticatedRequest, @Query() query: MembershipOrderHistoryQueryDto) {
+    return success(await this.payments.listOrders(request.user!.user.id, query.limit, query.offset), 'Membership order history');
   }
 
   @ApiOperation({ summary: "Get Order - Membership" })

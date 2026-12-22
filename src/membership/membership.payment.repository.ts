@@ -51,6 +51,15 @@ export interface CreateMembershipAttemptResult {
   shouldCallProvider: boolean;
 }
 
+export interface ConfirmUnpaidPayOsAttemptInput {
+  userId: string;
+  attemptId: string;
+  providerReference: string;
+  providerStatus: 'CANCELLED' | 'EXPIRED';
+  adminId: string;
+  now: Date;
+}
+
 export interface MembershipPaymentRepository {
   listPurchasableCatalogEntries(now: Date): Promise<MembershipPaymentCatalogEntry[]>;
   findPurchasableCatalogEntry(
@@ -60,6 +69,7 @@ export interface MembershipPaymentRepository {
   ): Promise<MembershipPaymentCatalogEntry | null>;
   findOrderByIdempotency(userId: string, idempotencyKeyHash: string): Promise<MembershipCheckoutOrder | null>;
   createOrder(input: CreateMembershipOrderInput): Promise<CreateMembershipOrderResult>;
+  listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]>;
   findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null>;
   findLatestAttemptForOrder(userId: string, orderId: string): Promise<MembershipPaymentAttempt | null>;
   createAttempt(input: CreateMembershipAttemptInput): Promise<CreateMembershipAttemptResult | null>;
@@ -77,12 +87,14 @@ export interface MembershipPaymentRepository {
     now: Date;
   }): Promise<MembershipPaymentAttempt | null>;
   findOwnedAttempt(userId: string, attemptId: string): Promise<MembershipPaymentAttempt | null>;
+  confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null>;
 }
 
 export type MembershipPaymentRepositoryErrorCode =
   | 'IDEMPOTENCY_CONFLICT'
   | 'PRODUCT_UNAVAILABLE'
   | 'ORDER_NOT_PAYABLE'
+  | 'RECONCILIATION_REQUIRED'
   | 'REFERENCE_INVALID';
 
 export class MembershipPaymentRepositoryError extends Error {
@@ -173,6 +185,15 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
     });
   }
 
+  async listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]> {
+    assertOrderHistoryPage(userId, limit, offset);
+    return [...this.orders.values()]
+      .filter((order) => order.userId === userId)
+      .sort(compareNewest)
+      .slice(offset, offset + limit)
+      .map(cloneCheckoutOrder);
+  }
+
   async findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null> {
     const order = this.orders.get(orderId);
     return order?.userId === userId ? cloneCheckoutOrder(order) : null;
@@ -202,7 +223,11 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
         throw orderNotPayable();
       }
       for (const attempt of this.attempts.values()) {
+        if (attempt.userId === input.userId && attempt.orderId !== order.id &&
+            this.orders.get(attempt.orderId)?.status === 'PENDING_PAYMENT' &&
+            blocksOtherPayOsOrder(attempt)) throw reconciliationRequired();
         if (attempt.orderId !== order.id) continue;
+        if (requiresPayOsReconciliation(attempt, input.now)) throw reconciliationRequired();
         if (
           (attempt.status === 'CREATED' || attempt.status === 'PENDING') &&
           attempt.expiresAt.getTime() <= input.now.getTime()
@@ -289,6 +314,22 @@ export class InMemoryMembershipPaymentRepository implements MembershipPaymentRep
   async findOwnedAttempt(userId: string, attemptId: string): Promise<MembershipPaymentAttempt | null> {
     const attempt = this.attempts.get(attemptId);
     return attempt?.userId === userId ? clonePaymentAttempt(attempt) : null;
+  }
+
+  confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null> {
+    return this.withMutation(async () => {
+      const attempt = this.attempts.get(input.attemptId);
+      if (!attempt || attempt.userId !== input.userId || attempt.providerCode !== 'payos' ||
+          attempt.providerReference !== input.providerReference ||
+          this.orders.get(attempt.orderId)?.status !== 'PENDING_PAYMENT') return null;
+      if (attempt.status === 'CANCELLED' && attempt.failureCode === 'PROVIDER_CONFIRMED_UNPAID') return clonePaymentAttempt(attempt);
+      if (!['PENDING', 'EXPIRED'].includes(attempt.status)) return null;
+      attempt.status = 'CANCELLED';
+      attempt.checkoutUrl = null;
+      attempt.failureCode = 'PROVIDER_CONFIRMED_UNPAID';
+      attempt.updatedAt = new Date(input.now);
+      return clonePaymentAttempt(attempt);
+    });
   }
 
   snapshot(): {
@@ -496,6 +537,22 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
     return result.rows[0] ? mapOrderRow(result.rows[0]) : null;
   }
 
+  async listOwnedOrders(userId: string, limit: number, offset: number): Promise<MembershipCheckoutOrder[]> {
+    assertOrderHistoryPage(userId, limit, offset);
+    const result = await this.pool.query(
+      `SELECT id, user_id, plan_version_id, price_id, product_code,
+              plan_version, plan_display_name, price_code, amount_minor,
+              currency, period_unit, period_count, status,
+              idempotency_key_hash, request_hash, created_at, updated_at
+         FROM membership_checkout_orders
+        WHERE user_id = $1::uuid
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2 OFFSET $3`,
+      [userId, limit, offset],
+    );
+    return result.rows.map(mapOrderRow);
+  }
+
   async findOwnedOrder(userId: string, orderId: string): Promise<MembershipCheckoutOrder | null> {
     if (!isValidPaymentIdentifier(userId) || !isValidPaymentIdentifier(orderId)) return null;
     const result = await this.pool.query(
@@ -533,6 +590,9 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // Serialize link creation across all membership orders of the same owner.
+      // This uses the existing membership user lock; no global payment lock.
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [input.userId]);
       const existing = await client.query(
         `SELECT id, user_id, order_id, provider_code, local_attempt_reference,
                 provider_reference, checkout_url, amount_minor, currency, status,
@@ -569,6 +629,33 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
         await client.query('COMMIT');
         throw orderNotPayable();
       }
+      const otherUnresolved = await client.query(
+        `SELECT a.id FROM membership_payment_attempts a
+          JOIN membership_checkout_orders o ON o.id = a.order_id
+          WHERE a.user_id = $1::uuid AND a.order_id <> $2::uuid
+            AND o.status = 'PENDING_PAYMENT'::membership_order_status
+            AND a.provider_code = 'payos'
+            AND (a.status IN ('CREATED', 'PENDING', 'EXPIRED')
+              OR (a.status = 'FAILED' AND COALESCE(a.failure_code, '') NOT IN
+                ('PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED')))
+          LIMIT 1`,
+        [input.userId, input.orderId],
+      );
+      if (otherUnresolved.rows[0]) throw reconciliationRequired();
+      // The order lock serializes retry decisions. Local expiry or timeout
+      // does not prove that a PayOS link was never created or paid.
+      const uncertain = await client.query(
+        `SELECT id FROM membership_payment_attempts
+          WHERE order_id = $1::uuid AND provider_code = 'payos'
+            AND ((status = 'FAILED'::membership_payment_attempt_status
+                    AND COALESCE(failure_code, '') NOT IN ('PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED'))
+              OR status = 'EXPIRED'::membership_payment_attempt_status
+              OR (status IN ('CREATED'::membership_payment_attempt_status, 'PENDING'::membership_payment_attempt_status)
+                    AND expires_at <= $2::timestamptz))
+          LIMIT 1`,
+        [input.orderId, input.now],
+      );
+      if (uncertain.rows[0]) throw reconciliationRequired();
       await client.query(
         `UPDATE membership_payment_attempts
             SET status = 'EXPIRED'::membership_payment_attempt_status,
@@ -693,6 +780,54 @@ export class PostgresMembershipPaymentRepository implements MembershipPaymentRep
       [attemptId, userId],
     );
     return result.rows[0] ? mapAttemptRow(result.rows[0]) : null;
+  }
+
+  async confirmUnpaidPayOsAttempt(input: ConfirmUnpaidPayOsAttemptInput): Promise<MembershipPaymentAttempt | null> {
+    assertIdentifiers(input.userId, input.attemptId, input.adminId);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [input.userId]);
+      const locked = await client.query(
+        `SELECT a.* FROM membership_payment_attempts a
+          WHERE a.id = $1::uuid AND a.user_id = $2::uuid
+            AND a.provider_code = 'payos' AND a.provider_reference = $3
+          FOR UPDATE`, [input.attemptId, input.userId, input.providerReference],
+      );
+      if (!locked.rows[0]) { await client.query('COMMIT'); return null; }
+      const before = mapAttemptRow(locked.rows[0]);
+      const order = await client.query(
+        `SELECT status FROM membership_checkout_orders WHERE id = $1::uuid AND user_id = $2::uuid FOR UPDATE`,
+        [before.orderId, input.userId],
+      );
+      if (order.rows[0]?.status !== 'PENDING_PAYMENT') { await client.query('COMMIT'); return null; }
+      if (before.status === 'CANCELLED' && before.failureCode === 'PROVIDER_CONFIRMED_UNPAID') {
+        await client.query('COMMIT'); return before;
+      }
+      if (!['PENDING', 'EXPIRED'].includes(before.status)) { await client.query('COMMIT'); return null; }
+      const result = await client.query(
+        `UPDATE membership_payment_attempts
+            SET status = 'CANCELLED'::membership_payment_attempt_status, checkout_url = NULL,
+                failure_code = 'PROVIDER_CONFIRMED_UNPAID', updated_at = $2
+          WHERE id = $1::uuid RETURNING *`,
+        [before.id, input.now],
+      );
+      if (!result.rows[0]) throw referenceInvalid();
+      // Persist the administrative decision atomically with the state transition.
+      await client.query(
+        `INSERT INTO admin_audit_log (actor_user_id, action, target_type, target_id, reason,
+           correlation_id, before_state, after_state, metadata, created_at)
+         VALUES ($1, 'PAYMENT_RECONCILIATION_RELEASE', 'MEMBERSHIP_PAYMENT_ATTEMPT', $2,
+           'Signed PayOS lookup confirmed terminal unpaid link', $3, $4::jsonb, $5::jsonb, $6::jsonb, $7)`,
+        [input.adminId, before.id, randomUUID(), JSON.stringify({ status: before.status }),
+         JSON.stringify({ status: 'CANCELLED' }), JSON.stringify({ providerStatus: input.providerStatus, amountPaidMinor: '0' }), input.now],
+      );
+      await client.query('COMMIT');
+      return mapAttemptRow(result.rows[0]);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw mapRepositoryError(error);
+    } finally { client.release(); }
   }
 
   private async updateAttempt(
@@ -885,6 +1020,13 @@ function isCatalogEntryShapeValid(entry: MembershipPaymentCatalogEntry): boolean
   );
 }
 
+function assertOrderHistoryPage(userId: string, limit: number, offset: number): void {
+  assertIdentifiers(userId);
+  // Service fetches one extra row to determine whether another page exists.
+  if (!Number.isInteger(limit) || limit < 1 || limit > 51 ||
+      !Number.isInteger(offset) || offset < 0 || offset > 10000) throw referenceInvalid();
+}
+
 function assertIdentifiers(...values: string[]): void {
   if (values.some((value) => !isValidPaymentIdentifier(value))) throw referenceInvalid();
 }
@@ -951,6 +1093,25 @@ function toDate(value: unknown): Date {
   const date = value instanceof Date ? new Date(value) : new Date(String(value));
   if (!Number.isFinite(date.getTime())) throw referenceInvalid();
   return date;
+}
+
+function blocksOtherPayOsOrder(attempt: MembershipPaymentAttempt): boolean {
+  return attempt.providerCode === 'payos' && (
+    ['CREATED', 'PENDING', 'EXPIRED'].includes(attempt.status) ||
+    (attempt.status === 'FAILED' && !['PROVIDER_INVALID_REQUEST', 'PROVIDER_DISABLED', 'PROVIDER_NOT_DISPATCHED'].includes(attempt.failureCode ?? ''))
+  );
+}
+
+function requiresPayOsReconciliation(attempt: MembershipPaymentAttempt, now: Date): boolean {
+  return attempt.providerCode === 'payos' && (
+    (attempt.status === 'FAILED' && blocksOtherPayOsOrder(attempt)) ||
+    attempt.status === 'EXPIRED' ||
+    ((attempt.status === 'CREATED' || attempt.status === 'PENDING') && attempt.expiresAt.getTime() <= now.getTime())
+  );
+}
+
+function reconciliationRequired(): MembershipPaymentRepositoryError {
+  return new MembershipPaymentRepositoryError('RECONCILIATION_REQUIRED', 'Payment requires provider reconciliation before retry');
 }
 
 function isOpenAttempt(attempt: MembershipPaymentAttempt, now: Date): boolean {

@@ -12,6 +12,7 @@ import {
   cloneMembershipSubscription,
   addMembershipPeriod,
   isBlockingMembershipSubscription,
+  canRenewPurchasedMembership,
   MEMBERSHIP_CREDIT_CONTRACT_VERSION,
   MEMBERSHIP_CREDIT_MONTHS_PER_UNIT,
   MEMBERSHIP_CREDIT_POINTS_PER_UNIT,
@@ -289,9 +290,30 @@ export class InMemoryMembershipFulfillmentRepository implements MembershipFulfil
         };
       }
       this.expireEndedSubscriptions(settlement.userId, now);
-      const blocking = [...this.subscriptions.values()].find((subscription) => (
+      const blockers = [...this.subscriptions.values()].filter((subscription) => (
         subscription.userId === settlement.userId && isBlockingMembershipSubscription(subscription, now)
       ));
+      const blocking = blockers[0];
+      if (blockers.length === 1 && blocking && canRenewPurchasedMembership(blocking, order, now)) {
+        blocking.endsAt = addMembershipPeriod(blocking.endsAt!, order.periodUnit, order.periodCount);
+        blocking.updatedAt = new Date(now);
+        this.subscriptionEvents.push({
+          id: randomUUID(),
+          subscriptionId: blocking.id,
+          userId: blocking.userId,
+          eventType: 'RENEWED',
+          sourceId: settlement.id,
+          startsAt: new Date(blocking.startsAt),
+          endsAt: new Date(blocking.endsAt),
+          occurredAt: new Date(now),
+        });
+        fulfillment.status = 'FULFILLED';
+        fulfillment.subscriptionId = blocking.id;
+        fulfillment.failureCode = null;
+        fulfillment.updatedAt = new Date(now);
+        this.updateWebhookOutcome(settlement, 'FULFILLED', null);
+        return { outcome: 'FULFILLED', reasonCode: null, settlementId, subscription: cloneMembershipSubscription(blocking) };
+      }
       if (blocking) {
         fulfillment.status = 'REJECTED';
         fulfillment.failureCode = 'MEMBERSHIP_ALREADY_ACTIVE';
@@ -857,7 +879,26 @@ export class PostgresMembershipFulfillmentRepository implements MembershipFulfil
           await this.expireSubscription(client, subscription, now);
         }
       }
-      const blocking = subscriptions.find((subscription) => isBlockingMembershipSubscription(subscription, now));
+      const blockers = subscriptions.filter((subscription) => isBlockingMembershipSubscription(subscription, now));
+      const blocking = blockers[0];
+      if (blockers.length === 1 && blocking && canRenewPurchasedMembership(blocking, order, now)) {
+        const endsAt = addMembershipPeriod(blocking.endsAt!, order.periodUnit, order.periodCount);
+        const updated = await client.query(
+          `UPDATE membership_subscriptions
+              SET ends_at = $2::timestamptz, updated_at = $3::timestamptz
+            WHERE id = $1::uuid AND status = 'ACTIVE'::membership_subscription_status
+          RETURNING id, user_id, product_version_id, status, source,
+                    starts_at, ends_at, cancelled_at, revoked_at, created_at, updated_at`,
+          [blocking.id, endsAt, now],
+        );
+        if (!updated.rows[0]) throw referenceInvalid();
+        const subscription = mapSubscriptionRow(updated.rows[0]);
+        await this.insertSubscriptionEvent(client, subscription, 'RENEWED', settlement.id, now);
+        await this.updateFulfillment(client, fulfillment.id, 'FULFILLED', subscription.id, null, now);
+        await this.updateWebhookEvent(client, settlement.eventId, 'FULFILLED', null);
+        await client.query('COMMIT');
+        return { outcome: 'FULFILLED', reasonCode: null, settlementId, subscription };
+      }
       if (blocking) {
         await this.updateFulfillment(client, fulfillment.id, 'REJECTED', null, 'MEMBERSHIP_ALREADY_ACTIVE', now);
         await this.updateWebhookEvent(client, settlement.eventId, 'REJECTED', 'MEMBERSHIP_ALREADY_ACTIVE');
@@ -1102,7 +1143,7 @@ export class PostgresMembershipFulfillmentRepository implements MembershipFulfil
   private async insertSubscriptionEvent(
     client: PoolClient,
     subscription: MembershipSubscription,
-    eventType: 'ACTIVATED' | 'EXPIRED',
+    eventType: 'ACTIVATED' | 'EXPIRED' | 'RENEWED',
     sourceId: string,
     occurredAt: Date,
   ): Promise<void> {
