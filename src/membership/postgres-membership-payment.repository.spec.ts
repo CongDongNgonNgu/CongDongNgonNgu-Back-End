@@ -40,6 +40,18 @@ describe('PostgresMembershipPaymentRepository', () => {
     expect(String(query.mock.calls[0][0])).not.toMatch(/secret|webhook|raw_payload/iu);
   });
 
+  it('uses an owner-filtered, bounded and deterministically ordered history query', async () => {
+    const userId = '11111111-1111-4111-8111-111111111111';
+    const query = jest.fn(async (_sql: string, _values: unknown[]) => ({ rows: [] }));
+    const repository = new PostgresMembershipPaymentRepository({ query } as unknown as Pool);
+    await expect(repository.listOwnedOrders(userId, 21, 20)).resolves.toEqual([]);
+    expect(query.mock.calls[0][0]).toContain('WHERE user_id = $1::uuid');
+    expect(query.mock.calls[0][0]).toContain('ORDER BY created_at DESC, id DESC');
+    expect(query.mock.calls[0][1]).toEqual([userId, 21, 20]);
+    await expect(repository.listOwnedOrders(userId, 52, 0)).rejects.toThrow();
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
   it('maps only an active server catalog price and keeps monetary facts as bigint', async () => {
     const query = jest.fn(async (_sql: string) => ({
       rows: [{
@@ -94,7 +106,7 @@ describe('PostgresMembershipPaymentRepository', () => {
 
   it('locks the order before selecting an open attempt and never updates a non-created attempt', async () => {
     const query = jest.fn(async (sql: string) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK' || sql.includes('pg_advisory_xact_lock')) return { rows: [] };
       if (sql.includes('FROM membership_payment_attempts')) {
         return { rows: [] };
       }
@@ -164,6 +176,8 @@ describe('PostgresMembershipPaymentRepository', () => {
     expect(result?.shouldCallProvider).toBe(true);
     expect(String(query.mock.calls.find(([sql]) => sql.includes('FROM membership_checkout_orders'))?.[0]))
       .toContain('FOR UPDATE');
+    expect(String(query.mock.calls.find(([sql]) => sql.includes('a.order_id <> $2::uuid'))?.[0])).toContain("a.provider_code = 'payos'");
+    expect(String(query.mock.calls.find(([sql]) => sql.includes('pg_advisory_xact_lock'))?.[0])).toContain('hashtextextended');
     expect(String(query.mock.calls.find(([sql]) => sql.includes('UPDATE membership_payment_attempts'))?.[0]))
       .toContain("status = 'EXPIRED'::membership_payment_attempt_status");
   });

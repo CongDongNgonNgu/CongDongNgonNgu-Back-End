@@ -108,8 +108,12 @@ export class PayOsMembershipWebhookVerifier implements MembershipWebhookVerifier
     const providerReference = firstReference(data.paymentLinkId, data.reference, orderCode);
     const localAttemptReference = extractLocalAttemptReference(data.localAttemptReference, data.description);
     const orderReference = extractOrderReference(data.orderId, orderCode);
-    const eventType: MembershipWebhookEventType = root.success && code === '00' &&
-      (data.code === undefined || data.code === '00')
+    // Only data is covered by the PayOS HMAC. Require a signed status and
+    // reject contradictory envelopes before recording any financial event.
+    const signedCode = boundedText(data.code, MAX_PAYLOAD_TEXT, 'WEBHOOK_EVENT_INVALID');
+    const succeeded = signedCode === '00';
+    if (root.success !== succeeded || (code === '00') !== succeeded) throw invalidEvent();
+    const eventType: MembershipWebhookEventType = succeeded
       ? 'PAYMENT_SUCCEEDED'
       : 'PAYMENT_FAILED';
     const eventKey = digest(`${PAYOS_PROVIDER_CODE}\n${providerReference}\n${eventType}`);
@@ -136,7 +140,7 @@ export class PayOsMembershipWebhookVerifier implements MembershipWebhookVerifier
         orderReference,
         amountMinor: amountMinor.toString(10),
         currency,
-        providerStatusCode: code,
+        providerStatusCode: signedCode,
         occurredAt: occurredAt?.toISOString() ?? null,
       }),
     };

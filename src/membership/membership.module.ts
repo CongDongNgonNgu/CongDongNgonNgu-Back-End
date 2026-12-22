@@ -10,6 +10,8 @@ import {
   PostgresMembershipRepository,
 } from './membership.repository';
 import { MembershipController } from './membership.controller';
+import { MembershipFinanceController } from './membership.finance.controller';
+import { MEMBERSHIP_FINANCE_REPOSITORY, MembershipFinanceService, PostgresMembershipFinanceRepository, UnavailableMembershipFinanceRepository } from './membership.finance';
 import { MembershipContributionCreditService } from './membership.contribution-credit';
 import {
   InMemoryMembershipFulfillmentRepository,
@@ -46,13 +48,25 @@ interface MembershipRuntimeConfig {
 
 @Module({
   imports: [AuthModule, ReputationModule, NotificationModule],
-  controllers: [MembershipController],
+  controllers: [MembershipController, MembershipFinanceController],
   providers: [
     MembershipAuthorizationService,
     MembershipPolicyService,
     MembershipContributionCreditService,
     MembershipPaymentService,
     MembershipFulfillmentService,
+    MembershipFinanceService,
+    {
+      provide: MEMBERSHIP_FINANCE_REPOSITORY,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        const auth = config.get<MembershipRuntimeConfig>('auth');
+        if (auth?.persistence === 'memory') return new UnavailableMembershipFinanceRepository();
+        const databaseUrl = config.get<string>('database.url');
+        if (!databaseUrl) throw new Error('DATABASE_URL is required for membership finance persistence');
+        return new PostgresMembershipFinanceRepository(new Pool({ connectionString: databaseUrl }));
+      },
+    },
     {
       provide: MEMBERSHIP_FULFILLMENT_CLOCK,
       useFactory: () => () => new Date(),
